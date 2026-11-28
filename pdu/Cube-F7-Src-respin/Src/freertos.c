@@ -237,7 +237,7 @@ void MX_FREERTOS_Init(void) {
   loadSensorHandle = osThreadCreate(osThread(loadSensor), NULL);
 
   /* definition and creation of tempSensor */
-  osThreadDef(tempSensor, tempSensorTask, osPriorityNormal, 0, 256);
+  osThreadDef(tempSensor, tempSensorTask, osPriorityNormal, 0, 1000);
   tempSensorHandle = osThreadCreate(osThread(tempSensor), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
