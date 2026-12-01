@@ -234,6 +234,7 @@ static void recordCommandSent(void)
 #define HSPI_TIMEOUT 15
 HAL_StatusTypeDef spi_tx_rx(uint8_t * tdata, uint8_t * rbuffer,
                             unsigned int len) {
+    batt_ams_claim();
     //Make sure rbuffer is large enough for the sending command + receiving bytes
     HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_RESET);
     HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&ISO_SPI_HANDLE, tdata, rbuffer, len, HSPI_TIMEOUT);
@@ -246,6 +247,7 @@ HAL_StatusTypeDef spi_tx_rx(uint8_t * tdata, uint8_t * rbuffer,
 
 HAL_StatusTypeDef batt_spi_tx(uint8_t *txBuffer, size_t len)
 {
+    batt_ams_claim();
     HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_RESET);
     HAL_StatusTypeDef status = HAL_SPI_Transmit(&ISO_SPI_HANDLE, txBuffer, len, HSPI_TIMEOUT);
     delay_us(2); // t6 = (70ns * numDevices) + 950ns
@@ -266,6 +268,7 @@ HAL_StatusTypeDef batt_spi_tx(uint8_t *txBuffer, size_t len)
  */
 int batt_spi_wakeup(bool sleeping)
 {
+    batt_ams_claim();
     const TickType_t now = xTaskGetTickCount();
     const bool mayBeAsleep = sleeping || !chainCommanded || (now - lastCommandTick) > CHIPS_AWAKE_MAX_TICKS;
     if (!mayBeAsleep && (now - lastTrafficTick) <= PORT_READY_MAX_TICKS) {

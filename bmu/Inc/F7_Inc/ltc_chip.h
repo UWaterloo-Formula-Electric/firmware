@@ -61,7 +61,7 @@
 
 #define NUM_PEC_MISMATCH_CONSECUTIVE_FAILS_ERROR (3)
 #define NUM_PEC_MISMATCH_CONSECUTIVE_FAILS_WARNING (2)
-#define PRINT_ALL_PEC_ERRORS (0)
+#define PRINT_ALL_PEC_ERRORS (1)
 // Extra attempts for an AMS read that fails its PEC before the read counts as failed
 #define AMS_READ_RETRIES (2)
 
@@ -217,5 +217,20 @@ HAL_StatusTypeDef batt_set_disharge_timer(DischargeTimerLength length);
 
 HAL_StatusTypeDef batt_init();
 HAL_StatusTypeDef balanceTest();
+
+/*
+ * Lock around a run of AMS transactions, so the battery task and CLI commands don't interleave on the isoSPI chain
+ * (one clearing or starting conversions in the middle of the other's read, or the mux moving mid thermistor sweep).
+ * Only the battery task and the CLI drive the AMS.
+ * - batt_ams_claim: take it if this task doesn't have it, waiting up to 300 ms, then carry on unlocked with a warning.
+ *   Every AMS transaction calls it, so a CLI command gets the lock the first time it touches the AMS
+ * - batt_ams_unlock: let go, a no-op from a task that doesn't hold it, so callers can unlock unconditionally
+ * - batt_ams_unlock_and_yield: let go, and sleep a couple of ticks if a CLI command is waiting for it
+ */
+void batt_ams_lock_init(void);
+bool batt_ams_lock(uint32_t timeoutTicks);
+void batt_ams_claim(void);
+void batt_ams_unlock(void);
+void batt_ams_unlock_and_yield(void);
 
 #endif /* end of include guard: LTC6811_H */

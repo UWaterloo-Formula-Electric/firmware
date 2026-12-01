@@ -729,7 +729,7 @@ void filterCellVoltages(float *cellVoltages, float *cellVoltagesFiltered)
 
 // Dead thermistors that report fake temps (about 88 C or -17 C), ignored when DEAD_THERMISTOR_SKIP_ENABLED is 1.
 // 0-based channel numbers, so battInfo's temp index minus 1
-static const uint16_t DEAD_THERMISTOR_CHANNELS[] = {2, 3, 15, 17, 20, 23, 24, 28, 29, 49, 59, 90, 92, 93, 116, 124};
+static const uint16_t DEAD_THERMISTOR_CHANNELS[] = {2, 3, 15, 17, 20, 23, 24, 28, 29, 49, 51, 59, 90, 92, 93, 112, 116, 124};
 
 // The voltage to temp conversion bottoms out at -17 C when the thermistor input is at 0 V (thermistor open or
 // shorted to ground), so a reading this low is never a real temperature. Those channels are skipped like dead ones
@@ -1370,6 +1370,10 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
     float adjustedPackVoltage;
 
     while (1) {
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+       // Let go of the AMS if the last loop left early with it locked, and let a waiting CLI command have it
+       batt_ams_unlock_and_yield();
+#endif
        /*
         * Need to send msg to charger every second to continue charging
         */
@@ -1396,14 +1400,25 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
          * get good voltage readings
          * After we have read, we can re-enable balancing on cells
          */
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_claim();
+#endif
         if (pauseBalance() != HAL_OK) {
             ERROR_PRINT("Failed to pause balance!\n");
             if (boundedContinue()) { continue; }
         }
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        // CLI commands can use the AMS while the cells relax
+        batt_ams_unlock();
+#endif
 
         // Check in before delay
         watchdogTaskCheckIn(BATTERY_TASK_ID);
         vTaskDelay(pdMS_TO_TICKS(CELL_RELAXATION_TIME_MS));
+
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_claim();
+#endif
 
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
         // Restore any chip that reset, before this pass's conversions
@@ -1647,6 +1662,9 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         /* !!! Change the check in in bounded continue as well if you change
          * this */
         watchdogTaskCheckIn(BATTERY_TASK_ID);
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_unlock();
+#endif
         vTaskDelay(pdMS_TO_TICKS(BATTERY_CHARGE_TASK_PERIOD_MS));
     }
 
@@ -1691,6 +1709,9 @@ void batteryTask(void *pvParameter)
     }
 
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
+    // Before the CLI can run a command: it's low priority, this task is realtime
+    batt_ams_lock_init();
+    batt_ams_claim();
     DEBUG_PRINT("Starting battery init\n");
     HAL_StatusTypeDef ret = HAL_ERROR;
     for(int num_tries = 0; num_tries < START_NUM_TRIES; num_tries++)
@@ -1701,6 +1722,7 @@ void batteryTask(void *pvParameter)
             break;
         }
     }
+    batt_ams_unlock();
     if(ret != HAL_OK)
     {
         BatteryTaskFailure = BATTERY_START_FAIL_BIT;
@@ -1728,6 +1750,11 @@ void batteryTask(void *pvParameter)
     uint32_t dbwTaskNotifications;
     while (1)
     {
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        // Let go of the AMS if a pass, or balanceCharge, left early with it locked, and let a waiting CLI command
+        // have it
+        batt_ams_unlock_and_yield();
+#endif
         /*
          * Check if we should start charging
          */
@@ -1802,6 +1829,11 @@ void batteryTask(void *pvParameter)
             }
         }
 
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        // Keep CLI commands off the AMS until this pass's reads are done
+        batt_ams_claim();
+#endif
+
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
         // Restore any chip that reset, before this pass's conversions
         recoverResetAmsChips();
@@ -1836,6 +1868,9 @@ void batteryTask(void *pvParameter)
             // A set flag only faults the AMS if its *_FAULT_ENABLED is 1 (ltc_chip.h)
             if (diagnosticReadFailed ? boundedContinueAmsReadFail() : boundedContinueRedCar()) { continue; }
         }
+#endif
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_unlock();
 #endif
         //  read the voltages and temps for close to red checks
         bool cellVoltageOutOfLimits;
@@ -1902,6 +1937,11 @@ void batteryTask(void *pvParameter)
         /*!!! Change the check in in bounded continue as well if you change
          * this */
         watchdogTaskCheckIn(BATTERY_TASK_ID);
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        // A pass takes longer than BATTERY_TASK_PERIOD_MS, so the delay below often doesn't sleep at all. Step aside
+        // here if a CLI command is waiting for the AMS
+        batt_ams_unlock_and_yield();
+#endif
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(BATTERY_TASK_PERIOD_MS));
     }
 }

@@ -7,6 +7,7 @@
 #include "debug.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "semphr.h"
 #include <string.h>
 #include "ltc_chip_interface.h"
 #include "batteries.h"
@@ -14,10 +15,107 @@
 #define OPEN_WIRE_IBUS_TOLERANCE_A (10.0f)
 #define OPEN_WIRE_MIN_DIVISOR_V (0.0002f)
 
+static StaticSemaphore_t amsLockBuffer;
+static SemaphoreHandle_t amsLock = NULL;
+// The task holding amsLock, so a second take from it doesn't deadlock and an unlock from anyone else is ignored
+static volatile TaskHandle_t amsLockHolder = NULL;
+// A task that gave up waiting and is using the AMS unlocked until its next unlock, so it doesn't wait again on every
+// transaction. Only one task can be in this state: the other one holds the lock
+static volatile TaskHandle_t amsLockBypasser = NULL;
+// Tasks blocked waiting for amsLock, so the battery task knows to hand it over between passes
+static volatile uint32_t amsLockWaiters = 0;
+
+// Longest a task waits for the other to finish with the AMS before using it anyway, unlocked: monitoring the cells
+// matters more than a CLI command's results. Well under the battery task's 500 ms watchdog, and longer than a pass
+#define AMS_LOCK_WAIT_TICKS pdMS_TO_TICKS(300)
+// How long the battery task steps aside at the end of a pass when a CLI command is waiting. The CLI is low priority,
+// so it only runs while this task sleeps, and passes can run back to back with no sleep at all
+#define AMS_LOCK_HANDOFF_TICKS 2
+
+void batt_ams_lock_init(void)
+{
+    if (amsLock == NULL) {
+        amsLock = xSemaphoreCreateMutexStatic(&amsLockBuffer);
+    }
+}
+
+bool batt_ams_lock(uint32_t timeoutTicks)
+{
+    if (amsLock == NULL) {
+        return false;
+    }
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    if (amsLockHolder == self || amsLockBypasser == self) {
+        return true;
+    }
+
+    taskENTER_CRITICAL();
+    amsLockWaiters++;
+    taskEXIT_CRITICAL();
+    const BaseType_t taken = xSemaphoreTake(amsLock, timeoutTicks);
+    taskENTER_CRITICAL();
+    amsLockWaiters--;
+    taskEXIT_CRITICAL();
+
+    if (taken != pdTRUE) {
+        amsLockBypasser = self;
+        return false;
+    }
+    amsLockHolder = self;
+    return true;
+}
+
+void batt_ams_unlock(void)
+{
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    if (amsLockBypasser == self) {
+        amsLockBypasser = NULL;
+    }
+    if (amsLock != NULL && amsLockHolder == self) {
+        amsLockHolder = NULL;
+        xSemaphoreGive(amsLock);
+    }
+}
+
+void batt_ams_unlock_and_yield(void)
+{
+    batt_ams_unlock();
+    if (amsLockWaiters > 0) {
+        vTaskDelay(AMS_LOCK_HANDOFF_TICKS);
+    }
+}
+
+void batt_ams_claim(void)
+{
+    if (amsLock == NULL) {
+        return;
+    }
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    if (amsLockHolder == self || amsLockBypasser == self) {
+        return;
+    }
+    if (!batt_ams_lock(AMS_LOCK_WAIT_TICKS)) {
+        ERROR_PRINT("WARN: AMS busy in another task for 300 ms, using it anyway\n");
+    }
+}
+
+// Overrides the CLI's weak hook (debug.c). A command that touched the AMS took the lock in batt_ams_claim, so let go
+// of it once the command returns. Commands that don't use the AMS never wait for it
+void cliCommandEnd(void)
+{
+    batt_ams_unlock();
+}
+
 // Waits out a single shot S-ADC conversion. vTaskDelay can return up to a tick early, so wait one tick more
 static void waitForSAdcConversion(void)
 {
     vTaskDelay(pdMS_TO_TICKS(SADC_CONVERSION_DELAY_MS) + 1);
+}
+
+// Waits out a single channel ADAX conversion, also a tick more since vTaskDelay can return up to a tick early
+static void waitForAuxConversion(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(TEMP_MEASURE_DELAY_MS) + 1);
 }
 
 /*
@@ -239,7 +337,7 @@ HAL_StatusTypeDef batt_read_cell_temps_single_channel(uint8_t channel, float *ce
         return HAL_ERROR;
     }
     #endif
-    delay_us(TEMP_MEASURE_DELAY_US);
+    waitForAuxConversion();
 
     if (batt_spi_wakeup(false /* not sleeping*/))
     {
@@ -352,7 +450,7 @@ static void readDieTemps(void)
     if (batt_spi_wakeup(false) != HAL_OK || clearAndStartConversion(ADAX_ITMP) != HAL_OK) {
         return;
     }
-    delay_us(TEMP_MEASURE_DELAY_US);
+    waitForAuxConversion();
     if (batt_spi_wakeup(false) != HAL_OK || batt_read_rdstata(stata) != HAL_OK) {
         return;
     }

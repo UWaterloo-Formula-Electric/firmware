@@ -148,6 +148,28 @@ void watchdogSignalError(uint32_t id)
     }
 }
 
+/*
+ * Says why an FSM task missed its check in: its event queue was full, it was stuck handling one event, or it had
+ * events waiting but never got the CPU because higher priority tasks kept it busy. Only before the first error,
+ * like watchdogSignalError's own print
+ */
+static void printFsmMissDetail(const TaskNode *node, const char *problem, uint32_t ticks)
+{
+    if (signaledError) {
+        return;
+    }
+    const FSM_Handle_Struct *fsm = node->fsmHandle;
+    const TickType_t now = xTaskGetTickCount();
+    ERROR_PRINT("WD: FSM task %lu %s %lu ticks, at tick %lu, state %lu, %lu events queued\n", node->id, problem,
+                ticks, (uint32_t)now, fsm->state, (uint32_t)uxQueueMessagesWaiting(fsm->eventQueue));
+    if (fsm->processingEvent) {
+        ERROR_PRINT("WD: FSM stuck handling event %lu for %lu ticks\n", fsm->currentEvent,
+                    (uint32_t)(now - fsm->eventStartTick));
+    } else if (uxQueueMessagesWaiting(fsm->eventQueue) > 0) {
+        ERROR_PRINT("WD: FSM has events waiting but isn't running, higher priority tasks have the CPU\n");
+    }
+}
+
 HAL_StatusTypeDef watchdogSendEventToFSM(FSM_Handle_Struct *fsmHandle)
 {
     return fsmSendEvent(fsmHandle, WATCHDOG_REQUEST_EVENT_NUM, 0);
@@ -185,6 +207,7 @@ void watchdogTask(void *pvParameters)
                 if (node->fsmCheckInRequestTimeTicks == 0) {
                     if (watchdogSendEventToFSM(node->fsmHandle) != HAL_OK)
                     {
+                        printFsmMissDetail(node, "queue full, last check in", curTick - node->lastCheckInTicks);
                         watchdogSignalError(node->id);
                     }
                     node->fsmCheckInRequestTimeTicks = curTick;
@@ -193,12 +216,15 @@ void watchdogTask(void *pvParameters)
                     if (node->lastCheckInTicks >= node->fsmCheckInRequestTimeTicks) {
                         // Check if timeout occured
                         if (node->lastCheckInTicks - node->fsmCheckInRequestTimeTicks > node->timeoutTicks) {
+                            printFsmMissDetail(node, "answered late, after",
+                                               node->lastCheckInTicks - node->fsmCheckInRequestTimeTicks);
                             watchdogSignalError(node->id);
                         }
                         node->fsmCheckInRequestTimeTicks = 0;
                     } else {
                         // We didn't receive a response, check timeout
                         if (curTick - node->fsmCheckInRequestTimeTicks > node->timeoutTicks) {
+                            printFsmMissDetail(node, "no answer for", curTick - node->fsmCheckInRequestTimeTicks);
                             watchdogSignalError(node->id);
                         }
                     }

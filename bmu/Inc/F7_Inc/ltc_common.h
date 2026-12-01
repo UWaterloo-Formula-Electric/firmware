@@ -9,8 +9,10 @@
 #define TEMP_CHANNELS_PER_BOARD     14
 #define VOLTAGE_MEASURE_DELAY_MS    2   // Length of time for voltage measurements to finish
 #define VOLTAGE_MEASURE_DELAY_EXTRA_US 400 // Time to add on to ms delay for measurements to finsh
-// Time for a single channel ADAX to finish: 1 ms typical, up to 1.1 ms at the slowest AUX update rate (Table 3)
-#define TEMP_MEASURE_DELAY_US 2000
+// Time for a single channel ADAX to finish: 1 ms typical, up to 1.1 ms at the slowest AUX update rate (Table 3).
+// Waited with vTaskDelay, not a busy wait: the battery task is realtime priority, and spinning through 14 thermistor
+// channels kept the control FSM off the CPU long enough to miss its watchdog check in
+#define TEMP_MEASURE_DELAY_MS 2
 #define VOLTAGE_MEASURE_DELAY_US 1000 // Time for measurements to finsh
 // Time for a single shot S-ADC conversion to finish: ADSV, or ADCV with RD = 1 (C-ADC and S-ADC together). 8 ms
 // typical, and the slowest S-ADC update rate (110 Hz) makes it up to 9.1 ms (Table 2)

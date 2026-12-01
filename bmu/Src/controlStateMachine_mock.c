@@ -32,6 +32,7 @@
 #include "ltc_chip_interface.h"
 #include "imdDriver.h"
 #include "bmu_dtc.h"
+#include "canReceive.h"
 
 
 extern bool HITL_Precharge_Mode;
@@ -1748,6 +1749,47 @@ static const CLI_Command_Definition_t chipTempsCommandDefinition =
     0 /* Number of parameters */
 };
 
+// The IVT current sensor's last frame of each result: value, result state, message counter, frame count and age.
+// One line per result. A result that never arrived, or stopped updating, shows the IVT or the CAN filter isn't
+// sending it; a non-zero state is the IVT itself flagging that result. State bits are from the IVT-S datasheet
+// (v1.03, section 8.2). Bits 2 and 3 are only reported if the IVT is configured to (Config Result flag bit 5),
+// except after CRC (and, for bit 2, Vref) errors
+BaseType_t ivtStatusCommand(char *writeBuffer, size_t writeBufferLength,
+                            const char *commandString)
+{
+    static const char *const NAMES[IVT_RESULT_COUNT] = { "I (IBus before flip)", "U1 (VBus)", "U2 (VBatt)", "U3", "T" };
+    static const char *const UNITS[IVT_RESULT_COUNT] = { "A", "V", "V", "V", "" };
+    static int line = 0;
+
+    if (line == IVT_RESULT_COUNT) {
+        COMMAND_OUTPUT("state bits: 1 overcurrent, 2 this result out of range/error, 4 any meas error, 8 system error\r\n");
+        line = 0;
+        return pdFALSE;
+    }
+
+    IvtResultRecord_t record;
+    ivtGetResult((IvtResult_t)line, &record);
+    if (record.frames == 0) {
+        COMMAND_OUTPUT("%s: never received\r\n", NAMES[line]);
+    } else {
+        COMMAND_OUTPUT("%s: %.3f %s, state 0x%X, count %u, %lu frames, %lu ms ago\r\n", NAMES[line], record.value,
+                       UNITS[line], record.state, record.msgCount, record.frames,
+                       (uint32_t)((xTaskGetTickCount() - record.lastTick) * portTICK_PERIOD_MS));
+    }
+
+    // The legend line after the last result
+    line++;
+    return pdTRUE;
+}
+
+static const CLI_Command_Definition_t ivtStatusCommandDefinition =
+{
+    "ivtStatus",
+    "ivtStatus:\r\n IVT current sensor: each result's last value, state bits, counter and age\r\n",
+    ivtStatusCommand,
+    0 /* Number of parameters */
+};
+
 /**
  * @brief Manual PWM discharge for one global cell, same sequence as @ref handleCharge
  *        balance path (batteries.c): per-cell state, WRPWM, then discharge timer + WRCFGA/B.
@@ -2283,6 +2325,9 @@ HAL_StatusTypeDef stateMachineMockInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&csDiffResetCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&ivtStatusCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&chipTempsCommandDefinition) != pdPASS) {
