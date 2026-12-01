@@ -74,10 +74,11 @@
 // How far (raw ADC) each pot may read past its calibrated end before it counts as failed.
 // Named by pedal end, not raw high/low: A is inverted, so its 0% end is THROTT_A_HIGH.
 // The zero side is wider because the pedal can be pulled back past its rest position (no hard stop yet).
-// TODO: set the zero side to the measured max pull-back + ~50, back to 100 once a pedal stop is fitted
-#define THROTT_A_ZERO_SIDE_DEADZONE (200)
+// Zero side = measured max pull-back + ~50 (2026-12-01: A reached 2409, B 1752, so 289 and 278 past zero).
+// TODO: back to 100 once a pedal stop is fitted
+#define THROTT_A_ZERO_SIDE_DEADZONE (340)
 #define THROTT_A_FULL_SIDE_DEADZONE (100)
-#define THROTT_B_ZERO_SIDE_DEADZONE (200)
+#define THROTT_B_ZERO_SIDE_DEADZONE (330)
 #define THROTT_B_FULL_SIDE_DEADZONE (100)
 
 // Past its 0% end a pot reads 0%, but A and B slope opposite ways, so a ground shift, supply droop or slipped pot

@@ -5,6 +5,7 @@
 #include "FreeRTOS_CLI.h"
 #include "task.h"
 #include "userCan.h"
+#include "watchdog.h"
 #ifndef DISABLE_CAN_FEATURES
 #include "canHeartbeat.h"
 #endif // DISABLE_CAN_FEATURES
@@ -435,6 +436,22 @@ BaseType_t versionCLICommand(char *writeBuffer, size_t writeBufferLength,
 	}
 }
 
+// The boot print of the reset cause is often missed, e.g. when a reset also drops the USB serial port
+BaseType_t resetCauseCLICommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    formatResetCause(writeBuffer, writeBufferLength);
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t resetCauseCLICommandDefinition =
+{
+    "resetCause",
+    "resetCause:\r\n  Print why the board last reset (power on, brownout, watchdog...)\r\n",
+    resetCauseCLICommand,
+    0 /* Number of parameters */
+};
+
 static const CLI_Command_Definition_t versionCLICommandDefinition =
 {
     "version",
@@ -480,6 +497,9 @@ HAL_StatusTypeDef debugInit()
     }
 #endif // DISABLE_CAN_FEATURES
     if (FreeRTOS_CLIRegisterCommand(&versionCLICommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&resetCauseCLICommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&resetCLICommandDefinition) != pdPASS) {
