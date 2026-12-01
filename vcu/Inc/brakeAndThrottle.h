@@ -65,8 +65,37 @@
 #define STEERING_SCALE_DIVIDER (STEERING_POT_CENTER / PERCENT_MAX_INT)                         // Scale the pot value to range (-100,100)
 #define STEERING_POT_OFFSET (STEERING_POT_CENTER)
 
-#define MAX_THROTTLE_A_DEADZONE (100)
-#define MAX_THROTTLE_B_DEADZONE (100)
+// How far (raw ADC) each pot may read past its calibrated end before it counts as failed.
+// Named by pedal end, not raw high/low: A is inverted, so its 0% end is THROTT_A_HIGH.
+// The zero side is wider because the pedal can be pulled back past its rest position (no hard stop yet).
+// TODO: set the zero side to the measured max pull-back + ~50, back to 100 once a pedal stop is fitted
+#define THROTT_A_ZERO_SIDE_DEADZONE (200)
+#define THROTT_A_FULL_SIDE_DEADZONE (100)
+#define THROTT_B_ZERO_SIDE_DEADZONE (200)
+#define THROTT_B_FULL_SIDE_DEADZONE (100)
+
+// Past its 0% end a pot reads 0%, but A and B slope opposite ways, so a ground shift, supply droop or slipped pot
+// pushes one past zero while the other reads above 0%, and their average could drive a few Nm with the pedal
+// released. A real pull-back moves both past zero together. So a pot may only go this far past its 0% end on its
+// own, beyond that (up to the zero side deadzone) the other pot must read at most
+// THROTT_PULLBACK_OTHER_POT_MAX_PERCENT
+#define THROTT_ZERO_SIDE_SOLO_DEADZONE (100)
+#define THROTT_PULLBACK_OTHER_POT_MAX_PERCENT MAX_ZERO_THROTTLE_VAL_PERCENT
+
+// Raw range each pot must stay in, outside it the pot has failed (open, short, or slipped)
+#define THROTT_A_MIN_VALID (THROTT_A_LOW - THROTT_A_FULL_SIDE_DEADZONE)
+#define THROTT_A_MAX_VALID (THROTT_A_HIGH + THROTT_A_ZERO_SIDE_DEADZONE)
+#define THROTT_B_MIN_VALID (THROTT_B_LOW - THROTT_B_ZERO_SIDE_DEADZONE)
+#define THROTT_B_MAX_VALID (THROTT_B_HIGH + THROTT_B_FULL_SIDE_DEADZONE)
+
+// An open or shorted pot is expected to read at an ADC rail, so the valid range must stay at least this far from
+// both. Depends on the board's pull resistors, check by unplugging each pot (getThrottleAB)
+#define THROTT_RAIL_MARGIN (100)
+
+// Faults in EM Enable send their FSM event once (see sendFsmEventOnce). The queue send itself never waits, but a
+// failed send prints. If the FSM queue is full the send is retried, no more often than this
+#define FSM_EVENT_SEND_TIMEOUT_MS 0
+#define FSM_EVENT_RETRY_MS 100
 
 #define INV_COMMAND_TASK_ID 4
 #define INV_COMMAND_FLAG_BIT (0)

@@ -41,9 +41,69 @@ static float throttlePercentReading = 0.0f;
 static bool tpsImplausible = false;
 static TickType_t tpsImplausibleStartTick = 0;
 
+// An FSM event that must be sent at most once. Only retried if it never made it into the FSM queue
+typedef struct {
+    bool sent;
+    bool tried;
+    TickType_t lastTryTick;
+} OneShotFsmEvent_t;
+
+// Set on the first throttle or torque request failure in EM Enable, cleared when the VCU leaves EM Enable.
+// While set, torque is held at 0 and HV off is requested once
+static bool invCommandFaultLatched = false;
+
+// HV off request for invCommandFaultLatched. It goes out as the HV toggle (same as the dash button), so it must reach
+// the BMU once, and only while HV is on: a toggle arriving after the BMU has discharged would start a precharge
+static OneShotFsmEvent_t hvOffRequest = {0};
+
+// Brake fault event for checkBrakeImplausibility. EM_Fault goes fatal on the first one, so repeats only fill queues
+static bool brakeFaultLatched = false;
+static uint32_t brakeFaultEvent = 0;
+static OneShotFsmEvent_t brakeFaultRequest = {0};
+
+_Static_assert(THROTT_A_MIN_VALID >= THROTT_RAIL_MARGIN && THROTT_A_MAX_VALID <= ADC_MAX_COUNT - THROTT_RAIL_MARGIN,
+               "Throttle A valid range must stay clear of the ADC rails, or an open/shorted pot would read as valid");
+_Static_assert(THROTT_B_MIN_VALID >= THROTT_RAIL_MARGIN && THROTT_B_MAX_VALID <= ADC_MAX_COUNT - THROTT_RAIL_MARGIN,
+               "Throttle B valid range must stay clear of the ADC rails, or an open/shorted pot would read as valid");
+_Static_assert(THROTT_A_ZERO_SIDE_DEADZONE >= THROTT_ZERO_SIDE_SOLO_DEADZONE
+               && THROTT_B_ZERO_SIDE_DEADZONE >= THROTT_ZERO_SIDE_SOLO_DEADZONE,
+               "The zero side deadzone includes the solo band, so it can't be smaller");
+
 /*********************************************************************************************************************/
 /*-----------------------------------------------------Helpers-------------------------------------------------------*/
 /*********************************************************************************************************************/
+
+/*
+ * Sends an FSM event at most once. The queue send never waits (a full FSM queue used to hold this task past its
+ * watchdog), but a failed send prints, and a print waits if the print queue is full.
+ * Call every loop while the fault holds: if the queue was full the event never went in, so it is retried, but no
+ * more often than FSM_EVENT_RETRY_MS. resetFsmEventOnce re-arms it
+ */
+static void sendFsmEventOnce(OneShotFsmEvent_t *req, uint32_t event)
+{
+    if (req->sent) {
+        return;
+    }
+
+    TickType_t now = xTaskGetTickCount();
+    if (req->tried && (now - req->lastTryTick) < pdMS_TO_TICKS(FSM_EVENT_RETRY_MS)) {
+        return;
+    }
+
+    req->tried = true;
+    req->lastTryTick = now;
+    if (fsmSendEventUrgent(&VCUFsmHandle, event, FSM_EVENT_SEND_TIMEOUT_MS) == HAL_OK) {
+        req->sent = true;
+    }
+}
+
+static void resetFsmEventOnce(OneShotFsmEvent_t *req)
+{
+    req->sent = false;
+    req->tried = false;
+    req->lastTryTick = 0;
+}
+
 HAL_StatusTypeDef startADCConversions()
 {
 #ifndef MOCK_ADC_READINGS
@@ -136,11 +196,11 @@ float getBrakePositionPercent()
 }
 
 bool is_throttle1_in_range(uint32_t throttle) {
-  return throttle <= THROTT_A_HIGH+MAX_THROTTLE_A_DEADZONE && throttle >= THROTT_A_LOW-MAX_THROTTLE_A_DEADZONE;
+  return throttle >= THROTT_A_MIN_VALID && throttle <= THROTT_A_MAX_VALID;
 }
 
 bool is_throttle2_in_range(uint32_t throttle) {
-  return throttle <= THROTT_B_HIGH+MAX_THROTTLE_B_DEADZONE && throttle >= THROTT_B_LOW-MAX_THROTTLE_B_DEADZONE;
+  return throttle >= THROTT_B_MIN_VALID && throttle <= THROTT_B_MAX_VALID;
 }
 
 float calculate_throttle_percent1(uint16_t tps_value)
@@ -156,10 +216,36 @@ float calculate_throttle_percent2(uint16_t tps_value)
       PERCENT_MIN, PERCENT_MAX);
 }
 
+/*
+ * Both pots within their valid range. More than THROTT_ZERO_SIDE_SOLO_DEADZONE past its 0% end, a pot is only valid
+ * while the other pot reads ~0% too: a pull-back moves both past zero, a fault (ground shift, droop, slipped pot)
+ * moves them apart
+ */
+static bool are_throttles_in_range(float thA, float thB)
+{
+    if (!is_throttle1_in_range(thA) || !is_throttle2_in_range(thB)) {
+        return false;
+    }
+
+    // A is inverted, so past its 0% end is above THROTT_A_HIGH
+    if (thA > THROTT_A_HIGH + THROTT_ZERO_SIDE_SOLO_DEADZONE
+        && calculate_throttle_percent2(thB) > THROTT_PULLBACK_OTHER_POT_MAX_PERCENT) {
+        return false;
+    }
+
+    if (thB < THROTT_B_LOW - THROTT_ZERO_SIDE_SOLO_DEADZONE
+        && calculate_throttle_percent1(thA) > THROTT_PULLBACK_OTHER_POT_MAX_PERCENT) {
+        return false;
+    }
+
+    return true;
+}
+
 // These are for testing
 uint16_t calculate_throttle_adc_from_percent1(uint16_t percent)
 {
-  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, THROTT_A_LOW, THROTT_A_HIGH);
+  // Throttle A is inverted, 0% is THROTT_A_HIGH
+  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, THROTT_A_HIGH, THROTT_A_LOW);
 }
 uint16_t calculate_throttle_adc_from_percent2(uint16_t percent)
 {
@@ -214,8 +300,7 @@ static bool getThrottlePercents(float *throttle1_percent, float *throttle2_perce
 
     
     // Read both TPS sensors
-    if (is_throttle1_in_range(thA)
-        && is_throttle2_in_range(thB))
+    if (are_throttles_in_range(thA, thB))
     {
         (*throttle1_percent) = calculate_throttle_percent1(thA);
         (*throttle2_percent) = calculate_throttle_percent2(thB);
@@ -257,27 +342,42 @@ bool getThrottlePositionPercent(float *throttleOut)
  * Checks brake position range, then cross-checks brake position % against brake pressure %.
  * If the pedal says brakes are engaged but pressure isn't building,
  * the hydraulic system is likely failed — sends EV_Brake_Pressure_Fault.
+ * The first fault is latched until the VCU leaves EM Enable, so it prints and sends its event once (EM_Fault goes
+ * fatal on that event, repeats would only fill the FSM and print queues).
  * Returns true if implausibility detected.
  */
 __unused static bool checkBrakeImplausibility()
 {
-    float brakePos = getBrakePosFiltered();
-    if (!isBrakePositionRawInRange(brakePos)) {
-        ERROR_PRINT("Brake position out of range: %.1f [%.1f, %.1f]\n",
-                    brakePos, (float)BRAKE_POS_LOW, (float)BRAKE_POS_HIGH);
-        fsmSendEventUrgent(&VCUFsmHandle, EV_Brake_Position_Fault, portMAX_DELAY);
+    if (brakeFaultLatched) {
+        // Already reported. Only retries if the event never made it into the FSM queue
+        sendFsmEventOnce(&brakeFaultRequest, brakeFaultEvent);
         return true;
     }
 
-    float posPercent = getBrakePotentiometerPercentFromRaw(brakePos);
-    float presPercent = getBrakePressurePercent();
-    if (!brakePositionAndPressureAgree(posPercent, presPercent)) {
-        ERROR_PRINT("Brake implausibility: pos=%.1f%% pres=%.1f%%, tolerance=%.1f%%\n",
-                    posPercent, presPercent, BRAKE_POSITION_PRESSURE_TOLERANCE_PERCENT);
-        fsmSendEventUrgent(&VCUFsmHandle, EV_Brake_Pressure_Fault, portMAX_DELAY);
+    float brakePos = getBrakePosFiltered();
+    if (!isBrakePositionRawInRange(brakePos)) {
+        brakeFaultLatched = true;
+        brakeFaultEvent = EV_Brake_Position_Fault;
+        // Send before printing, so a full print queue can't delay it
+        sendFsmEventOnce(&brakeFaultRequest, brakeFaultEvent);
+        ERROR_PRINT("Brake position out of range: %.1f [%.1f, %.1f]\n",
+                    brakePos, (float)BRAKE_POS_LOW, (float)BRAKE_POS_HIGH);
         return true;
     }
-    return false;
+
+    // Pot is inverted (pressing lowers it), same as getBrakePotentiometerPercent
+    float posPercent = PERCENT_MAX - getBrakePotentiometerPercentFromRaw(brakePos);
+    float presPercent = getBrakePressurePercent();
+    if (brakePositionAndPressureAgree(posPercent, presPercent)) {
+        return false;
+    }
+
+    brakeFaultLatched = true;
+    brakeFaultEvent = EV_Brake_Pressure_Fault;
+    sendFsmEventOnce(&brakeFaultRequest, brakeFaultEvent);
+    ERROR_PRINT("Brake implausibility: pos=%.1f%% pres=%.1f%%, tolerance=%.1f%%\n",
+                posPercent, presPercent, BRAKE_POSITION_PRESSURE_TOLERANCE_PERCENT);
+    return true;
 }
 
 /*
@@ -293,7 +393,6 @@ ThrottleStatus_t getNewThrottle(float *throttleOut)
     (*throttleOut) = 0;
 
     if (!getThrottlePercents(&throttle1_percent, &throttle2_percent)) {
-        DEBUG_PRINT("Throttle error\n");
         return THROTTLE_FAULT;
     }
 
@@ -424,7 +523,6 @@ HAL_StatusTypeDef pollThrottle(float *throttlePercentReading) {
 
     if (rc == THROTTLE_FAULT) {
         sendDTC_WARNING_Throttle_Failure(THROTTLE_FAILURE_DTC_DETAIL);
-        DEBUG_PRINT("Throttle value out of range\n");
         return HAL_ERROR;
     }
 
@@ -451,6 +549,76 @@ void disableRegen() {
     regenEnabled = false;
     // DEBUG_PRINT("Regen disabled\n");
     ENDURANCE_LED_OFF;
+}
+
+/*
+ * Updates the pedal ADC readings and the pedal % for logging (MoTeC) only, no torque is commanded from these.
+ * Same checks as getThrottlePositionPercent but silent, since printing every loop with a bad pedal
+ * can block past the watchdog period
+ */
+static void updateThrottleReadingsForLogging(void)
+{
+    // still update throttle ADC moving filter
+    float thA = getThrottleAFiltered();
+    float thB = getThrottleBFiltered();
+    float brake = brakeThrottleSteeringADCVals[BRAKE_POS_INDEX];
+
+    ThrottleAReading = thA;
+    ThrottleBReading = thB;
+    BrakeReading = brake;
+    // DEBUG_PRINT("ThA: %u, ThB: %u, Brake: %u\n", (uint16_t)ThrottleAReading >> 3, (uint16_t)ThrottleBReading >> 3, (uint16_t)BrakeReading >> 3);
+    sendCAN_VCU_ADCReadings();
+
+    float throttleA = calculate_throttle_percent1(thA);
+    float throttleB = calculate_throttle_percent2(thB);
+    if (are_throttles_in_range(thA, thB)
+        && is_tps_within_tolerance(throttleA, throttleB)) {
+        throttlePercentReading = (throttleA + throttleB) / TPS_SENSOR_COUNT;
+    } else {
+        throttlePercentReading = 0;
+    }
+}
+
+/*
+ * Asks the BMU to turn HV off after a fault, at most once per EM Enable. Only while the BMU still reports HV on:
+ * the request goes out as the HV toggle, and a toggle reaching a BMU that has already discharged would start a
+ * precharge (sendHvOffAfterFault checks again when it forwards it). Call every loop while latched, it only retries if
+ * the event never made it into the FSM queue
+ */
+static void requestHvOffOnce(void)
+{
+    if (!getHvEnableState()) {
+        return;
+    }
+    sendFsmEventOnce(&hvOffRequest, EV_Inv_Fault_HV_Off);
+}
+
+/*
+ * Latches a throttle or torque request failure for the rest of this EM Enable: torque is held at 0 and HV off is
+ * requested once. This task prints once for the fault, since printing every loop can block it past its watchdog.
+ * Lower layers still print and wait on full queues: a torque request only fails after its CAN send waited 10 ms,
+ * which already overruns this task's 8 ms watchdog, so that fault still ends in a watchdog fatal
+ */
+static void latchInvCommandFault(const char *reason)
+{
+    invCommandFaultLatched = true;
+    // Before this function's print, the fault's own print and DTC have already gone out
+    requestHvOffOnce();
+    ERROR_PRINT("ERROR: %s, holding 0 torque%s\n", reason,
+                getHvEnableState() ? " and requesting HV off" : ", HV already off");
+}
+
+// Called while the VCU is out of EM Enable, so the next EM Enable starts with no faults latched
+static void clearEmEnableFaults(void)
+{
+    // Restart the implausibility timer so a stale start time can't fault on next enable
+    tpsImplausible = false;
+
+    invCommandFaultLatched = false;
+    resetFsmEventOnce(&hvOffRequest);
+
+    brakeFaultLatched = false;
+    resetFsmEventOnce(&brakeFaultRequest);
 }
 
 /*********************************************************************************************************************/
@@ -501,11 +669,11 @@ void InvCommandTask(void)
         // Once EM Enabled, start polling throttle
         if (fsmGetState(&VCUFsmHandle) == STATE_EM_Enable)
         {
-             float requestTorque = 0;
-            // Poll throttle
-            if (pollThrottle(&throttlePercentReading) != HAL_OK) {
-                ERROR_PRINT("ERROR: Failed to poll throttle\n");
-                fsmSendEventUrgent(&VCUFsmHandle, EV_BTN_HV_Toggle, portMAX_DELAY);
+            if (invCommandFaultLatched) {
+                // Torque is held at 0 for the rest of this EM Enable, keep logging the pedal but don't act on it
+                updateThrottleReadingsForLogging();
+            } else if (pollThrottle(&throttlePercentReading) != HAL_OK) {
+                latchInvCommandFault("Failed to poll throttle");
             }
 
 #if BRAKE_PERCENT_USE_COMBINED == 1
@@ -513,52 +681,39 @@ void InvCommandTask(void)
             checkBrakeImplausibility();
 #endif
 
-            // poll brake
-            float brakePercent = getBrakePositionPercent();
-            float kph = INV_Motor_Speed * RPM_TO_KPH;
+            if (invCommandFaultLatched) {
+                // Only retries if the HV off request never made it into the FSM queue
+                requestHvOffOnce();
 
-            // EV.3.3.3 < 5kmh = no regen
-            if (kph > MIN_KPH_FOR_REGEN && isRegenEnabled() && brakePercent > MIN_BRAKE_PERCENT_FOR_REGEN_TORQUE) {
-                requestTorque = mapBrakeToRegenTorque(brakePercent);
-                commandMode = REGEN;
+                // No regen either. Not re-latched or reported by this task, but requestTorqueFromMC and the CAN
+                // layer still print (and wait 10 ms) on every failed send
+                (void)requestTorqueFromMC(0, MOTORING);
             } else {
-                requestTorque = mapThrottleToTorque(throttlePercentReading);
-                commandMode = MOTORING;
-            }
-            // DEBUG_PRINT("A: %.2f, B: %.2f, T: %.1f, M: %d\n", throttlePercentReading, brakePercent, requestTorque, commandMode);
-            if (requestTorqueFromMC(requestTorque, commandMode) != HAL_OK) {
-                ERROR_PRINT("ERROR: Failed to request torque from MC\n");
-                fsmSendEventUrgent(&VCUFsmHandle, EV_BTN_HV_Toggle, portMAX_DELAY);
+                float requestTorque = 0;
+
+                // poll brake
+                float brakePercent = getBrakePositionPercent();
+                float kph = INV_Motor_Speed * RPM_TO_KPH;
+
+                // EV.3.3.3 < 5kmh = no regen
+                if (kph > MIN_KPH_FOR_REGEN && isRegenEnabled() && brakePercent > MIN_BRAKE_PERCENT_FOR_REGEN_TORQUE) {
+                    requestTorque = mapBrakeToRegenTorque(brakePercent);
+                    commandMode = REGEN;
+                } else {
+                    requestTorque = mapThrottleToTorque(throttlePercentReading);
+                    commandMode = MOTORING;
+                }
+                // DEBUG_PRINT("A: %.2f, B: %.2f, T: %.1f, M: %d\n", throttlePercentReading, brakePercent, requestTorque, commandMode);
+                if (requestTorqueFromMC(requestTorque, commandMode) != HAL_OK) {
+                    latchInvCommandFault("Failed to request torque from MC");
+                }
             }
         }
         else
         {
             // EM disabled
-            // Restart the implausibility timer so a stale start time can't fault on next enable
-            tpsImplausible = false;
-
-            // still update throttle ADC moving filter
-            float thA = getThrottleAFiltered();
-            float thB = getThrottleBFiltered();
-            float brake = brakeThrottleSteeringADCVals[BRAKE_POS_INDEX];
-
-            ThrottleAReading = thA;
-            ThrottleBReading = thB;
-            BrakeReading = brake;
-            // DEBUG_PRINT("ThA: %u, ThB: %u, Brake: %u\n", (uint16_t)ThrottleAReading >> 3, (uint16_t)ThrottleBReading >> 3, (uint16_t)BrakeReading >> 3);
-            sendCAN_VCU_ADCReadings();
-
-            // Report pedal % for logging (MoTeC) only, no torque is commanded here.
-            // Same checks as getThrottlePositionPercent but silent, since printing
-            // every loop with a bad pedal can block past the watchdog period
-            float throttleA = calculate_throttle_percent1(thA);
-            float throttleB = calculate_throttle_percent2(thB);
-            if (is_throttle1_in_range(thA) && is_throttle2_in_range(thB)
-                && is_tps_within_tolerance(throttleA, throttleB)) {
-                throttlePercentReading = (throttleA + throttleB) / TPS_SENSOR_COUNT;
-            } else {
-                throttlePercentReading = 0;
-            }
+            clearEmEnableFaults();
+            updateThrottleReadingsForLogging();
         }
         watchdogTaskCheckIn(INV_COMMAND_TASK_ID);
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(INV_COMMAND_TASK_PERIOD_MS));
