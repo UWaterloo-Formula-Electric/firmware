@@ -201,4 +201,7 @@ HAL_StatusTypeDef publishBusCurrent(float *pIBus);
 void cliSetStateBusHVSendPeriod(uint32_t period);
 uint32_t cliGetStateBusHVSendPeriod();
 bool isThermistorSweepComplete(void);
+// The last BMU_ChargeEN_State sent: on or off, whether it made it into the CAN send queue, and how long ago. False if
+// it hasn't been sent since boot
+bool getLastChargeEnSend(bool *on, bool *queued, uint32_t *ageMs);
 #endif /* end of include guard: BATTERIES_H */

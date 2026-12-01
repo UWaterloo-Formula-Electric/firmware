@@ -716,6 +716,52 @@ static const CLI_Command_Definition_t maxChargeCurrentCommandDefinition =
     1 /* Number of parameters */
 };
 
+// The CAN error status register's last error code (LEC)
+static const char *const CAN_LAST_ERROR_NAMES[] = {
+    "none", "stuff", "form", "no ACK", "bit recessive", "bit dominant", "CRC", "none (set by software)"
+};
+#define CAN_LEC_NONE            0
+#define CAN_LEC_NO_ACK          3
+#define CAN_LEC_SET_BY_SOFTWARE 7
+
+typedef struct {
+    bool started;
+    bool busOff;
+    unsigned long rxErrors;
+    uint32_t lastError; ///< CAN_LEC_* or another CAN_LAST_ERROR_NAMES index
+} CanControllerState_t;
+
+/*
+ * Prints a CAN controller's state and error counters from its error status register. They tell "nothing on the bus"
+ * (no frames, error counters at 0) apart from wiring, termination or bitrate problems (receive errors, stuff/form/CRC
+ * errors) and nothing ACKing the BMU's frames
+ */
+static CanControllerState_t printCanControllerState(CAN_HandleTypeDef *hcan)
+{
+    const uint32_t esr = hcan->Instance->ESR;
+    const unsigned long txErrors = (esr & CAN_ESR_TEC) >> CAN_ESR_TEC_Pos;
+    const CanControllerState_t state = {
+        .started = (HAL_CAN_GetState(hcan) == HAL_CAN_STATE_LISTENING),
+        .busOff = (esr & CAN_ESR_BOFF) != 0,
+        .rxErrors = (esr & CAN_ESR_REC) >> CAN_ESR_REC_Pos,
+        .lastError = (esr & CAN_ESR_LEC) >> CAN_ESR_LEC_Pos,
+    };
+    const char *busState = state.busOff ? "BUS-OFF" : ((esr & CAN_ESR_EPVF) ? "error passive" : "ok");
+
+    DEBUG_PRINT("  controller: %s, bus %s, TX errors %lu, RX errors %lu\n",
+                state.started ? "started" : "NOT started", busState, txErrors, state.rxErrors);
+    DEBUG_PRINT("  last bus error: %s\n", CAN_LAST_ERROR_NAMES[state.lastError]);
+    return state;
+}
+
+// Receive errors, or a last error that's a real bus error rather than none, no ACK or set by software
+static bool canHasBusErrors(const CanControllerState_t *state)
+{
+    return state->rxErrors > 0
+           || (state->lastError != CAN_LEC_NONE && state->lastError != CAN_LEC_NO_ACK
+               && state->lastError != CAN_LEC_SET_BY_SOFTWARE);
+}
+
 BaseType_t chargerStatusCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
@@ -732,28 +778,14 @@ BaseType_t chargerStatusCommand(char *writeBuffer, size_t writeBufferLength,
         DEBUG_PRINT("  last raw ext ID:     (none seen)\n");
     }
 
-    // The controller state tells "nothing on the bus" (no frames, error counters at 0) apart from wiring,
-    // termination or bitrate problems (receive errors, stuff/form/CRC errors) and nothing ACKing the BMU's frames
-    static const char *const LAST_ERROR_NAMES[] = {
-        "none", "stuff", "form", "no ACK", "bit recessive", "bit dominant", "CRC", "none (set by software)"
-    };
-    const uint32_t esr = CHARGER_CAN_HANDLE.Instance->ESR;
-    const unsigned long txErrors = (esr & CAN_ESR_TEC) >> CAN_ESR_TEC_Pos;
-    const unsigned long rxErrors = (esr & CAN_ESR_REC) >> CAN_ESR_REC_Pos;
-    const uint32_t lastError = (esr & CAN_ESR_LEC) >> CAN_ESR_LEC_Pos;
-    const bool started = (HAL_CAN_GetState(&CHARGER_CAN_HANDLE) == HAL_CAN_STATE_LISTENING);
-    const char *busState = (esr & CAN_ESR_BOFF) ? "BUS-OFF" : ((esr & CAN_ESR_EPVF) ? "error passive" : "ok");
-
-    DEBUG_PRINT("  controller: %s, bus %s, TX errors %lu, RX errors %lu\n",
-                started ? "started" : "NOT started", busState, txErrors, rxErrors);
-    DEBUG_PRINT("  last bus error: %s\n", LAST_ERROR_NAMES[lastError]);
-    if (!started) {
+    const CanControllerState_t can = printCanControllerState(&CHARGER_CAN_HANDLE);
+    if (!can.started) {
         DEBUG_PRINT("  -> charger CAN isn't started, run enterChargeMode\n");
-    } else if (esr & CAN_ESR_BOFF) {
+    } else if (can.busOff) {
         DEBUG_PRINT("  -> bus-off lasts until reset: fix the wiring, then power cycle\n");
-    } else if (rxErrors > 0 || (lastError != 0 && lastError != 3 && lastError != 7)) {
+    } else if (canHasBusErrors(&can)) {
         DEBUG_PRINT("  -> bus errors: check CANH/CANL swap, termination (~60 ohm) and bitrate\n");
-    } else if (lastError == 3) {
+    } else if (can.lastError == CAN_LEC_NO_ACK) {
         DEBUG_PRINT("  -> nothing ACKs the BMU's frames: charger off or not on this bus\n");
     } else if (rawCount == 0) {
         DEBUG_PRINT("  -> no frames and no errors: charger not transmitting (power/enable) or not connected\n");
@@ -781,6 +813,68 @@ static const CLI_Command_Definition_t chargerStatusCommandDefinition =
     "chargerStatus",
     "chargerStatus:\r\n  print charger CAN diagnostics (raw frame count, last ID, controller errors, parsed status)\r\n",
     chargerStatusCommand,
+    0 /* Number of parameters */
+};
+
+BaseType_t carCanStatusCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    // Multi-line output goes through DEBUG_PRINT, like chargerStatus
+    DEBUG_PRINT("Car CAN bus (%s):\n", STRINGIZE(CAN_HANDLE));
+    const CanControllerState_t can = printCanControllerState(&CAN_HANDLE);
+
+    const uint32_t extCount = getCarRawExtRxCount();
+    if (extCount > 0) {
+        DEBUG_PRINT("  extended ID frames received: %lu (boards, IMD), last ID 0x%lX\n", (unsigned long)extCount,
+                    (unsigned long)getCarRawExtLastId());
+    } else {
+        DEBUG_PRINT("  extended ID frames received: 0 (boards, IMD)\n");
+    }
+    DEBUG_PRINT("  standard ID frames received: %lu (IVT, inverter)\n", (unsigned long)getCarRawStdRxCount());
+
+    uint32_t heartbeatAgeMs = 0;
+    const bool heartbeatSeen = getChargeCartHeartbeatAgeMs(&heartbeatAgeMs);
+    if (heartbeatSeen) {
+        DEBUG_PRINT("  charge cart heartbeat: %lu ms ago\n", (unsigned long)heartbeatAgeMs);
+    } else {
+        DEBUG_PRINT("  charge cart heartbeat: never received\n");
+    }
+
+    // Queued only means it went into the BMU's CAN send queue, not that the charge cart got it
+    bool chargeEnOn = false;
+    bool chargeEnQueued = false;
+    uint32_t chargeEnAgeMs = 0;
+    if (getLastChargeEnSend(&chargeEnOn, &chargeEnQueued, &chargeEnAgeMs)) {
+        DEBUG_PRINT("  ChargeEN last sent: %s, %lu ms ago, %s\n", chargeEnOn ? "On" : "Off",
+                    (unsigned long)chargeEnAgeMs, chargeEnQueued ? "queued" : "FAILED to queue");
+    } else {
+        DEBUG_PRINT("  ChargeEN last sent: never since boot (startCharge sends it)\n");
+    }
+
+    if (!can.started) {
+        DEBUG_PRINT("  -> car CAN isn't started (the control task starts it at boot)\n");
+    } else if (can.busOff) {
+        DEBUG_PRINT("  -> bus-off lasts until reset: fix the wiring, then power cycle\n");
+    } else if (canHasBusErrors(&can)) {
+        DEBUG_PRINT("  -> bus errors: check CANH/CANL swap, termination (~60 ohm) and bitrate\n");
+    } else if (can.lastError == CAN_LEC_NO_ACK) {
+        DEBUG_PRINT("  -> nothing ACKs the BMU's frames: nothing else on this bus is powered, or the BMU isn't on it\n");
+    }
+    if (!heartbeatSeen) {
+        DEBUG_PRINT("  -> no charge cart heartbeat: its controller is off, not on this bus, or not sending one\n");
+    } else if (heartbeatAgeMs >= HEARTBEAT_TIMEOUT_TICKS * portTICK_PERIOD_MS) {
+        DEBUG_PRINT("  -> charge cart heartbeat has stopped\n");
+    }
+
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t carCanStatusCommandDefinition =
+{
+    "carCanStatus",
+    "carCanStatus:\r\n  print car CAN diagnostics (controller errors, frames received, charge cart heartbeat, last "
+    "ChargeEN sent)\r\n",
+    carCanStatusCommand,
     0 /* Number of parameters */
 };
 
@@ -2234,6 +2328,9 @@ HAL_StatusTypeDef stateMachineMockInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&chargerStatusCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&carCanStatusCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&chargeCartHeartbeatMockCommandDefinition) != pdPASS) {

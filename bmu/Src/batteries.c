@@ -1349,6 +1349,36 @@ float getSOCFromVoltage(float cellVoltage)
     return soc;
 }
 
+/// The last BMU_ChargeEN_State sent, for the carCanStatus CLI command
+static volatile bool chargeEnEverSent = false;
+static volatile bool chargeEnLastOn = false;
+static volatile bool chargeEnLastQueued = false;
+static volatile TickType_t chargeEnLastTick = 0;
+
+/**
+ * @brief Sends BMU_ChargeEN_State, which tells the charge cart whether the BMU is charging, and records what was sent
+ */
+static void sendChargeEnState(bool on)
+{
+    ChargeEN_State = on ? ChargeEN_State_On : ChargeEN_State_Off;
+    const bool queued = (sendCAN_BMU_ChargeEN_State() == HAL_OK);
+    chargeEnLastOn = on;
+    chargeEnLastQueued = queued;
+    chargeEnLastTick = xTaskGetTickCount();
+    chargeEnEverSent = true;
+}
+
+bool getLastChargeEnSend(bool *on, bool *queued, uint32_t *ageMs)
+{
+    if (!chargeEnEverSent) {
+        return false;
+    }
+    *on = chargeEnLastOn;
+    *queued = chargeEnLastQueued;
+    *ageMs = (xTaskGetTickCount() - chargeEnLastTick) * portTICK_PERIOD_MS;
+    return true;
+}
+
 /**
  * @brief Performs balance charging.
  *
@@ -1769,8 +1799,7 @@ void batteryTask(void *pvParameter)
                 
                 if (dbwTaskNotifications & (1<<CHARGE_START_NOTIFICATION))
                 {
-                    ChargeEN_State = ChargeEN_State_On;
-                    sendCAN_BMU_ChargeEN_State();
+                    sendChargeEnState(true);
                 }
                 if (HAL_OK != watchdogTaskChangeTimeout(BATTERY_TASK_ID,
                                                         2*BATTERY_CHARGE_TASK_PERIOD_MS))
@@ -1818,8 +1847,7 @@ void batteryTask(void *pvParameter)
                 }
                 if (dbwTaskNotifications & (1<<CHARGE_START_NOTIFICATION))
                 {
-                    ChargeEN_State = ChargeEN_State_Off;
-                    sendCAN_BMU_ChargeEN_State();
+                    sendChargeEnState(false);
                 }
             }
             else if (dbwTaskNotifications & (1<<BATTERY_STOP_NOTIFICATION)) {
