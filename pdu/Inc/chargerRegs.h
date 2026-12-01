@@ -23,6 +23,7 @@
 #define BQ_DIS_CE_MASK              0x10
 #define BQ_VRECHG_MASK              0xC0   // 0x17 [7:6] recharge threshold
 #define BQ_CHARGE_STAT1_REG         0x21
+#define BQ_WD_STAT_MASK             0x08   // 0x21 [3]: 1 = BQ watchdog expired, registers reset
 #define BQ_CHARGE_STAT2_REG         0x22
 #define BQ_FAULT_STAT_REG           0x24 
 #define BQ_ADC_CONTROL_REG          0x2B

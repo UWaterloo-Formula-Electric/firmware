@@ -128,6 +128,12 @@ void chargerTask(void const *argument){
         ERROR_PRINT("Charger verify failed (part info 0x%02X), charging stays disabled\n", chargerPartData);
     }
 
+    // limits and ADC must be in place before CE is ever enabled
+    bool configOk = chargerAvailable && (chargerApplyConfig() == CHARGER_OK);
+    if (chargerAvailable && !configOk){
+        ERROR_PRINT("Charger config failed, charging stays disabled until it succeeds\n");
+    }
+
     if (registerTaskToWatch(CHARGER_TASK_ID, 2*CHARGER_TASK_PERIOD_MS, false, NULL) != HAL_OK){
         ERROR_PRINT("Failed to register charger task with watch dog!\n");
         Error_Handler();
@@ -148,7 +154,16 @@ void chargerTask(void const *argument){
 
 
     while (1){
-        // CE enable removed from the loop: it comes back in step 5 with the main control lockout check
+        // check-then-act on the lockout must be atomic: main control (higher priority) could
+        // lock between the check and the pin write. No I2C in here: only a GPIO write.
+        taskENTER_CRITICAL();
+        if (configOk && !chargerIsLockedOut()){
+            CHARGE_ENABLE_ON;
+        }
+        else{
+            CHARGE_ENABLE_OFF;
+        }
+        taskEXIT_CRITICAL();
 
         uint8_t chgStat1Level = (READ_CHARGE_STAT_1 == GPIO_PIN_SET);
         uint8_t chgStat2Level = (READ_CHARGE_STAT_2 == GPIO_PIN_SET);
@@ -206,6 +221,15 @@ void chargerTask(void const *argument){
             if (pollOk){
                 DEBUG_PRINT("Charger: state %d, fault 0x%02X, stat1 0x%02X, stat2 0x%02X, vbat raw %u, ibat raw %d, ts raw %u\n",
                     stableState, faultStatData, stat1Data, stat2Data, vBatData, (int16_t)iBatData, tsData);
+            }
+
+            // re-apply when the BQ watchdog expired (it reset ICHG_REG and ADC_EN), or when
+            // the previous apply failed. Only trust WD_STAT if the reads succeeded.
+            if (!configOk || (pollOk && (stat1Data & BQ_WD_STAT_MASK))){
+                configOk = (chargerApplyConfig() == CHARGER_OK);
+                if (!configOk){
+                    ERROR_PRINT("Charger config re-apply failed, charging disabled\n");
+                }
             }
         }
 

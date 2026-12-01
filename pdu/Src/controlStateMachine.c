@@ -12,13 +12,23 @@
 #include "loadSensor.h"
 #include "bsp.h"
 #include "watchdog.h"
+#include "charger.h" // CHARGE_ENABLE_OFF
 
 #define HV_CRITICAL_MAIN_DELAY_TIME_MS 1000
 #define LV_SHUTDOWN_DELAY_TIME_MS 1000
 #define COOLING_DELAY_TIME_MS 1000
 
 FSM_Handle_Struct mainFsmHandle;
+
+// static: only this file can set it; other tasks read it through chargerIsLockedOut()
+static volatile bool chargerLockedOut = false;
+
+bool chargerIsLockedOut(void)
+{
+    return chargerLockedOut;
+}
 TimerHandle_t criticalDelayTimer;
+bool chargeEnableStatus; 
 
 uint32_t runSelfTests(uint32_t event);
 uint32_t motorsOff(uint32_t event);
@@ -139,10 +149,18 @@ HAL_StatusTypeDef startControl()
 
 uint32_t startCriticalFailureDelay()
 {
+    // every fault path passes through here (fatal DTC and unexpected events):
+    // lock first, then drive CE off, so the pin never shows "off" while the lock reads "unlocked"
+    chargerLockedOut = true;
+    CHARGE_ENABLE_OFF;
+
     if (xTimerStart(criticalDelayTimer, 100) != pdPASS) {
         ERROR_PRINT("Failed to start critical delay timer\n");
         return criticalFailure(EV_CriticalDelayElapsed);
     }
+
+    chargeEnableStatus = false;
+    
 
     return STATE_Warning_Critical;
 }
@@ -313,3 +331,4 @@ void hvCriticalDelayCallback(TimerHandle_t timer)
         criticalFailure(EV_CriticalDelayElapsed);
     }
 }
+
