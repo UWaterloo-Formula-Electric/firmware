@@ -1134,51 +1134,135 @@ HAL_StatusTypeDef setMaxChargeCurrent(float maxCurrent)
   return HAL_OK;
 }
 
-/**
- * @brief Sends the maximum charge current and voltage to the charger and waits
- * for the charger to start charging
- *
- * @return HAL_StatusTypeDef
- */
-HAL_StatusTypeDef startCharging()
-{
-    DEBUG_PRINT("Starting charge\n");
-#if IS_BOARD_F7 && defined(ENABLE_CHARGER)
-    return startChargerCommunication(maxChargeVoltage,
-                                     maxChargeCurrent, BATTERY_TASK_ID);
+/// Time the charger gets after its first start command to report that it sees the battery (StartingState 0) with no
+/// faults. On the charge cart it took about 4 s, and 3 s wasn't enough
+#define CHARGER_START_TIMEOUT_MS 10000
+/// The charger sends ChargeStatus about every second, so a status older than this means it has stopped sending
+#define CHARGER_STATUS_MAX_AGE_MS 3000
+/// How often the charger's status is printed, while waiting for it to start and while charging
+#define CHARGER_PRINT_PERIOD_MS 1000
+/// Added to maxChargeCurrent in every start command, as the old continueCharging always did
+#define CHARGER_CURRENT_COMMAND_OFFSET_A 0.2f
 
+/// One charging session's charger state, see serviceCharger
+typedef struct {
+    TickType_t startTick;     ///< When the session's first start command was sent
+    TickType_t lastPrintTick; ///< When the charger's status was last printed
+    bool ready;               ///< Has reported that it sees the battery with no faults since startTick
+} ChargerSession_t;
+
+typedef enum {
+    CHARGER_STARTING,        ///< Not ready yet, and still inside CHARGER_START_TIMEOUT_MS
+    CHARGER_RUNNING,         ///< Ready, and its latest status is recent with no faults
+    CHARGER_FAILED,          ///< Was ready, but now reports a fault or has stopped sending status
+    CHARGER_START_TIMED_OUT, ///< Never got ready within CHARGER_START_TIMEOUT_MS
+} ChargerServiceResult_t;
+
+/**
+ * @brief Sends the charger a start command with the charge limits. It needs one at least every second to keep
+ * charging, so balanceCharge sends one twice a pass
+ */
+static void sendChargerStartCommand(void)
+{
+#if IS_BOARD_F7 && defined(ENABLE_CHARGER)
+    sendChargerCommand(maxChargeVoltage, maxChargeCurrent + CHARGER_CURRENT_COMMAND_OFFSET_A,
+                       true /* start charging */);
 #endif
-    return HAL_OK;
 }
 
 /**
- * @brief Sends messages to the charger. The charger expects a message every
- * second so this needs to be repeatedly called during charging
- *
- * @return HAL_StatusTypeDef
+ * @brief Starts a charging session: sends the first start command and starts the charger's start timeout. Doesn't
+ * wait for the charger, so the cells keep being read while it starts up
  */
-HAL_StatusTypeDef continueCharging()
+static void startChargerSession(ChargerSession_t *session)
+{
+    DEBUG_PRINT("Starting charge, the charger has %lu s to start\n", (unsigned long)(CHARGER_START_TIMEOUT_MS / 1000));
+    session->startTick = xTaskGetTickCount();
+    session->lastPrintTick = session->startTick;
+    session->ready = false;
+    sendChargerStartCommand();
+}
+
+#if IS_BOARD_F7 && defined(ENABLE_CHARGER)
+/**
+ * @brief Prints the charger's latest status in two lines, the first starting with what
+ */
+static void printChargerSessionStatus(const char *what, const ChargerStatus *status, bool statusSinceStart,
+                                      uint32_t statusAgeMs, uint32_t sessionMs)
+{
+    const unsigned long seconds = sessionMs / 1000;
+    const unsigned long tenths = (sessionMs % 1000) / 100;
+    if (!statusSinceStart) {
+        DEBUG_PRINT("%s, %lu.%lu s in: no status from the charger since the first command\n", what, seconds, tenths);
+        return;
+    }
+    DEBUG_PRINT("%s, %lu.%lu s in: %.1f V, %.1f A (status %lu ms old)\n", what, seconds, tenths, status->voltage,
+                status->current, (unsigned long)statusAgeMs);
+    DEBUG_PRINT("  StartingState %u, CommunicationState %u, HWFail %u, OverTemp %u, InputVoltage %u\n",
+                (unsigned)status->StartingStatus, (unsigned)status->CommunicationState, (unsigned)status->HWFail,
+                (unsigned)status->OverTemp, (unsigned)status->InputVoltageStatus);
+}
+#endif
+
+/**
+ * @brief Sends the charger its start command and checks its latest status. Until the charger first reports that it
+ * sees the battery with no faults, a bad status only means it's still starting, for up to CHARGER_START_TIMEOUT_MS
+ *
+ * @return @ref ChargerServiceResult_t
+ */
+static ChargerServiceResult_t serviceCharger(ChargerSession_t *session)
 {
 #if IS_BOARD_F7 && defined(ENABLE_CHARGER)
-   ChargerStatus status;
+    sendChargerStartCommand();
 
-   sendChargerCommand(maxChargeVoltage, maxChargeCurrent + 0.2, true /* start charing */);
+    ChargerStatus status;
+    checkChargerStatus(&status);
+    const uint32_t statusAgeMs = chargerStatusAgeMs(); // UINT32_MAX if none has ever arrived
+    // After the status age, so a status that arrived since startTick is never older than the session
+    const TickType_t now = xTaskGetTickCount();
+    const uint32_t sessionMs = (now - session->startTick) * portTICK_PERIOD_MS;
+    // Only a status that arrived since the first command counts. The status starts out zeroed, which reads as OK, and
+    // one left over from before says nothing about the charger now
+    const bool statusSinceStart = statusAgeMs <= sessionMs;
+    const bool ok = statusSinceStart && statusAgeMs <= CHARGER_STATUS_MAX_AGE_MS && status.OverallState == CHARGER_OK;
+    const bool printDue = (now - session->lastPrintTick) >= pdMS_TO_TICKS(CHARGER_PRINT_PERIOD_MS);
 
-   if (checkChargerStatus(&status) != HAL_OK) {
-      ERROR_PRINT("Failed to get charger status\n");
-      return HAL_ERROR;
-   }
+    if (!session->ready) {
+        if (ok) {
+            session->ready = true;
+            session->lastPrintTick = now;
+            printChargerSessionStatus("Charger ready", &status, statusSinceStart, statusAgeMs, sessionMs);
+            return CHARGER_RUNNING;
+        }
+        if (sessionMs >= CHARGER_START_TIMEOUT_MS) {
+            ERROR_PRINT("Charger didn't start within %lu s\n", (unsigned long)(CHARGER_START_TIMEOUT_MS / 1000));
+            printChargerSessionStatus("Charger", &status, statusSinceStart, statusAgeMs, sessionMs);
+            if (statusSinceStart && status.StartingStatus) {
+                ERROR_PRINT("  StartingState 1: the charger doesn't see the battery at its output\n");
+            }
+            return CHARGER_START_TIMED_OUT;
+        }
+        if (printDue) {
+            session->lastPrintTick = now;
+            printChargerSessionStatus("Waiting for charger", &status, statusSinceStart, statusAgeMs, sessionMs);
+        }
+        return CHARGER_STARTING;
+    }
 
-   if (status.OverallState != CHARGER_OK) {
-      ERROR_PRINT("Charger Fail\n");
-      sendDTC_FATAL_BMU_Charger_ERROR();
-      return HAL_ERROR;
-   }
-
-   DEBUG_PRINT("Charge Current: %f\n", status.current);
-   DEBUG_PRINT("Charge Voltage: %f\n", status.voltage);
+    if (!ok) {
+        ERROR_PRINT("Charger failed while charging\n");
+        printChargerSessionStatus("Charger", &status, statusSinceStart, statusAgeMs, sessionMs);
+        return CHARGER_FAILED;
+    }
+    if (printDue) {
+        session->lastPrintTick = now;
+        printChargerSessionStatus("Charging", &status, statusSinceStart, statusAgeMs, sessionMs);
+    }
+    return CHARGER_RUNNING;
+#else
+    (void)session;
+    return CHARGER_RUNNING;
 #endif
-   return HAL_OK;
 }
 
 /**
@@ -1386,9 +1470,10 @@ bool getLastChargeEnSend(bool *on, bool *queued, uint32_t *ageMs)
  */
 ChargeReturn balanceCharge(Balance_Type_t using_charger)
 {
-    // Start charge
-    if (using_charger && startCharging() != HAL_OK) {
-        return CHARGE_ERROR;
+    // Start charge. The charger gets its start window while this loop keeps reading the cells
+    ChargerSession_t charger = {0};
+    if (using_charger) {
+        startChargerSession(&charger);
     }
 
     bool balancingCells = false; // Are we balancing any cell currently?
@@ -1405,12 +1490,18 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
        batt_ams_unlock_and_yield();
 #endif
        /*
-        * Need to send msg to charger every second to continue charging
+        * The charger needs a start command at least every second to keep charging. One is sent here and one at the
+        * end of the pass, so the gaps are the end of pass delay, or the cell relaxation plus the AMS reads, not both
         */
        if (using_charger && !waitingForBalanceDone) {
-              DEBUG_PRINT("Still Charging\n");
-          if (continueCharging() != HAL_OK) {
-             ERROR_PRINT("Failed to send charge continue message\n");
+          const ChargerServiceResult_t chargerResult = serviceCharger(&charger);
+          if (chargerResult == CHARGER_START_TIMED_OUT) {
+             stopCharging();
+             stopBalance();
+             return CHARGE_ERROR;
+          }
+          if (chargerResult == CHARGER_FAILED) {
+             sendDTC_FATAL_BMU_Charger_ERROR();
              if (boundedContinue()) { continue; }
           }
        }
@@ -1695,6 +1786,10 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
         batt_ams_unlock();
 #endif
+        // The pass's second charger command, see the top of the loop
+        if (using_charger && !waitingForBalanceDone) {
+            sendChargerStartCommand();
+        }
         vTaskDelay(pdMS_TO_TICKS(BATTERY_CHARGE_TASK_PERIOD_MS));
     }
 

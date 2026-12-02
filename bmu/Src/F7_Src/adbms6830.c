@@ -907,6 +907,33 @@ HAL_StatusTypeDef batt_verify_config() {
 	return HAL_OK;
 }
 
+HAL_StatusTypeDef batt_check_config_written(void)
+{
+	static uint8_t readA[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE];
+	static uint8_t readB[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE];
+	if (batt_read_config(readA, readB) != HAL_OK) {
+		return HAL_ERROR;
+	}
+
+	for (int board = 0; board < NUM_BOARDS; board++) {
+		for (int chip = 0; chip < NUM_LTC_CHIPS_PER_BOARD; chip++) {
+			for (int byte = 0; byte < BATT_CONFIG_SIZE; byte++) {
+				if ((m_batt_configA[board][chip][byte] ^ readA[board][chip][byte]) & CFGA_VERIFY_MASK[byte]) {
+					ERROR_PRINT("AMS board %d chip %d config A byte %d reads 0x%02X, wrote 0x%02X\n", board, chip,
+					            byte, readA[board][chip][byte], m_batt_configA[board][chip][byte]);
+					return HAL_ERROR;
+				}
+				if ((m_batt_configB[board][chip][byte] ^ readB[board][chip][byte]) & CFGB_VERIFY_MASK[byte]) {
+					ERROR_PRINT("AMS board %d chip %d config B byte %d reads 0x%02X, wrote 0x%02X\n", board, chip,
+					            byte, readB[board][chip][byte], m_batt_configB[board][chip][byte]);
+					return HAL_ERROR;
+				}
+			}
+		}
+	}
+	return HAL_OK;
+}
+
 
 HAL_StatusTypeDef batt_readBackCellVoltage(float *cell_voltage_array, voltage_operation_t voltage_operation) {
     const uint8_t rd_cmds[5][2] = {

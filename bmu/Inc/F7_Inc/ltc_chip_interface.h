@@ -53,6 +53,9 @@ bool batt_get_balancing_cell_state(int board, int chip, int cell);
 HAL_StatusTypeDef batt_config_discharge_timer(DischargeTimerLength length);
 HAL_StatusTypeDef batt_read_config(uint8_t configA[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE], uint8_t configB[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE]);
 #if LTC_CHIP == ADBMS_CHIP_6830B
+/* Reads config A and B back from every chip and checks the bits batt_verify_config checks (reference on, CTH, OV/UV
+ * thresholds) match what was written. Prints only the first mismatch, and doesn't wait for the reference */
+HAL_StatusTypeDef batt_check_config_written(void);
 HAL_StatusTypeDef batt_read_config_ADSV(
 	uint8_t adsv_a[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE],
 	uint8_t adsv_b[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE],

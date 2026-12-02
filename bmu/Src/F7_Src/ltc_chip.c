@@ -653,6 +653,89 @@ bool batt_cell_can_balance(int cell) {
     return true;
 }
 
+#if LTC_CHIP == ADBMS_CHIP_6830B
+#if OPEN_WIRE_LOG_ENABLED
+// Each cell's open wire ratios over the battery task's tests, see batt_get_open_wire_log
+static float openWireOnLowest[NUM_VOLTAGE_CELLS];
+static float openWireOnHighest[NUM_VOLTAGE_CELLS];
+static float openWireOffLowest[NUM_VOLTAGE_CELLS];
+static float openWireOffHighest[NUM_VOLTAGE_CELLS];
+static uint32_t openWireStrays[NUM_VOLTAGE_CELLS];
+static uint32_t openWireTests = 0;
+
+// Information only. Logs failing tests too, but it's for the passing ones: a tap that goes high resistance for a
+// moment shows here as a stray long before it fails a test
+static void logOpenWireTest(const float *c, const float *sEvenOn, const float *sOddOn)
+{
+    if (openWireTests == 0) {
+        for (int cell = 0; cell < NUM_VOLTAGE_CELLS; cell++) {
+            openWireOnLowest[cell] = INFINITY;
+            openWireOnHighest[cell] = -INFINITY;
+            openWireOffLowest[cell] = INFINITY;
+            openWireOffHighest[cell] = -INFINITY;
+            openWireStrays[cell] = 0;
+        }
+    }
+    for (int cell = 0; cell < NUM_VOLTAGE_CELLS; cell++) {
+        float on, off;
+        if (!batt_cell_can_discharge(cell) || !batt_open_wire_ratios(cell, c[cell], sEvenOn[cell], sOddOn[cell], &on, &off)) {
+            continue;
+        }
+        openWireOnLowest[cell] = fminf(openWireOnLowest[cell], on);
+        openWireOnHighest[cell] = fmaxf(openWireOnHighest[cell], on);
+        openWireOffLowest[cell] = fminf(openWireOffLowest[cell], off);
+        openWireOffHighest[cell] = fmaxf(openWireOffHighest[cell], off);
+        if (float_abs(on - OPEN_WIRE_HEALTHY_ON_RATIO) > OPEN_WIRE_STRAY_RATIO
+            || float_abs(off - OPEN_WIRE_HEALTHY_OFF_RATIO) > OPEN_WIRE_STRAY_RATIO) {
+            openWireStrays[cell]++;
+        }
+    }
+    openWireTests++;
+}
+#endif
+
+bool batt_get_open_wire_log(int cell, float *onLowest, float *onHighest, float *offLowest, float *offHighest,
+                            uint32_t *strays)
+{
+#if OPEN_WIRE_LOG_ENABLED
+    // A cell whose C read 0 V in every test has nothing logged
+    if (cell < 0 || cell >= NUM_VOLTAGE_CELLS || openWireTests == 0 || openWireOnLowest[cell] > openWireOnHighest[cell]) {
+        return false;
+    }
+    *onLowest = openWireOnLowest[cell];
+    *onHighest = openWireOnHighest[cell];
+    *offLowest = openWireOffLowest[cell];
+    *offHighest = openWireOffHighest[cell];
+    *strays = openWireStrays[cell];
+    return true;
+#else
+    (void)cell;
+    (void)onLowest;
+    (void)onHighest;
+    (void)offLowest;
+    (void)offHighest;
+    (void)strays;
+    return false;
+#endif
+}
+
+uint32_t batt_get_open_wire_log_tests(void)
+{
+#if OPEN_WIRE_LOG_ENABLED
+    return openWireTests;
+#else
+    return 0;
+#endif
+}
+
+void batt_reset_open_wire_log(void)
+{
+#if OPEN_WIRE_LOG_ENABLED
+    openWireTests = 0;
+#endif
+}
+#endif
+
 HAL_StatusTypeDef checkForOpenCircuit(bool *readFailed)
 {
     *readFailed = false;
@@ -689,6 +772,12 @@ HAL_StatusTypeDef checkForOpenCircuit(bool *readFailed)
 			return HAL_OK;
 		}
 	}
+
+#if LTC_CHIP == ADBMS_CHIP_6830B && OPEN_WIRE_LOG_ENABLED
+    logOpenWireTest(cell_voltages_pass[OPEN_WIRE_PASS_C], cell_voltages_pass[OPEN_WIRE_PASS_S_EVEN],
+                    cell_voltages_pass[OPEN_WIRE_PASS_S_ODD]);
+#endif
+
     HAL_StatusTypeDef ret = HAL_OK;
 
     for (int cell = 0; cell < NUM_VOLTAGE_CELLS; cell++)
@@ -706,6 +795,19 @@ HAL_StatusTypeDef checkForOpenCircuit(bool *readFailed)
     return ret;
 }
 
+bool batt_open_wire_ratios(int cell, float c, float sEvenOn, float sOddOn, float *switchOn, float *switchOff)
+{
+    if (float_abs(c) < OPEN_WIRE_MIN_DIVISOR_V) {
+        return false;
+    }
+    // The datasheet numbers each chip's channels from 1, so the even channels are the odd 0-based cells
+    const bool evenChannel = ((cell % CELLS_PER_CHIP) % 2) == 1;
+    // No abs(): a negative ratio is a wiring fault too
+    *switchOn = (evenChannel ? sEvenOn : sOddOn) / c;
+    *switchOff = (evenChannel ? sOddOn : sEvenOn) / c;
+    return true;
+}
+
 /*
  * Same per cell criteria as checkForOpenCircuit. Returns NULL if the cell looks connected, otherwise why it looks open.
  * Cells in NO_DISCHARGE_CELLS can't be judged by their S-ADC readings, so they only get the C-ADC check
@@ -719,11 +821,8 @@ const char *batt_open_wire_reason(int cell, float c, float sEvenOn, float sOddOn
         return NULL;
     }
 
-    // The datasheet numbers each chip's channels from 1, so the even channels are the odd 0-based cells
-    const bool evenChannel = ((cell % CELLS_PER_CHIP) % 2) == 1;
-    // No abs(): a negative ratio is a wiring fault too
-    const float ratioSwitchOn = (evenChannel ? sEvenOn : sOddOn) / c;
-    const float ratioSwitchOff = (evenChannel ? sOddOn : sEvenOn) / c;
+    float ratioSwitchOn, ratioSwitchOff;
+    batt_open_wire_ratios(cell, c, sEvenOn, sOddOn, &ratioSwitchOn, &ratioSwitchOff);
     if (ratioSwitchOn < OPEN_WIRE_SWITCH_ON_RATIO_MIN || ratioSwitchOn > OPEN_WIRE_SWITCH_ON_RATIO_MAX) {
         return "switch-on S/C out of range";
     }
@@ -856,16 +955,46 @@ static uint32_t chipResetCount[NUM_DEVICES];
 /// Set when a chip's reset is reported, cleared once its SLEEP flag reads clear, so a reset whose restore fails or
 /// doesn't take is reported once and not again every pass while it's retried
 static bool chipResetReported[NUM_DEVICES];
+/// Set once a failed restore is reported, cleared when a restore takes, so a restore failing every pass prints once
+static bool restoreFailReported = false;
+
+/// Restore attempts per pass before leaving it to the next pass
+#define RESET_RESTORE_ATTEMPTS 2
+
+/*
+ * Writes the configuration and PWM registers back to every chip, checks the configuration took, and only then clears
+ * the flags. Nothing answers a write, and one sent just after the chips wake from sleep can be lost: at start up the
+ * first config read back can be the reset default, and after a sleep a lost write left the chips in standby with the
+ * reference off, so every single shot C-ADC conversion finished too late to be read and read back 0x8000. While the
+ * configuration hasn't taken, the SLEEP flags stay set, so the next pass restores the chips again
+ */
+static HAL_StatusTypeDef restoreResetChips(void)
+{
+    if (batt_write_config() != HAL_OK || batt_write_config_pwm() != HAL_OK) {
+        return HAL_ERROR;
+    }
+    // The clears only work once the reference is back up
+    vTaskDelay(pdMS_TO_TICKS(T_REFUP_MS) + 1);
+    if (batt_spi_wakeup(false) != HAL_OK || batt_check_config_written() != HAL_OK) {
+        return HAL_ERROR;
+    }
+    if (batt_clear_cs_flags() != HAL_OK || batt_clear_ovuv_flags() != HAL_OK || batt_clear_reset_flags() != HAL_OK) {
+        return HAL_ERROR;
+    }
+    return HAL_OK;
+}
 
 /*
  * A chip that power cycled or slept (a brown-out from a connector bounce, a thermal shutdown, or no valid command for
  * about 2 s) comes back with every register at its default: reference off, CTH, VOV/VUV, MUX and discharge settings
  * gone, and all its flags set. Its SLEEP flag says so. Writing the configuration and PWM registers again restores it,
- * every chip getting its current settings, and its flags are cleared once the reference is back up. That also clears
- * flags the other chips set since the last flag check, but only on a pass where a chip reset.
+ * every chip getting its current settings, and its flags are cleared once the reference is back up and the
+ * configuration reads back right (restoreResetChips). That also clears flags the other chips set since the last flag
+ * check, but only on a pass where a chip reset.
  * A chip that shut down from heat gets its balancing turned off first and held off for
  * THERMAL_SHUTDOWN_BALANCE_HOLD_OFF_MS, so restoring it doesn't heat it straight into another shutdown.
- * resets[dev] is only set the pass a reset is first seen
+ * The resets are printed after the restore, since a burst of prints can stall this task for longer than the isoSPI
+ * ports stay up. resets[dev] is only set the pass a reset is first seen
  */
 HAL_StatusTypeDef batt_recover_reset_chips(chip_reset_t resets[NUM_DEVICES])
 {
@@ -895,36 +1024,52 @@ HAL_StatusTypeDef batt_recover_reset_chips(chip_reset_t resets[NUM_DEVICES])
             chipResetCount[dev]++;
 
             if (GETBIT(flags, RDSTATC_THERMAL_SHUTDOWN_BIT)) {
+                // Before the restore, so its PWM write turns this chip's balancing off
                 resets[dev] = CHIP_THERMAL_SHUTDOWN;
                 balanceHeldOff[dev] = true;
                 balanceHeldOffTick[dev] = xTaskGetTickCount();
                 for (int cell = 0; cell < CELLS_PER_CHIP; cell++) {
                     batt_unset_balancing_cell(board, chip, cell);
                 }
-                ERROR_PRINT("WARN: AMS board %d chip %d thermal shutdown, restoring it, no balancing for %lu s\n",
-                            board, chip, THERMAL_SHUTDOWN_BALANCE_HOLD_OFF_MS / 1000UL);
             } else {
                 resets[dev] = CHIP_RESET;
-                ERROR_PRINT("WARN: AMS board %d chip %d power cycled or slept, restoring it\n", board, chip);
             }
-            ERROR_PRINT("AMS board %d chip %d: %lu resets since boot\n", board, chip,
-                        (unsigned long)chipResetCount[dev]);
         }
     }
     if (!anyReset) {
         return HAL_OK;
     }
 
-    if (batt_write_config() != HAL_OK || batt_write_config_pwm() != HAL_OK) {
-        return HAL_ERROR;
+    HAL_StatusTypeDef ret = HAL_ERROR;
+    for (int attempt = 0; attempt < RESET_RESTORE_ATTEMPTS && ret != HAL_OK; attempt++) {
+        ret = restoreResetChips();
     }
-    // The clears only work once the reference is back up
-    vTaskDelay(pdMS_TO_TICKS(T_REFUP_MS) + 1);
-    if (batt_spi_wakeup(false) != HAL_OK || batt_clear_cs_flags() != HAL_OK || batt_clear_ovuv_flags() != HAL_OK
-        || batt_clear_reset_flags() != HAL_OK) {
-        return HAL_ERROR;
+
+    for (int dev = 0; dev < NUM_DEVICES; dev++) {
+        const int board = dev / NUM_LTC_CHIPS_PER_BOARD;
+        const int chip = dev % NUM_LTC_CHIPS_PER_BOARD;
+        if (resets[dev] == CHIP_THERMAL_SHUTDOWN) {
+            ERROR_PRINT("WARN: AMS board %d chip %d thermal shutdown, restoring it, no balancing for %lu s\n",
+                        board, chip, THERMAL_SHUTDOWN_BALANCE_HOLD_OFF_MS / 1000UL);
+        } else if (resets[dev] == CHIP_RESET) {
+            ERROR_PRINT("WARN: AMS board %d chip %d power cycled or slept, restoring it\n", board, chip);
+        } else {
+            continue;
+        }
+        ERROR_PRINT("AMS board %d chip %d: %lu resets since boot\n", board, chip, (unsigned long)chipResetCount[dev]);
     }
-    return HAL_OK;
+
+    if (ret != HAL_OK) {
+        if (!restoreFailReported) {
+            ERROR_PRINT("WARN: AMS chips' restore didn't take after %d tries, retrying next pass\n",
+                        RESET_RESTORE_ATTEMPTS);
+            restoreFailReported = true;
+        }
+    } else if (restoreFailReported) {
+        ERROR_PRINT("AMS chips restored\n");
+        restoreFailReported = false;
+    }
+    return ret;
 }
 
 bool batt_get_cs_diff(int cell, float *latest, float *lowest, float *highest)

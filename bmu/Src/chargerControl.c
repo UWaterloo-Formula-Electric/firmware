@@ -15,10 +15,6 @@
 #include "userCan.h"
 #include "inttypes.h"
 #include <string.h>
-#include "watchdog.h"
-
-#define CHARGER_COMM_START_TIMEOUT_MS 3000
-#define CHARGER_COMM_START_SEND_PERIOD_MS 100
 
 ChargerStatus mStatus = {0};
 
@@ -32,31 +28,6 @@ HAL_StatusTypeDef chargerInit()
    }
 
    return HAL_OK;
-}
-
-HAL_StatusTypeDef startChargerCommunication(float maxVoltage, float maxCurrent, uint32_t watchdogTaskId)
-{
-    ChargerStatus status;
-    uint32_t startTickCount = xTaskGetTickCount();
-    do {
-        sendChargerCommand(maxVoltage, maxCurrent, true /* start charing */);
-        watchdogTaskCheckIn(watchdogTaskId);
-
-        if (checkChargerStatus(&status) != HAL_OK) {
-            ERROR_PRINT("Failed to get charger status\n");
-            return HAL_ERROR;
-        }
-
-        if (xTaskGetTickCount() - startTickCount >= pdMS_TO_TICKS(CHARGER_COMM_START_TIMEOUT_MS))
-        {
-           ERROR_PRINT("Timeout waiting for charger can comms start\n");
-           return HAL_ERROR;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(CHARGER_COMM_START_SEND_PERIOD_MS));
-    } while (status.OverallState != CHARGER_OK);
-
-    return HAL_OK;
 }
 
 HAL_StatusTypeDef sendChargerCommand(float maxVoltage, float maxCurrent, bool startCharging)
@@ -125,24 +96,12 @@ uint32_t chargerStatusAgeMs(void)
    return (xTaskGetTickCount() - mLastStatusTick) * portTICK_PERIOD_MS;
 }
 
+// Doesn't print: balanceCharge prints the status once a second, and chargerStatus prints it on request
 HAL_StatusTypeDef checkChargerStatus(ChargerStatus *statusOut)
 {
    if (statusOut == NULL) {
       ERROR_PRINT("Got null charger status pointer\n");
       return HAL_ERROR;
-   }
-
-   if (mStatus.OverallState != CHARGER_OK)
-   {
-      ERROR_PRINT("Charger State Fail\n");
-      DEBUG_PRINT("Current %f\n", mStatus.current);
-      DEBUG_PRINT("Voltage %f\n", mStatus.voltage);
-      DEBUG_PRINT("HW Fail %u, OverTemp %u, InputVoltageStatus %u\n",
-                      (uint16_t)mStatus.HWFail,
-                      (uint16_t)mStatus.OverTemp, (uint16_t)mStatus.InputVoltageStatus);
-      DEBUG_PRINT("StartingState %u, CommunicationState %u\n",
-                      (uint16_t)mStatus.StartingStatus, (uint16_t)mStatus.CommunicationState);
-      DEBUG_PRINT("\n\n");
    }
 
    memcpy(statusOut, &mStatus, sizeof(ChargerStatus));

@@ -11,6 +11,7 @@
 #include "controlStateMachine_mock.h"
 #include "debug.h"
 #include "string.h"
+#include "math.h"
 #include "state_machine.h"
 #include "FreeRTOS_CLI.h"
 #include "task.h"
@@ -636,10 +637,17 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
             break;
         case 2:
             COMMAND_OUTPUT("IL: IMD %s, CBRB %s, TSMS %s, HW check %s\r\n",
-                           OK_DOWN(getIMD_Status()), CAR_IL_OK_DOWN(getCBRB_Status()), CAR_IL_OK_DOWN(getTSMS_Status()),
+                           OK_DOWN(getIMD_Status()), OK_DOWN(getCBRB_Status()), OK_DOWN(getTSMS_Status()),
                            OK_DOWN(getHwCheck_Status()));
             break;
-        case 3:
+        case 3: {
+            // The raw pins, which charge cart mode doesn't skip. 1 = loop powered at that point
+            char pinsText[80];
+            formatIlRawPins(getIlRawPins(), pinsText, sizeof(pinsText));
+            COMMAND_OUTPUT("IL pins: %s\r\n", pinsText);
+            break;
+        }
+        case 4:
 #if IS_BOARD_F7
             COMMAND_OUTPUT("Commanded: POS %s, NEG %s, PRE %s, AMS relay %s, DCDC %s\r\n",
                            PIN_SET(CONT_POS_GPIO_Port, CONT_POS_Pin) ? "closed" : "open",
@@ -651,7 +659,7 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
             COMMAND_OUTPUT("Contactors: F7 only\r\n");
 #endif
             break;
-        case 4: {
+        case 5: {
             float IBus = 0, VBus = 0, VBatt = 0, packVoltage = 0;
             getIBus(&IBus);
             getVBus(&VBus);
@@ -661,11 +669,11 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
                            packVoltage, VBatt, VBus, IBus);
             break;
         }
-        case 5:
+        case 6:
             COMMAND_OUTPUT("Cells %.3f to %.3f V | Temps %.1f to %.1f C\r\n",
                            VoltageCellMin, VoltageCellMax, TempCellMin, TempCellMax);
             break;
-        case 6: {
+        case 7: {
             uint32_t errors = 0, redErrors = 0;
             getBatteryErrorCounts(&errors, &redErrors);
             COMMAND_OUTPUT("Battery task: fail bits 0x%lX | errors %lu | red errors %lu\r\n",
@@ -1252,7 +1260,7 @@ static const CLI_Command_Definition_t bspdStatusCommandDefinition =
 BaseType_t tsmsStatusCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    COMMAND_OUTPUT("tsms State %s\n", CHARGE_CART_MODE ? "skipped (CHARGE_CART_MODE)" : getTSMS_Status()?"OK":"Fault");
+    COMMAND_OUTPUT("tsms State %s\n", getTSMS_Status()?"OK":"Fault");
     return pdFALSE;
 }
 static const CLI_Command_Definition_t tsmsStatusCommandDefinition =
@@ -1388,7 +1396,7 @@ static const CLI_Command_Definition_t setUnderVoltageLimitCommandDefinition =
 BaseType_t cbrbStatusCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    COMMAND_OUTPUT("cbrb State %s\n", CHARGE_CART_MODE ? "skipped (CHARGE_CART_MODE)" : getCBRB_Status()?"OK":"Fault");
+    COMMAND_OUTPUT("cbrb State %s\n", getCBRB_Status()?"OK":"Fault");
     return pdFALSE;
 }
 
@@ -1738,6 +1746,115 @@ static const CLI_Command_Definition_t getOpenCommandDefinition =
 };
 
 /*
+ * Every cell's open wire ratios on one board, passing or not, to see each channel's margin against the
+ * OPEN_WIRE_SWITCH_ON/OFF limits (ltc_chip.h). Per cell: its C-ADC voltage, its S-ADC reading over that with its own
+ * open wire switch on ("on") and with only its neighbours' on ("off"), and why it fails if it does. Then each chip's
+ * lowest, median and highest "on" ratio. Works with fewer segments connected than NUM_SEGMENTS, like getOpen
+ */
+BaseType_t getOpenBoardCommand(char *writeBuffer, size_t writeBufferLength,
+                               const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B
+    static int line = -1;
+    static int board = 0;
+    static bool deviceOk[NUM_DEVICES];
+    static float c[NUM_VOLTAGE_CELLS];
+    static float sEvenOn[NUM_VOLTAGE_CELLS];
+    static float sOddOn[NUM_VOLTAGE_CELLS];
+
+    if (line == -1) {
+        BaseType_t paramLen;
+        const char *boardParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+        if (boardParam == NULL || sscanf(boardParam, "%d", &board) != 1 || board < 0 || board >= NUM_BOARDS) {
+            COMMAND_OUTPUT("Board must be 0 to %d\r\n", NUM_BOARDS - 1);
+            return pdFALSE;
+        }
+        if (batt_open_wire_scan(deviceOk, c, sEvenOn, sOddOn) != HAL_OK) {
+            COMMAND_OUTPUT("getOpenBoard: AMS read failed\r\n");
+            return pdFALSE;
+        }
+        COMMAND_OUTPUT("Board %d (segment %d): on limits %.2f-%.2f, off limits %.2f-%.2f\r\n", board,
+                       board / NUM_BOARDS_PER_SEGMENT + 1, OPEN_WIRE_SWITCH_ON_RATIO_MIN, OPEN_WIRE_SWITCH_ON_RATIO_MAX,
+                       OPEN_WIRE_SWITCH_OFF_RATIO_MIN, OPEN_WIRE_SWITCH_OFF_RATIO_MAX);
+        line = 0;
+        return pdTRUE;
+    }
+
+    if (line < CELLS_PER_BOARD) {
+        // One line per cell
+        const int cell = board * CELLS_PER_BOARD + line;
+        const int chip = line / CELLS_PER_CHIP;
+        const int channel = line % CELLS_PER_CHIP + 1; // The datasheet's channel number
+        float on, off;
+        if (!deviceOk[board * NUM_LTC_CHIPS_PER_BOARD + chip]) {
+            COMMAND_OUTPUT("Cell %d (#%d) chip %d ch %d: NO REPLY\r\n", cell, cell + 1, chip, channel);
+        } else if (!batt_open_wire_ratios(cell, c[cell], sEvenOn[cell], sOddOn[cell], &on, &off)) {
+            COMMAND_OUTPUT("Cell %d (#%d) chip %d ch %d: C %.4f, C at 0 V\r\n", cell, cell + 1, chip, channel, c[cell]);
+        } else {
+            const char *reason = batt_open_wire_reason(cell, c[cell], sEvenOn[cell], sOddOn[cell]);
+            COMMAND_OUTPUT("Cell %d (#%d) chip %d ch %d: C %.4f on %.3f off %.3f%s%s\r\n", cell, cell + 1, chip,
+                           channel, c[cell], on, off, reason != NULL ? " " : "",
+                           reason != NULL ? reason : (batt_cell_can_discharge(cell) ? "" : " C check only"));
+        }
+    } else {
+        // One summary line per chip, of the cells whose S-ADC readings count
+        const int chip = line - CELLS_PER_BOARD;
+        float ratios[CELLS_PER_CHIP];
+        int lowestCell = -1;
+        int highestCell = -1;
+        int n = 0;
+        for (int i = 0; i < CELLS_PER_CHIP; i++) {
+            const int cell = board * CELLS_PER_BOARD + chip * CELLS_PER_CHIP + i;
+            float on, off;
+            if (!deviceOk[board * NUM_LTC_CHIPS_PER_BOARD + chip] || !batt_cell_can_discharge(cell)
+                || !batt_open_wire_ratios(cell, c[cell], sEvenOn[cell], sOddOn[cell], &on, &off)) {
+                continue;
+            }
+            // Insertion sort, for the median
+            int j = n++;
+            for (; j > 0 && ratios[j - 1] > on; j--) {
+                ratios[j] = ratios[j - 1];
+            }
+            ratios[j] = on;
+            if (j == 0) {
+                lowestCell = cell;
+            }
+            if (j == n - 1) {
+                highestCell = cell;
+            }
+        }
+
+        if (n == 0) {
+            COMMAND_OUTPUT("Chip %d on: no readings\r\n", chip);
+        } else {
+            const float median = (n % 2) ? ratios[n / 2] : (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0f;
+            COMMAND_OUTPUT("Chip %d on: lowest %.3f (cell %d), median %.3f, highest %.3f (cell %d)\r\n", chip,
+                           ratios[0], lowestCell, median, ratios[n - 1], highestCell);
+        }
+
+        if (chip == NUM_LTC_CHIPS_PER_BOARD - 1) {
+            line = -1;
+            return pdFALSE;
+        }
+    }
+
+    line++;
+    return pdTRUE;
+#else
+    COMMAND_OUTPUT("getOpenBoard only supports the ADBMS6830\r\n");
+    return pdFALSE;
+#endif
+}
+
+static const CLI_Command_Definition_t getOpenBoardCommandDefinition =
+{
+    "getOpenBoard",
+    "getOpenBoard <board>:\r\n Every cell's open wire ratios on one AMS board, passing or not, and each chip's spread\r\n",
+    getOpenBoardCommand,
+    1 /* Number of parameters */
+};
+
+/*
  * C-ADC minus S-ADC of every cell, from the redundant readings the battery task takes each pass, for picking CTH. The
  * worst cell first, then one line per cell. Information only
  */
@@ -1805,6 +1922,104 @@ static const CLI_Command_Definition_t csDiffResetCommandDefinition =
     "csDiffReset",
     "csDiffReset:\r\n Clear the csDiff log\r\n",
     csDiffResetCommand,
+    0 /* Number of parameters */
+};
+
+/*
+ * Each cell's open wire ratios over the battery task's open wire tests, to find a sense tap that only goes high
+ * resistance now and then. One line per cell that strayed from a healthy channel's ratios, then the range of every
+ * other cell, to check the healthy ratios fit this pack. Information only
+ */
+BaseType_t owLogCommand(char *writeBuffer, size_t writeBufferLength,
+                        const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B && OPEN_WIRE_LOG_ENABLED
+    static int cell = -1;
+    static int numStrayed = 0;
+    float onLowest, onHighest, offLowest, offHighest;
+    uint32_t strays;
+
+    if (cell == -1) {
+        const uint32_t tests = batt_get_open_wire_log_tests();
+        if (tests == 0) {
+            COMMAND_OUTPUT("owLog: no open wire test logged yet\r\n");
+            return pdFALSE;
+        }
+        COMMAND_OUTPUT("Open wire ratios over %lu tests. A stray is on outside %.3f-%.3f or off outside %.3f-%.3f\r\n",
+                       (unsigned long)tests, OPEN_WIRE_HEALTHY_ON_RATIO - OPEN_WIRE_STRAY_RATIO,
+                       OPEN_WIRE_HEALTHY_ON_RATIO + OPEN_WIRE_STRAY_RATIO,
+                       OPEN_WIRE_HEALTHY_OFF_RATIO - OPEN_WIRE_STRAY_RATIO,
+                       OPEN_WIRE_HEALTHY_OFF_RATIO + OPEN_WIRE_STRAY_RATIO);
+        cell = 0;
+        numStrayed = 0;
+        return pdTRUE;
+    }
+
+    // The next cell that strayed, one per call
+    for (; cell < NUM_VOLTAGE_CELLS; cell++) {
+        if (batt_get_open_wire_log(cell, &onLowest, &onHighest, &offLowest, &offHighest, &strays) && strays > 0) {
+            break;
+        }
+    }
+    if (cell < NUM_VOLTAGE_CELLS) {
+        const int board = cell / CELLS_PER_BOARD;
+        COMMAND_OUTPUT("Cell %d (#%d) board %d chip %d ch %d: on %.3f to %.3f, off %.3f to %.3f, strayed in %lu\r\n",
+                       cell, cell + 1, board, (cell % CELLS_PER_BOARD) / CELLS_PER_CHIP, cell % CELLS_PER_CHIP + 1,
+                       onLowest, onHighest, offLowest, offHighest, (unsigned long)strays);
+        numStrayed++;
+        cell++;
+        return pdTRUE;
+    }
+
+    // Every cell that never strayed together
+    float allOnLowest = INFINITY, allOnHighest = -INFINITY, allOffLowest = INFINITY, allOffHighest = -INFINITY;
+    for (int i = 0; i < NUM_VOLTAGE_CELLS; i++) {
+        if (batt_get_open_wire_log(i, &onLowest, &onHighest, &offLowest, &offHighest, &strays) && strays == 0) {
+            allOnLowest = fminf(allOnLowest, onLowest);
+            allOnHighest = fmaxf(allOnHighest, onHighest);
+            allOffLowest = fminf(allOffLowest, offLowest);
+            allOffHighest = fmaxf(allOffHighest, offHighest);
+        }
+    }
+    if (allOnLowest > allOnHighest) {
+        COMMAND_OUTPUT("%d of %d cells strayed\r\n", numStrayed, NUM_VOLTAGE_CELLS);
+    } else {
+        COMMAND_OUTPUT("%d of %d cells strayed. The rest: on %.3f to %.3f, off %.3f to %.3f\r\n", numStrayed,
+                       NUM_VOLTAGE_CELLS, allOnLowest, allOnHighest, allOffLowest, allOffHighest);
+    }
+    cell = -1;
+    return pdFALSE;
+#else
+    COMMAND_OUTPUT("owLog needs the ADBMS6830 and OPEN_WIRE_LOG_ENABLED\r\n");
+    return pdFALSE;
+#endif
+}
+
+static const CLI_Command_Definition_t owLogCommandDefinition =
+{
+    "owLog",
+    "owLog:\r\n Cells whose open wire ratios strayed from a healthy channel's in the battery task's tests, since boot or owLogReset\r\n",
+    owLogCommand,
+    0 /* Number of parameters */
+};
+
+BaseType_t owLogResetCommand(char *writeBuffer, size_t writeBufferLength,
+                             const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B && OPEN_WIRE_LOG_ENABLED
+    batt_reset_open_wire_log();
+    COMMAND_OUTPUT("Open wire log cleared\r\n");
+#else
+    COMMAND_OUTPUT("owLogReset needs the ADBMS6830 and OPEN_WIRE_LOG_ENABLED\r\n");
+#endif
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t owLogResetCommandDefinition =
+{
+    "owLogReset",
+    "owLogReset:\r\n Clear the owLog log\r\n",
+    owLogResetCommand,
     0 /* Number of parameters */
 };
 
@@ -2418,10 +2633,19 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&getOpenCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
+    if (FreeRTOS_CLIRegisterCommand(&getOpenBoardCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
     if (FreeRTOS_CLIRegisterCommand(&csDiffCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&csDiffResetCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&owLogCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&owLogResetCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&ivtStatusCommandDefinition) != pdPASS) {

@@ -235,6 +235,8 @@ static void recordCommandSent(void)
 HAL_StatusTypeDef spi_tx_rx(uint8_t * tdata, uint8_t * rbuffer,
                             unsigned int len) {
     batt_ams_claim();
+    // Make sure the chain is up, see batt_spi_tx
+    batt_spi_wakeup(false);
     //Make sure rbuffer is large enough for the sending command + receiving bytes
     HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_RESET);
     HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&ISO_SPI_HANDLE, tdata, rbuffer, len, HSPI_TIMEOUT);
@@ -248,6 +250,10 @@ HAL_StatusTypeDef spi_tx_rx(uint8_t * tdata, uint8_t * rbuffer,
 HAL_StatusTypeDef batt_spi_tx(uint8_t *txBuffer, size_t len)
 {
     batt_ams_claim();
+    // Make sure the chain is up, even if the caller didn't wake it or was held up (e.g. by prints) since it did. A
+    // write sent while the isoSPI ports are idle is lost, and nothing answers a write to show it. Does nothing if
+    // there was traffic less than tIDLE ago
+    batt_spi_wakeup(false);
     HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_RESET);
     HAL_StatusTypeDef status = HAL_SPI_Transmit(&ISO_SPI_HANDLE, txBuffer, len, HSPI_TIMEOUT);
     delay_us(2); // t6 = (70ns * numDevices) + 950ns

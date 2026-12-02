@@ -80,6 +80,12 @@
 #define OPEN_WIRE_SWITCH_ON_RATIO_MAX 1.00f
 #define OPEN_WIRE_SWITCH_OFF_RATIO_MIN 0.95f
 #define OPEN_WIRE_SWITCH_OFF_RATIO_MAX 1.05f
+// A healthy rev C channel's ratios, the same to about 0.001 on every channel. The open wire log (owLog CLI command)
+// counts a test as a stray for a cell more than OPEN_WIRE_STRAY_RATIO from these, far tighter than the limits above,
+// to find a sense tap that only goes high resistance now and then
+#define OPEN_WIRE_HEALTHY_ON_RATIO  0.896f
+#define OPEN_WIRE_HEALTHY_OFF_RATIO 1.000f
+#define OPEN_WIRE_STRAY_RATIO       0.01f
 
 // Set to 1 to skip the cells in NO_DISCHARGE_CELLS (ltc_chip.c) in the open wire check and never balance them, for
 // cells whose bleed resistors are removed
@@ -92,6 +98,10 @@
 // Set to 0 to stop logging each cell's averaged C-ADC minus S-ADC difference after every redundant reading (csDiff CLI
 // command). Information only, it never fails a read or faults. Costs one read of every AC and S group per pass
 #define CS_DIFF_LOG_ENABLED (1)
+
+// Set to 0 to stop logging each cell's open wire ratios after every open wire test the battery task runs (owLog CLI
+// command). Information only, it never fails a test or faults
+#define OPEN_WIRE_LOG_ENABLED (1)
 
 // Set to 1 to fault the AMS on a flag the chips set themselves (batt_check_diagnostic_flags). At 0 it's only printed
 #define CS_MISMATCH_FAULT_ENABLED (0) // A cell's averaged C-ADC and S-ADC readings differ by more than CTH
@@ -186,6 +196,9 @@ HAL_StatusTypeDef checkForOpenCircuit(bool *readFailed);
 /* Why one cell's averaged open wire readings look open, or NULL if they look fine: its C-ADC reading (c) and its S-ADC
  * readings with the even channels' switches on (sEvenOn) and with the odd channels' on (sOddOn) */
 const char *batt_open_wire_reason(int cell, float c, float sEvenOn, float sOddOn);
+/* The ratios batt_open_wire_reason judges: the cell's S-ADC reading over its C-ADC reading with its own channel's open
+ * wire switch on (*switchOn) and with only its neighbours' on (*switchOff). False if c is too close to 0 V to divide */
+bool batt_open_wire_ratios(int cell, float c, float sEvenOn, float sOddOn, float *switchOn, float *switchOff);
 #if LTC_CHIP == ADBMS_CHIP_6830B
 /* Open wire readings that work with fewer boards connected than configured. deviceOk[dev] is false if it didn't answer */
 HAL_StatusTypeDef batt_open_wire_scan(bool deviceOk[NUM_DEVICES], float *c, float *sEvenOn, float *sOddOn);
@@ -210,6 +223,13 @@ uint32_t batt_get_cs_diff_samples(int *worstCell);
 /* A chip's die temperature in C: the latest reading and the highest since boot. False if it hasn't been read yet */
 bool batt_get_die_temp(int dev, float *latest, float *highest);
 void batt_reset_cs_diff(void);
+/* A cell's open wire ratios (batt_open_wire_ratios) over the battery task's tests since the last reset of the log: the
+ * lowest and highest of each, and in how many tests it strayed (OPEN_WIRE_STRAY_RATIO). False if none logged yet */
+bool batt_get_open_wire_log(int cell, float *onLowest, float *onHighest, float *offLowest, float *offHighest,
+                            uint32_t *strays);
+/* Number of open wire tests logged */
+uint32_t batt_get_open_wire_log_tests(void);
+void batt_reset_open_wire_log(void);
 #endif
 HAL_StatusTypeDef batt_start_ADC_conversion(void);
 HAL_StatusTypeDef batt_start_ADSV_conversion(void);
