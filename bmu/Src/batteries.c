@@ -31,6 +31,7 @@
 #include "watchdog.h"
 #include "canReceive.h"
 #include "chargerControl.h"
+#include "chargerOvertemp.h"
 #include "state_of_charge.h"
 #include "sense.h"
 #include "bsp.h"
@@ -1181,6 +1182,44 @@ float getSOCFromVoltage(float cellVoltage)
 }
 
 /**
+ * @brief Checks charger overtemp, cell overtemp while charging, and charger
+ * comms. Sends a DTC if charging needs to stop.
+ *
+ * @return CHARGE_CONTINUE, or the reason charging must stop
+ */
+static ChargeDecision_t checkChargeOvertemp(ChargeOtState_t *state)
+{
+#if IS_BOARD_F7 && defined(ENABLE_CHARGER)
+    ChargerStatus status;
+
+    if (checkChargerStatus(&status) != HAL_OK) {
+        ERROR_PRINT("Failed to get charger status\n");
+    }
+
+    ChargeDecision_t decision = chargeOt_decide(state, status.OverTemp,
+                                                msSinceChargerStatus(),
+                                                chargerStatusEverReceived(),
+                                                TempCellMax);
+
+    if (decision == CHARGE_STOP_CHARGER_OT) {
+        ERROR_PRINT("Charger overtemp, stopping charge\n");
+        sendDTC_WARNING_BMU_Charger_OverTemp();
+    } else if (decision == CHARGE_STOP_BATTERY_OT) {
+        ERROR_PRINT("Cell overtemp while charging (%f C), stopping charge\n", TempCellMax);
+        sendDTC_WARNING_BMU_Charge_Cell_OverTemp();
+    } else if (decision == CHARGE_STOP_COMMS_LOST) {
+        ERROR_PRINT("Lost comms with charger, stopping charge\n");
+        sendDTC_WARNING_BMU_Charger_Comms_Lost();
+    }
+
+    return decision;
+#else
+    (void)state;
+    return CHARGE_CONTINUE;
+#endif
+}
+
+/**
  * @brief Performs balance charging.
  *
  * @return @ref ChargeReturn
@@ -1191,6 +1230,10 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
     if (using_charger && startCharging() != HAL_OK) {
         return CHARGE_ERROR;
     }
+
+    // Overtemp/comms check memory, starts fresh every time charging starts
+    ChargeOtState_t chargeOtState;
+    chargeOt_reset(&chargeOtState);
 
     bool balancingCells = false; // Are we balancing any cell currently?
     uint32_t lastBalanceCheck = 0;
@@ -1204,6 +1247,16 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         * Need to send msg to charger every second to continue charging
         */
        if (using_charger && !waitingForBalanceDone) {
+          /*
+           * Must run before continueCharging(), which goes to a fatal fault
+           * after a few charger errors (including charger overtemp)
+           */
+          if (checkChargeOvertemp(&chargeOtState) != CHARGE_CONTINUE) {
+             stopCharging();
+             stopBalance();
+             // Back to HV enable, a person has to start charging again
+             return CHARGE_DONE;
+          }
               DEBUG_PRINT("Still Charging\n");
           if (continueCharging() != HAL_OK) {
              ERROR_PRINT("Failed to send charge continue message\n");

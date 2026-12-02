@@ -22,5 +22,7 @@ HAL_StatusTypeDef startChargerCommunication(float maxVoltage, float maxCurrent, 
 HAL_StatusTypeDef sendChargerCommand(float maxVoltage, float maxCurrent, bool startCharging);
 HAL_StatusTypeDef checkChargerStatus(ChargerStatus *statusOut);
 HAL_StatusTypeDef chargerInit();
+bool chargerStatusEverReceived(void);
+uint32_t msSinceChargerStatus(void);
 
 #endif /* end of include guard: CHARGERCONTROL_H */
