@@ -18,6 +18,28 @@
 
 #define DTC_SEND_FUNCTION CAT(CAT(sendCAN_,BOARD_NAME_UPPER),_DTC)
 
+#ifdef CHARGER_CAN_HANDLE
+// Raw diagnostics for the charger CAN bus: every frame that passes the hardware
+// acceptance filter on the charger handle is counted here, before any parsing.
+// Lets us tell "charger silent" (count stays 0) from "frames arriving but not
+// recognized as ChargeStatus" (count climbs but ChargeStatus never parses).
+static volatile uint32_t chargerRawRxCount = 0;
+static volatile uint32_t chargerRawLastId = 0;
+
+uint32_t getChargerRawRxCount(void) { return chargerRawRxCount; }
+uint32_t getChargerRawLastId(void)  { return chargerRawLastId; }
+
+// The same for the car CAN bus. Extended IDs come from the other boards and the IMD, standard IDs from the IVT and
+// inverter
+static volatile uint32_t carRawExtRxCount = 0;
+static volatile uint32_t carRawExtLastId = 0;
+static volatile uint32_t carRawStdRxCount = 0;
+
+uint32_t getCarRawExtRxCount(void) { return carRawExtRxCount; }
+uint32_t getCarRawExtLastId(void)  { return carRawExtLastId; }
+uint32_t getCarRawStdRxCount(void) { return carRawStdRxCount; }
+#endif
+
 HAL_StatusTypeDef F7_canInit(CAN_HandleTypeDef *hcan)
 {
 #ifdef CHARGER_CAN_HANDLE
@@ -75,12 +97,16 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
     if (RxHeader.IDE == CAN_ID_EXT){  // Only parse data if it is an extended CAN frame
 #ifdef CHARGER_CAN_HANDLE
         if (hcan == &CHARGER_CAN_HANDLE) {
+            chargerRawRxCount++;
+            chargerRawLastId = RxHeader.ExtId;
             if (parseChargerCANData(RxHeader.ExtId, RxData) != HAL_OK) {
                 /*ERROR_PRINT_ISR("Failed to parse charge CAN message id 0x%lX", RxHeader.ExtId);*/
             }
         } else {
+            carRawExtRxCount++;
+            carRawExtLastId = RxHeader.ExtId;
 #endif
-            if (parseCANData(RxHeader.ExtId, RxData) != HAL_OK) { 
+            if (parseCANData(RxHeader.ExtId, RxData) != HAL_OK) {
                 /*ERROR_PRINT_ISR("Failed to parse CAN message id 0x%lX", RxHeader.ExtId);*/
             }
 #ifdef CHARGER_CAN_HANDLE
@@ -89,7 +115,12 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
     }
     /* the IVT-S (shunt) module uses CAN standard IDs*/
     else if (RxHeader.IDE == CAN_ID_STD) {
-        if (parseCANData(RxHeader.StdId, RxData) != HAL_OK) { 
+#ifdef CHARGER_CAN_HANDLE
+        if (hcan != &CHARGER_CAN_HANDLE) {
+            carRawStdRxCount++;
+        }
+#endif
+        if (parseCANData(RxHeader.StdId, RxData) != HAL_OK) {
                 ERROR_PRINT_ISR("Failed to parse CAN message id 0x%lX", RxHeader.StdId);
             }
     }
@@ -110,10 +141,14 @@ void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan)
     if (RxHeader.IDE == CAN_ID_EXT){  // Only parse data if it is an extended CAN frame
 #ifdef CHARGER_CAN_HANDLE
         if (hcan == &CHARGER_CAN_HANDLE) {
+            chargerRawRxCount++;
+            chargerRawLastId = RxHeader.ExtId;
             if (parseChargerCANData(RxHeader.ExtId, RxData) != HAL_OK) {
                 /*ERROR_PRINT_ISR("Failed to parse charge CAN message id 0x%lX", RxHeader.ExtId);*/
             }
         } else {
+            carRawExtRxCount++;
+            carRawExtLastId = RxHeader.ExtId;
 #endif
             if (parseCANData(RxHeader.ExtId, RxData) != HAL_OK) {
                 /*ERROR_PRINT_ISR("Failed to parse CAN message id 0x%lX", RxHeader.ExtId);*/

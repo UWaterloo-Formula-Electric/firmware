@@ -3,6 +3,9 @@
 #define FAULTMONITOR_H
 
 #include "bsp.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 typedef enum faultMonitorBits_e {
     BOTS_FAILED_BIT = 0,
@@ -39,5 +42,11 @@ bool getIMD_Status();
 bool getCBRB_Status();
 bool getTSMS_Status();
 bool getHwCheck_Status();
+
+/* Raw sense pin of every IL point: bit n is the point with faultMonitorBits_e bit n (BOTS ... HW check), 1 when the
+ * loop is powered there. Unlike the get*_Status functions, CHARGE_CART_MODE doesn't force any of them to read OK */
+uint16_t getIlRawPins(void);
+/* Writes pins as "BOTS 1 EBOX 1 ... HW 1" */
+void formatIlRawPins(uint16_t pins, char *buf, size_t len);
 
 #endif /* end of include guard: FAULTMONITOR_H */

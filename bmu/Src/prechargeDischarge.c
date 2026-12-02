@@ -92,7 +92,7 @@ static HAL_StatusTypeDef checkCellVoltages(void)
             ERROR_PRINT("Cell %d is overvoltage at %f Volts\n", i, rawVoltage);
             return HAL_ERROR;
         }
-        if (adjustedVoltage < DEFAULT_LIMIT_UNDERVOLTAGE) {
+        if (adjustedVoltage < LIMIT_UNDERVOLTAGE_TO_START) {
             ERROR_PRINT("Cell %d is undervoltage at %f Volts\n", i, adjustedVoltage);
             return HAL_ERROR;
         }
@@ -369,6 +369,10 @@ Precharge_Discharge_Return_t precharge(Precharge_Type_t prechargeType)
         }
         WAIT_FOR_NEXT_MEASURE_OR_STOP(PRECHARGE_STEP_4_CURRENT_MEASURE_PERIOD_MS,
                                       dbwTaskNotifications);
+        if (dbwTaskNotifications & (1<<STOP_NOTIFICATION)) {
+            DEBUG_PRINT("Precharge Stopped\n");
+            return PCDC_STOPPED;
+        }
         if (xTaskGetTickCount() - startTickCount > PRECHARGE_STEP_4_TIMEOUT) {
             ERROR_PRINT("Precharge timed out\n");
             ERROR_PRINT("INFO: VBUS %f\n", VBus);
@@ -385,7 +389,8 @@ Precharge_Discharge_Return_t precharge(Precharge_Type_t prechargeType)
     ERROR_PRINT("INFO: IBus %f\n", IBus);
 
     if (prechargeType == PC_MotorControllers) {
-        float minPrechargeCurrent = (packVoltage) / PRECHARGE_RESISTOR_OHMS;
+        // Current starts at Vpack / 4700 R when the precharge contactor closes, the least the peak can be
+        float minPrechargeCurrent = (packVoltage) / PRECHARGE_RESISTOR_STAGE_1_OHMS;
         minPrechargeCurrent *= MIN_PRECHARGE_PERCENT_IDEAL_CURRENT;
         DEBUG_PRINT("Info: Max IBus: %f, needed %f\n", maxIBus, minPrechargeCurrent);
         if (!HITL_Precharge_Mode && PRECHARGE_CURRENT_CHECK_ENABLED) {
@@ -434,6 +439,10 @@ Precharge_Discharge_Return_t precharge(Precharge_Type_t prechargeType)
         }
         WAIT_FOR_NEXT_MEASURE_OR_STOP(PRECHARGE_STEP_5_CURRENT_MEASURE_PERIOD_MS,
                                       dbwTaskNotifications);
+        if (dbwTaskNotifications & (1<<STOP_NOTIFICATION)) {
+            DEBUG_PRINT("Precharge Stopped\n");
+            return PCDC_STOPPED;
+        }
         if (xTaskGetTickCount() - startTickCount > PRECHARGE_STEP_5_TIMEOUT) {
             ERROR_PRINT("Precharge timed out\n");
             ERROR_PRINT("INFO: VBUS %f\n", VBus);
@@ -447,7 +456,8 @@ Precharge_Discharge_Return_t precharge(Precharge_Type_t prechargeType)
     DEBUG_PRINT("Precharge step 5 took %lu ticks\n", xTaskGetTickCount() - startTickCount);
 
     if (PC_MotorControllers) {
-        float minIBusSpike = (packVoltage - step4EndVBus) / PRECHARGE_RESISTOR_OHMS;
+        // Step 4 ends above 300 V, so the second stage is in
+        float minIBusSpike = (packVoltage - step4EndVBus) / PRECHARGE_RESISTOR_STAGE_2_OHMS;
         minIBusSpike *= PRECHARGE_STEP_5_PERCENT_IDEAL_CURRENT_REQUIRED;
 
         DEBUG_PRINT("Info: Max IBus: %f, needed %f\n", maxIBus, minIBusSpike);
