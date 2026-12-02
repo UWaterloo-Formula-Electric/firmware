@@ -1141,6 +1141,8 @@ HAL_StatusTypeDef setMaxChargeCurrent(float maxCurrent)
 #define CHARGER_STATUS_MAX_AGE_MS 3000
 /// How often the charger's status is printed, while waiting for it to start and while charging
 #define CHARGER_PRINT_PERIOD_MS 1000
+/// How often balanceCharge prints every AMS chip's die temperature
+#define DIE_TEMP_PRINT_PERIOD_MS 10000
 /// Added to maxChargeCurrent in every start command, as the old continueCharging always did
 #define CHARGER_CURRENT_COMMAND_OFFSET_A 0.2f
 
@@ -1478,11 +1480,13 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 
     bool balancingCells = false; // Are we balancing any cell currently?
     uint32_t lastBalanceCheck = 0;
-    bool waitingForBalanceDone = false; // Set to true when receive stop but still balancing
     bool balanceNowActive = false; // balanceNow override is being applied this loop
     uint32_t dbwTaskNotifications;
     float packVoltage;
     float adjustedPackVoltage;
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+    TickType_t lastDieTempPrintTick = xTaskGetTickCount() - pdMS_TO_TICKS(DIE_TEMP_PRINT_PERIOD_MS); // Print on pass 1
+#endif
 
     while (1) {
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
@@ -1493,7 +1497,7 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         * The charger needs a start command at least every second to keep charging. One is sent here and one at the
         * end of the pass, so the gaps are the end of pass delay, or the cell relaxation plus the AMS reads, not both
         */
-       if (using_charger && !waitingForBalanceDone) {
+       if (using_charger) {
           const ChargerServiceResult_t chargerResult = serviceCharger(&charger);
           if (chargerResult == CHARGER_START_TIMED_OUT) {
              stopCharging();
@@ -1515,6 +1519,14 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         DEBUG_PRINT("Max Cell Temp: %f\n", TempCellMax);
         DEBUG_PRINT("Avg Cell Temp: %f\n", avgTemp);
         DEBUG_PRINT("Min Cell Temp: %f\n", TempCellMin);
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        if (xTaskGetTickCount() - lastDieTempPrintTick >= pdMS_TO_TICKS(DIE_TEMP_PRINT_PERIOD_MS)) {
+            char dieTemps[72];
+            batt_format_die_temps(dieTemps, sizeof(dieTemps));
+            DEBUG_PRINT("Die temps C (* = no balancing): %s\n", dieTemps);
+            lastDieTempPrintTick = xTaskGetTickCount();
+        }
+#endif
         DEBUG_PRINT("__________________________________\n");
         /*
          * Perform cell reading, need to pause any ongoing balance in order to
@@ -1723,36 +1735,27 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 
         if (rc == pdTRUE) {
             if (dbwTaskNotifications & (1<<BATTERY_STOP_NOTIFICATION)) {
+                /*
+                 * A stop ends the session right away, balancing included. It used to keep balancing until the cells
+                 * were balanced, in the charging state with HV up, and with 100 ohm bleed resistors that can take
+                 * days. Balancing doesn't need HV, so a balance session from HV disable is the way to keep going.
+                 * If the stop write fails, the chips' discharge timer (DT_30_SEC) still ends the balancing
+                 */
                 DEBUG_PRINT("Stopping charge\n");
-                if (using_charger && stopCharging() != HAL_OK) {
-                    stopBalance();
-                    return CHARGE_ERROR;
+                if (using_charger) {
+                    stopCharging();
                 }
-                else if (!using_charger) // CLI command to stop was called
-                {
-                    stopBalance();
-                    return CHARGE_STOPPED;
+                if (stopBalance() != HAL_OK) {
+                    ERROR_PRINT("Failed to stop balance, the discharge timer will\n");
                 }
-                else if (balancingCells) {
-                    DEBUG_PRINT("Balance ongoing, waiting for finish\n");
-                    waitingForBalanceDone = true;
-                } else {
-                    DEBUG_PRINT("Not balancing, can stop safely\n");
-                    return CHARGE_DONE;
-                }
+                // A charge has to end in CHARGE_DONE: the FSM answers CHARGE_STOPPED with another stop request and
+                // stays in the charging state
+                return using_charger ? CHARGE_DONE : CHARGE_STOPPED;
             } else if (dbwTaskNotifications & (1<<CHARGE_START_NOTIFICATION)) {
                 DEBUG_PRINT("Received charge start, but already charging\n");
             } else {
                 DEBUG_PRINT("Received invalid notification\n");
             }
-        }
-
-        /*
-         * Check if we are waiting for balance to finish before stop
-         */
-        if (waitingForBalanceDone && !balancingCells) {
-            DEBUG_PRINT("Balance ended, stopping charge\n");
-            return CHARGE_STOPPED;
         }
 
         StateBatteryPowerHV = calculateStateOfPower();
@@ -1787,7 +1790,7 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         batt_ams_unlock();
 #endif
         // The pass's second charger command, see the top of the loop
-        if (using_charger && !waitingForBalanceDone) {
+        if (using_charger) {
             sendChargerStartCommand();
         }
         vTaskDelay(pdMS_TO_TICKS(BATTERY_CHARGE_TASK_PERIOD_MS));

@@ -111,9 +111,9 @@
 // After a thermal shutdown, a chip's balancing stays off this long, or the discharge heats it into another shutdown
 #define THERMAL_SHUTDOWN_BALANCE_HOLD_OFF_MS (5UL * 60UL * 1000UL)
 
-// Each chip's die temperature is read every pass (chipTemps CLI command). Information only: crossing these just prints
-#define DIE_TEMP_WARN_C       (85.0f) // Warn once a chip gets this hot. It shuts itself down around 150 C
-#define DIE_TEMP_WARN_CLEAR_C (75.0f) // and again once it's cooled back below this
+// Each chip's die temperature is read every pass (chipTemps CLI command). It shuts itself down around 150 C
+#define DIE_TEMP_HOT_C  (85.0f) // At or above this, the chip's balancing stops and a warning prints
+#define DIE_TEMP_COOL_C (75.0f) // and stays off until the die is back below this
 
 // PWM duty (0-15) written to the discharge registers while a cell is balancing
 #define BALANCE_PWM_DUTY_MAX (0x0F)
@@ -222,6 +222,9 @@ bool batt_get_cs_diff(int cell, float *latest, float *lowest, float *highest);
 uint32_t batt_get_cs_diff_samples(int *worstCell);
 /* A chip's die temperature in C: the latest reading and the highest since boot. False if it hasn't been read yet */
 bool batt_get_die_temp(int dev, float *latest, float *highest);
+/* Every chip's latest die temperature in C, as "31 32 | 30 33 | ...": a board's chips, then the next board. "--" if
+ * not read yet, and a "*" after a chip whose balancing is held off (too hot, or after a thermal shutdown) */
+void batt_format_die_temps(char *buf, size_t len);
 void batt_reset_cs_diff(void);
 /* A cell's open wire ratios (batt_open_wire_ratios) over the battery task's tests since the last reset of the log: the
  * lowest and highest of each, and in how many tests it strayed (OPEN_WIRE_STRAY_RATIO). False if none logged yet */

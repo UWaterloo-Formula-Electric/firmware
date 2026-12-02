@@ -8,6 +8,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
+#include <stdio.h>
 #include <string.h>
 #include "ltc_chip_interface.h"
 #include "batteries.h"
@@ -192,6 +193,9 @@ static void logCsDiff(void)
 // Chips whose balancing is held off after a thermal shutdown, and since when (batt_recover_reset_chips)
 static bool balanceHeldOff[NUM_DEVICES];
 static TickType_t balanceHeldOffTick[NUM_DEVICES];
+// Chips whose die reached DIE_TEMP_HOT_C and hasn't cooled below DIE_TEMP_COOL_C yet (readDieTemps). Kept through
+// failed reads, so a chip that stops answering stays held off
+static bool dieTempHot[NUM_DEVICES];
 
 static bool isBalanceHeldOff(int board, int chip)
 {
@@ -201,7 +205,7 @@ static bool isBalanceHeldOff(int board, int chip)
         balanceHeldOff[dev] = false;
         ERROR_PRINT("AMS board %d chip %d: balancing allowed again after its thermal shutdown\n", board, chip);
     }
-    return balanceHeldOff[dev];
+    return balanceHeldOff[dev] || dieTempHot[dev];
 }
 #endif
 
@@ -435,14 +439,18 @@ HAL_StatusTypeDef batt_read_cell_voltages_ADSV(float *cell_voltage_array)
 }
 
 #if LTC_CHIP == ADBMS_CHIP_6830B
-// Each chip's die temperature, see batt_get_die_temp. Information only
+// Each chip's die temperature, see batt_get_die_temp
 static float dieTempLatest[NUM_DEVICES];
 static float dieTempHighest[NUM_DEVICES];
 static bool dieTempRead[NUM_DEVICES];
-static bool dieTempWarned[NUM_DEVICES];
 
-// Reads every chip's die temperature (ADAX of ITMP, then status A). A failed read or a reset value just leaves the
-// previous reading, and the warnings only print
+/*
+ * Reads every chip's die temperature (ADAX of ITMP, then status A). A failed read or a reset value just leaves the
+ * previous reading and hot state.
+ * A chip at DIE_TEMP_HOT_C or above stops balancing until it's back below DIE_TEMP_COOL_C (isBalanceHeldOff). This
+ * runs while the battery task has balancing paused for the measurements, so resumeBalance right after already
+ * leaves that chip's cells off
+ */
 static void readDieTemps(void)
 {
     static uint8_t stata[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][STATUS_SIZE];
@@ -471,12 +479,14 @@ static void readDieTemps(void)
             }
             dieTempRead[dev] = true;
 
-            if (!dieTempWarned[dev] && temp >= DIE_TEMP_WARN_C) {
-                ERROR_PRINT("WARN: AMS board %d chip %d die at %.1f C\n", board, chip, temp);
-                dieTempWarned[dev] = true;
-            } else if (dieTempWarned[dev] && temp < DIE_TEMP_WARN_CLEAR_C) {
-                ERROR_PRINT("AMS board %d chip %d die back down to %.1f C\n", board, chip, temp);
-                dieTempWarned[dev] = false;
+            if (!dieTempHot[dev] && temp >= DIE_TEMP_HOT_C) {
+                ERROR_PRINT("WARN: AMS board %d chip %d die at %.1f C, no balancing on it until below %.0f C\n",
+                            board, chip, temp, DIE_TEMP_COOL_C);
+                dieTempHot[dev] = true;
+            } else if (dieTempHot[dev] && temp < DIE_TEMP_COOL_C) {
+                ERROR_PRINT("AMS board %d chip %d die back down to %.1f C, balancing allowed again\n", board, chip,
+                            temp);
+                dieTempHot[dev] = false;
             }
         }
     }
@@ -491,6 +501,29 @@ bool batt_get_die_temp(int dev, float *latest, float *highest)
     *highest = dieTempHighest[dev];
     return true;
 }
+
+void batt_format_die_temps(char *buf, size_t len)
+{
+    size_t used = 0;
+
+    if (len == 0) {
+        return;
+    }
+    buf[0] = '\0';
+    for (int dev = 0; dev < NUM_DEVICES && used < len; dev++) {
+        // A board's chips are separated by a space, boards by " | "
+        const char *sep = (dev == 0) ? "" : (dev % NUM_LTC_CHIPS_PER_BOARD == 0) ? " | " : " ";
+        // Not isBalanceHeldOff, which can change the hold-off state
+        const char *heldOff = (balanceHeldOff[dev] || dieTempHot[dev]) ? "*" : "";
+        const int written = dieTempRead[dev]
+                                ? snprintf(buf + used, len - used, "%s%.0f%s", sep, dieTempLatest[dev], heldOff)
+                                : snprintf(buf + used, len - used, "%s--%s", sep, heldOff);
+        if (written < 0) {
+            break;
+        }
+        used += (size_t)written;
+    }
+}
 #endif
 
 HAL_StatusTypeDef batt_read_cell_voltages_and_temps(float *cell_voltage_array, float *cell_temp_array){
@@ -504,7 +537,7 @@ HAL_StatusTypeDef batt_read_cell_voltages_and_temps(float *cell_voltage_array, f
     }
 
 #if LTC_CHIP == ADBMS_CHIP_6830B
-    // After the thermistor sweep. Information only, so it never fails this read
+    // After the thermistor sweep. Never fails this read
     readDieTemps();
 #endif
 
