@@ -149,13 +149,16 @@ void chargerTask(void const *argument){
     TickType_t xLastWakeTime = xTaskGetTickCount();
 
     // STAT debounce: accept a new state only after CHARGER_STAT_DEBOUNCE_COUNT matching samples in a row
-    // Starts as DISABLED bc CE is driven high at GPIO init
+    // Starts as DISABLED bc CE is driven low at GPIO init
     chargerState_t stableState = CHARGE_DISABLED;
     chargerState_t candidateState = CHARGE_DISABLED;
     uint8_t candidateCount = 0;
 
-    uint8_t pollCount = 0; 
-    uint8_t faultStatData = 0, stat1Data = 0, stat2Data = 0;
+    // Fault latch: once set, CE stays off
+    bool faultLatched = false;
+
+    uint8_t pollCount = 0;
+    uint8_t faultStatData = 0, faultFlagData = 0, stat1Data = 0, stat2Data = 0;
     uint16_t vBatData = 0, iBatData = 0, tsData = 0;
 
     
@@ -163,7 +166,7 @@ void chargerTask(void const *argument){
         // check-then-act on the lockout must be atomic: main control (higher priority) could
         // lock between the check and the pin write. No I2C in here: only a GPIO write.
         taskENTER_CRITICAL();
-        if (configOk && !chargerIsLockedOut()){
+        if (configOk && !faultLatched && !chargerIsLockedOut()){
             CHARGE_ENABLE_ON;
         }
         else{
@@ -201,6 +204,18 @@ void chargerTask(void const *argument){
             if (chargerReadRegister(BQ_FAULT_STAT_REG, &faultStatData) != HAL_OK){
                 ERROR_PRINT("Failed to read fault status register!\n");
                 pollOk = false;
+            }
+            // flags catch faults that came and went between 5 s polls (the chip retries IBAT_OCP after 1 s,
+            // so the live status would usually read clear). Reading clears them: nothing else may read 0x27.
+            if (chargerReadRegister(BQ_FAULT_FLAG_REG, &faultFlagData) != HAL_OK){
+                ERROR_PRINT("Failed to read fault flag register!\n");
+                pollOk = false;
+            }
+            else if (!faultLatched && ((faultStatData | faultFlagData) & BQ_FAULT_LATCH_MASK)){
+                faultLatched = true;
+                CHARGE_ENABLE_OFF; // turning off is always safe, no lockout race to guard
+                ERROR_PRINT("Charger fault latched (status 0x%02X, flags 0x%02X), charging disabled until power cycle\n",
+                    faultStatData, faultFlagData);
             }
             if (chargerReadRegister(BQ_CHARGE_STAT1_REG, &stat1Data) != HAL_OK){
                 ERROR_PRINT("Failed to read charge status 1 register!\n");

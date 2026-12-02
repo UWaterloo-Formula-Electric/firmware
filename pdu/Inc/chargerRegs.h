@@ -27,7 +27,13 @@
 #define BQ_CHARGE_STAT1_REG         0x21
 #define BQ_WD_STAT_MASK             0x08   // 0x21 [3]: 1 = BQ watchdog expired, registers reset
 #define BQ_CHARGE_STAT2_REG         0x22
-#define BQ_FAULT_STAT_REG           0x24 
+#define BQ_FAULT_STAT_REG           0x24   // live fault status
+#define BQ_FAULT_FLAG_REG           0x27   // same bit layout as 0x24, set on any fault since last read, clear on read
+#define BQ_FAULT_VAC_OV_MASK        0x40   // [6] input over-voltage
+#define BQ_FAULT_IBAT_OCP_MASK      0x20   // [5] battery over-current
+#define BQ_FAULT_VBAT_OV_MASK       0x10   // [4] battery over-voltage
+#define BQ_FAULT_CHG_TMR_MASK       0x04   // [2] charge safety timer expired
+#define BQ_FAULT_LATCH_MASK         (BQ_FAULT_VAC_OV_MASK | BQ_FAULT_IBAT_OCP_MASK | BQ_FAULT_VBAT_OV_MASK | BQ_FAULT_CHG_TMR_MASK)
 #define BQ_ADC_CONTROL_REG          0x2B
 #define BQ_ADC_EN_MASK              0x80   // 0x2B [7]
 #define BQ_ADC_RATE_MASK            0x40   // 0x2B [6]: 0 = continuous, 1 = oneshot (default)
