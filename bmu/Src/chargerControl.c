@@ -20,7 +20,12 @@
 #define CHARGER_COMM_START_TIMEOUT_MS 3000
 #define CHARGER_COMM_START_SEND_PERIOD_MS 100
 
-ChargerStatus mStatus = {0};
+// Start as FAIL, so the charger doesn't look healthy before it has sent anything
+ChargerStatus mStatus = {.OverallState = CHARGER_FAIL};
+
+// Set when a ChargeStatus message arrives, used to detect lost charger comms
+static volatile uint32_t lastChargerStatusTick = 0;
+static volatile bool chargerStatusReceived = false;
 
 HAL_StatusTypeDef chargerInit()
 {
@@ -74,6 +79,9 @@ HAL_StatusTypeDef sendChargerCommand(float maxVoltage, float maxCurrent, bool st
 
 void CAN_Msg_ChargeStatus_Callback()
 {
+   // Runs in the CAN interrupt, so use the ISR version
+   lastChargerStatusTick = xTaskGetTickCountFromISR();
+   chargerStatusReceived = true;
 
    uint16_t current = (OutputCurrentHigh<<8) | (OutputCurrentLow & 0xFF);
    uint16_t voltage = (OutputVoltageHigh<<8) | (OutputVoltageLow & 0xFF);
@@ -132,3 +140,13 @@ HAL_StatusTypeDef checkChargerStatus(ChargerStatus *statusOut)
    return HAL_OK;
 }
 
+
+bool chargerStatusEverReceived(void)
+{
+   return chargerStatusReceived;
+}
+
+uint32_t msSinceChargerStatus(void)
+{
+   return (xTaskGetTickCount() - lastChargerStatusTick) * portTICK_PERIOD_MS;
+}
