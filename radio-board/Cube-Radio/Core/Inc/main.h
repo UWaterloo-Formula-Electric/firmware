@@ -57,6 +57,13 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define RF_CS_Pin GPIO_PIN_2
+#define RF_CS_GPIO_Port GPIOA
+#define RF_SDN_Pin GPIO_PIN_1
+#define RF_SDN_GPIO_Port GPIOB
+#define RF_nIRQ_Pin GPIO_PIN_2
+#define RF_nIRQ_GPIO_Port GPIOB
+#define RF_nIRQ_EXTI_IRQn EXTI2_IRQn
 
 /* USER CODE BEGIN Private defines */
 
