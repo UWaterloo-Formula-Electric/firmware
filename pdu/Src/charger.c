@@ -96,6 +96,10 @@ bqCommStatus_t chargerVerifyConfig(void){
     if ((status = chargerCheckReg8(BQ_ADC_CONTROL_REG, BQ_ADC_EN_MASK, BQ_ADC_EN_MASK | BQ_ADC_RATE_MASK)) != CHARGER_OK){
         return status;
     }
+    // PFM off (bit 5 = 0)
+    if ((status = chargerCheckReg8(BQ_POWER_PATH_REG, 0, BQ_EN_PFM_MASK)) != CHARGER_OK){
+        return status;
+    }
     return CHARGER_OK;
 }
 
@@ -113,8 +117,12 @@ bqCommStatus_t chargerApplyConfig(void){
     if (chargerModifyBits(BQ_CONTROL_REG, BQ_VRECHG_MASK, CHARGER_VRECHG_SETTING) != HAL_OK){
         return CHARGER_BUS_ERROR;
     }
-    // ADC on in continuous mode: the default one-shot mode stops after a single conversion
+    // ADC on in continuous mode, the default one shot mode stops after a single conversion
     if (chargerModifyBits(BQ_ADC_CONTROL_REG, BQ_ADC_EN_MASK | BQ_ADC_RATE_MASK, BQ_ADC_EN_MASK) != HAL_OK){
+        return CHARGER_BUS_ERROR;
+    }
+    // PFM off: datasheet 6.3.3.4 recommends EN_PFM = 0 when ITERM < 2 A (ours is 250 mA)
+    if (chargerModifyBits(BQ_POWER_PATH_REG, BQ_EN_PFM_MASK, 0) != HAL_OK){
         return CHARGER_BUS_ERROR;
     }
     return chargerVerifyConfig();
@@ -151,8 +159,6 @@ void chargerTask(void const *argument){
     uint16_t vBatData = 0, iBatData = 0, tsData = 0;
 
     
-
-
     while (1){
         // check-then-act on the lockout must be atomic: main control (higher priority) could
         // lock between the check and the pin write. No I2C in here: only a GPIO write.
@@ -216,11 +222,14 @@ void chargerTask(void const *argument){
                 ERROR_PRINT("Failed to read temperature register!\n");
                 pollOk = false;
             }
-
+    
             // only print a complete, fresh set: a failed read leaves stale data in its variable
             if (pollOk){
                 DEBUG_PRINT("Charger: state %d, fault 0x%02X, stat1 0x%02X, stat2 0x%02X, vbat raw %u, ibat raw %d, ts raw %u\n",
                     stableState, faultStatData, stat1Data, stat2Data, vBatData, (int16_t)iBatData, tsData);
+            }
+            else{ //cant confirm limits, so its better to assume something is wrong and disable charging
+                configOk = false;
             }
 
             // re-apply when the BQ watchdog expired (it reset ICHG_REG and ADC_EN), or when

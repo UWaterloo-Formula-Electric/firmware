@@ -12,6 +12,8 @@
 #define BQ_PART_INFO_REG            0x3D // Part Info Register
 #define BQ_PART_NUM_SHIFT           3    
 #define BQ_PART_NUM_MASK            0x78
+#define BQ_POWER_PATH_REG           0x19
+#define BQ_EN_PFM_MASK              0x20
 #define BQ_DEV_REV_SHIFT            0   
 #define BQ_DEV_REV_MASK             0x07
 #define BQ_PART_INFO_EXPECTED       0x12 
