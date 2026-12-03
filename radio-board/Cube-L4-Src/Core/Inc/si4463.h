@@ -34,10 +34,13 @@
 
 
 /* ---- Timing (datasheet) ---- */
-// TODO: SDN high time, boot wait (Table 9), CTS timeout
+#define SI4463_SDN_HIGH_MS      1U      // ≥10 µs required (datasheet §3.3.2)
+#define SI4463_BOOT_WAIT_MS     15U     // Typical response time (Table 9)
+#define SI4463_CTS_TIMEOUT_MS   50U     // Not in datasheet: ~3x worst case (15 ms boot, Table 9)
 
 /* ---- Return codes ---- */
 // TODO: enum for OK / CTS timeout / bad reply / ...
+
 
 /* ---- Hardware config ---- */
 // TODO: struct holding SPI handle + CS/SDN pins
