@@ -39,8 +39,15 @@
 #define SI4463_CTS_TIMEOUT_MS   50U     // Not in datasheet: ~3x worst case (15 ms boot, Table 9)
 
 /* ---- Return codes ---- */
-// TODO: enum for OK / CTS timeout / bad reply / ...
+typedef enum 
+{
+    SI4463_OK =                 0x00,	// Operation completed successfully
+    SI4463_ERR_SPI =            0x01,	// HAL SPI transfer returned non-OK (error/busy/timeout)
+    SI4463_ERR_CTS_TIMEOUT =    0x02,	// CTS never read 0xFF within SI4463_CTS_TIMEOUT_MS
+    SI4463_ERR_PART_MISMATCH =  0x03,	// PART_INFO returned a part number other than 0x4463
+    SI4463_ERR_INVALID_ARG =    0x04,	// NULL pointer or length out of range
 
+} si4463_status_t;
 
 /* ---- Hardware config ---- */
 // TODO: struct holding SPI handle + CS/SDN pins
