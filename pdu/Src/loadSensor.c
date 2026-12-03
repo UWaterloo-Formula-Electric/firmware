@@ -1,10 +1,12 @@
 /**
  *******************************************************************************
  * @file    loadSensor.c
- * @author	Rijin + Jacky Lim
- * @date    Oct 2024
- * @brief   The driver for the load channel chip (BTS70082EPAXUMA1). This will perform 
- *          current reading for each channel (7 total) and check for fault states.
+ * @author	Rijin + Jacky Lim / Harry and my best buddy claude
+ * @date    Oct 2024 / Dec 2026
+ * @brief   The driver for the load channel current sense on the 2027 PDU.
+ *          2027 design: each switch outputs a scaled down current proportional to the load current on
+ *          its IS pin (I_IS = I_load / kILIS). A 1.2k resistor turns this into a voltage (ISM_x) that
+ *          is routed through two muxes to ADC3. Only enable one mux at a time.
  *
  ******************************************************************************
  */
@@ -23,8 +25,30 @@
 /*------------------------------------------------------Macros-------------------------------------------------------*/
 /*********************************************************************************************************************/
 #define ADC_BUFFER_LENGTH           1
-#define CURRENT_SENS_CHANNELS       7
-#define MUX_TRANSITION_DELAY_US     1       // Actual: 200 ns/V
+
+#define MUX_U801                    0       // MCU_MUX_E0_N
+#define MUX_U802                    1       // MCU_MUX_E1_N
+
+#define DSEL_OUT0                   0       // DSEL low:  OUT0 of every dual switch
+#define DSEL_OUT1                   1       // DSEL high: OUT1 of every dual switch
+#define DSEL_NA                     DSEL_OUT0   // Single channel switches ignore DSEL, put them on low pass
+
+/*********************************************************************************************************************/
+/*------------------------------------------------------Types--------------------------------------------------------*/
+/*********************************************************************************************************************/
+typedef enum {
+    SWITCH_HC,
+    SWITCH_MC,
+    SWITCH_LC,
+    NUM_SWITCH_TYPES
+} SwitchType_t;
+
+typedef struct {
+    uint8_t mux;        // MUX_U801 or MUX_U802
+    uint8_t muxInput;   // which mux input for channel (Y0-Y7)
+    uint8_t dsel;       // required dsel level
+    SwitchType_t type;  // for kILIS
+} LoadChannelCfg_t;
 
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
@@ -34,24 +58,76 @@ extern uint8_t timerInitialized;        // from lvMeasure.c (share the same time
 channelMeas_u channelCurrents;
 uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
 
-// See schematic. It was optimized for short traces
-const uint8_t MUX_MAPPING[NUM_PDU_CHANNELS] = {7, 7, 5, 5, 6, 6, 3, 3, 0, 0, 1, 1, 2, 2};
+/*
+ * See 2027 PDU schematic.
+ * For the dual switches the lower numbered channel is assumed to be on IN0/OUT0 (e.g. MC1 = OUT0, MC2 = OUT1).
+ * TODO: confirm pairing against the schematic.
+ */
+static const LoadChannelCfg_t CHANNEL_CFG[NUM_PDU_CHANNELS] = {
+    [Pump_1_Channel]      = {MUX_U801, 0, DSEL_NA,   SWITCH_HC},    // HC1
+    [Pump_2_Channel]      = {MUX_U801, 1, DSEL_NA,   SWITCH_HC},    // HC2
+    [Radiator_Channel_1]  = {MUX_U801, 2, DSEL_NA,   SWITCH_HC},    // HC3
+    [Radiator_Channel_2]  = {MUX_U801, 3, DSEL_NA,   SWITCH_HC},    // HC4
+    [DCDC_Fans_Channel]   = {MUX_U801, 4, DSEL_NA,   SWITCH_HC},    // HC5
+    [ACC_Fans_Channel_1]  = {MUX_U801, 5, DSEL_NA,   SWITCH_HC},    // HC6
+    [ACC_Fans_Channel_2]  = {MUX_U802, 6, DSEL_NA,   SWITCH_HC},    // HC7
+
+    [VCU_Channel]         = {MUX_U801, 6, DSEL_OUT0, SWITCH_MC},    // MC1 (ISM_MC12)
+    [BMU_Channel]         = {MUX_U801, 6, DSEL_OUT1, SWITCH_MC},    // MC2 (ISM_MC12)
+    [INV_Channel]         = {MUX_U801, 7, DSEL_OUT0, SWITCH_MC},    // MC3 (ISM_MC34)
+    [Motec_Channel]       = {MUX_U801, 7, DSEL_OUT1, SWITCH_MC},    // MC4 (ISM_MC34)
+    [ACC_Fans_Channel_3]  = {MUX_U802, 0, DSEL_OUT0, SWITCH_MC},    // MC5 (ISM_MC56)
+    [Spare_MC6_Channel]   = {MUX_U802, 0, DSEL_OUT1, SWITCH_MC},    // MC6 (ISM_MC56)
+    [Spare_MC7_Channel]   = {MUX_U802, 1, DSEL_OUT0, SWITCH_MC},    // MC7 (ISM_MC78)
+    [Spare_MC8_Channel]   = {MUX_U802, 1, DSEL_OUT1, SWITCH_MC},    // MC8 (ISM_MC78)
+
+    [Brake_Light_Channel] = {MUX_U802, 2, DSEL_OUT0, SWITCH_LC},    // LC1 (ISM_LC12)
+    [Transponder_Channel] = {MUX_U802, 2, DSEL_OUT1, SWITCH_LC},    // LC2 (ISM_LC12)
+    [Lap_Beacon_Channel]  = {MUX_U802, 3, DSEL_OUT0, SWITCH_LC},    // LC3 (ISM_LC34)
+    [Radio_Channel]       = {MUX_U802, 3, DSEL_OUT1, SWITCH_LC},    // LC4 (ISM_LC34)
+    [Spare_LC5_Channel]   = {MUX_U802, 4, DSEL_OUT0, SWITCH_LC},    // LC5 (ISM_LC56)
+    [Spare_LC6_Channel]   = {MUX_U802, 4, DSEL_OUT1, SWITCH_LC},    // LC6 (ISM_LC56)
+    [Spare_LC7_Channel]   = {MUX_U802, 5, DSEL_OUT0, SWITCH_LC},    // LC7 (ISM_LC78)
+    [Spare_LC8_Channel]   = {MUX_U802, 5, DSEL_OUT1, SWITCH_LC},    // LC8 (ISM_LC78)
+};
+
+// different kILIS per switch type, so different conversion factor 
+static const float AMPS_PER_COUNT[NUM_SWITCH_TYPES] = {
+    [SWITCH_HC] = ADC3_COUNTS_TO_AMPS(KILIS_HC),
+    [SWITCH_MC] = ADC3_COUNTS_TO_AMPS(KILIS_MC),
+    [SWITCH_LC] = ADC3_COUNTS_TO_AMPS(KILIS_LC),
+};
+
+static const float ZERO_CURRENT_OFFSET[NUM_SWITCH_TYPES] = {
+    [SWITCH_HC] = ZERO_CURRENT_OFFSET_HC,
+    [SWITCH_MC] = ZERO_CURRENT_OFFSET_MC,
+    [SWITCH_LC] = ZERO_CURRENT_OFFSET_LC,
+};
 
 volatile uint32_t adcData[ADC_BUFFER_LENGTH];
 const char *channelNames[NUM_PDU_CHANNELS] = {  "Pump 1",
                                                 "Pump 2",
+                                                "Rad. Fan 1",
+                                                "Rad. Fan 2",
+                                                "DCDC Fans",
+                                                "Acc. Fans (1+2)",
+                                                "Acc. Fans (3+4)",
                                                 "VCU",
-                                                "BMU",
-                                                "Acc. Fans (1/3)",
-                                                "Motec",
-                                                "Brake Light",
-                                                "Acc. Fans (2/3)",
+                                                "BMU + HVB",
                                                 "Inverter",
-                                                "Rad. Fans (1/2)",
+                                                "Motec",
+                                                "Acc. Fan 5",
+                                                "Spare MC6",
+                                                "Spare MC7",
+                                                "Spare MC8",
+                                                "Brake Light",
                                                 "Transponder",
-                                                "Rad. Fans (2/2)",
-                                                "Acc. Fans (3/3)",
-                                                "Lap Beacon"};
+                                                "Lap Beacon",
+                                                "Radio Board",
+                                                "Spare LC5",
+                                                "Spare LC6",
+                                                "Spare LC7",
+                                                "Spare LC8"};
 
 /*********************************************************************************************************************/
 /*-----------------------------------------------------Helpers-------------------------------------------------------*/
@@ -87,16 +163,70 @@ HAL_StatusTypeDef startADCConversions()
     return HAL_OK;
 }
 
-void selectMuxChannelForRead(uint8_t channel)
+// active low
+void disableSenseMuxes(void)
 {
-    // Configure the MUX based on channel
-    GPIO_PinState muxS1 = ((channel >> 0) & 1) ? GPIO_PIN_SET : GPIO_PIN_RESET;
-    GPIO_PinState muxS2 = ((channel >> 1) & 1) ? GPIO_PIN_SET : GPIO_PIN_RESET;
-    GPIO_PinState muxS3 = ((channel >> 2) & 1) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+    HAL_GPIO_WritePin(MCU_MUX_E0_N_GPIO_Port, MCU_MUX_E0_N_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(MCU_MUX_E1_N_GPIO_Port, MCU_MUX_E1_N_Pin, GPIO_PIN_SET);
+}
 
-    HAL_GPIO_WritePin(CURR_SENSE_MUX_S1_GPIO_Port, CURR_SENSE_MUX_S1_Pin, muxS1);
-    HAL_GPIO_WritePin(CURR_SENSE_MUX_S2_GPIO_Port, CURR_SENSE_MUX_S2_Pin, muxS2);
-    HAL_GPIO_WritePin(CURR_SENSE_MUX_S3_GPIO_Port, CURR_SENSE_MUX_S3_Pin, muxS3);
+// route the given mux input for the given mux to ADC3_IS
+void selectMuxChannelForRead(uint8_t mux, uint8_t input)
+{
+    disableSenseMuxes(); // break before make
+
+    GPIO_PinState muxS0 = ((input >> 0) & 1u) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+    GPIO_PinState muxS1 = ((input >> 1) & 1u) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+    GPIO_PinState muxS2 = ((input >> 2) & 1u) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+
+    HAL_GPIO_WritePin(MCU_MUX_S0_GPIO_Port, MCU_MUX_S0_Pin, muxS0);
+    HAL_GPIO_WritePin(MCU_MUX_S1_GPIO_Port, MCU_MUX_S1_Pin, muxS1);
+    HAL_GPIO_WritePin(MCU_MUX_S2_GPIO_Port, MCU_MUX_S2_Pin, muxS2);
+
+    if (mux == MUX_U801)
+    {
+        HAL_GPIO_WritePin(MCU_MUX_E0_N_GPIO_Port, MCU_MUX_E0_N_Pin, GPIO_PIN_RESET);
+    }
+    else
+    {
+        HAL_GPIO_WritePin(MCU_MUX_E1_N_GPIO_Port, MCU_MUX_E1_N_Pin, GPIO_PIN_RESET);
+    }
+}
+
+// reads every channel that is on the given DSEL level
+void readChannelsOnDsel(uint8_t dsel)
+{
+    HAL_GPIO_WritePin(DSEL_GPIO_Port, DSEL_Pin, (dsel == DSEL_OUT1) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    delay_us(SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US);
+
+    for (uint8_t channel = 0; channel < NUM_PDU_CHANNELS; channel++)
+    {
+        const LoadChannelCfg_t *cfg = &CHANNEL_CFG[channel];
+
+        // we could change the code to read the channels with no dsel on both passes if we want
+        if (cfg->dsel != dsel)
+        {
+            continue;
+        }
+        
+        // enables the right mux and selects the right input for the channel to be read by ADC3
+        selectMuxChannelForRead(cfg->mux, cfg->muxInput);
+        // adc data fills with DMA into the adcData buffer in the background
+
+        // Let the sense line and the ADC_IS filter settle
+        vTaskDelay(pdMS_TO_TICKS(MUX_SETTLING_TIME_MS));
+
+        rawADC3Buffer[channel] = adcData[0];    // for the CLI commands
+
+        // TODO: there is an offset at zero current. Measure it on the 2027 board
+        float counts = (float)rawADC3Buffer[channel] - ZERO_CURRENT_OFFSET[cfg->type];
+        if (counts < 0.0f)
+        {
+            counts = 0.0f;
+        }
+        channelCurrents.meas_a[channel] = counts * AMPS_PER_COUNT[cfg->type];
+        // consider replacing channel currents with something that's not a union in the future
+    }
 }
 
 void printRawChannelADCVals(void) {
@@ -111,6 +241,8 @@ void printChannelCurrent(void) {
     }
 }
 
+// note that AccFan1/2/3 have changed to HC6/7 and MC5
+// TODO: the DCDC fans, the radio board and the spare channels are measured but have no CAN signal yet
 void canPublishCurrents() {
     ChannelCurrentPump1 = channelCurrents.meas_s.Pump_1_Channel_A;
     ChannelCurrentPump2 = channelCurrents.meas_s.Pump_2_Channel_A;
@@ -189,7 +321,7 @@ void loadSensorTask(void *pvParameters)
         Error_Handler();
     }
 
-     // Delay to allow system to turn on
+    // Delay to allow system to turn on
     // vTaskDelay(pdMS_TO_TICKS(100));
     TickType_t xLastWakeTime = xTaskGetTickCount();
 
@@ -204,55 +336,23 @@ void loadSensorTask(void *pvParameters)
     vTaskDelay(pdMS_TO_TICKS(100));
     // TickType_t xLastWakeTime = xTaskGetTickCount();
 
+    disableSenseMuxes();
+
     while (1)
     {
-        // Enable Current Diagnosis
-        HAL_GPIO_WritePin(I_DIAG_SENSE_EN_GPIO_Port, I_DIAG_SENSE_EN_Pin, GPIO_PIN_SET);
+        // Enable Current Diagnosis (DEN is shared by every switch)
+        HAL_GPIO_WritePin(DEN_GPIO_Port, DEN_Pin, GPIO_PIN_SET);
 
-        // Select odd channels to read
-        HAL_GPIO_WritePin(I_DIAG_SENSE_SEL_GPIO_Port, I_DIAG_SENSE_SEL_Pin, GPIO_PIN_SET);
-        delay_us(SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US);
+        // Single channel switches + OUT0 of every dual switch
+        readChannelsOnDsel(DSEL_OUT0);
 
-        // Read the odd channels
-        for (uint8_t channel = 1; channel < NUM_PDU_CHANNELS; channel += 2)
-        {
-            selectMuxChannelForRead(MUX_MAPPING[channel]);
+        // OUT1 of every dual switch
+        readChannelsOnDsel(DSEL_OUT1);
 
-            // TODO: fix this timing issue (worst results with longer delays)
-            // delay_us(MUX_TRANSITION_DELAY_US);
-            // vTaskDelay(pdMS_TO_TICKS(300));
-            vTaskDelay(pdMS_TO_TICKS(1));
+        disableSenseMuxes();
+        HAL_GPIO_WritePin(DSEL_GPIO_Port, DSEL_Pin, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(DEN_GPIO_Port, DEN_Pin, GPIO_PIN_RESET);
 
-
-            rawADC3Buffer[channel] = adcData[0];    // Only reason to save the raw ADC value is for the CLI commands
-
-            // TODO: there is an offset at zero current (see table 22 in the datahseet). Create an adjusted reading
-            // See https://docs.google.com/spreadsheets/d/1q7FbXL-useZ2Z1aKM_nWJUNIhSq9Kkbrv6WAbpqaecs/edit?usp=sharing
-            channelCurrents.meas_a[channel] = ((float)rawADC3Buffer[channel]) / ADC3_TO_AMPS_DIVIDER;
-        }
-
-        // Switch to even channels
-        HAL_GPIO_WritePin(I_DIAG_SENSE_SEL_GPIO_Port, I_DIAG_SENSE_SEL_Pin, GPIO_PIN_RESET);
-        delay_us(SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US);
-
-        // Read the even channels
-        for (uint8_t channel = 0; channel < NUM_PDU_CHANNELS; channel += 2)
-        {
-
-            // TODO: fix the timing
-            selectMuxChannelForRead(MUX_MAPPING[channel]);
-            // delay_us(MUX_TRANSITION_DELAY_US);
-            vTaskDelay(pdMS_TO_TICKS(1));
-
-            rawADC3Buffer[channel] = adcData[0];
-            channelCurrents.meas_a[channel] = ((float)rawADC3Buffer[channel] - 19) / ADC3_TO_AMPS_DIVIDER;
-        }
-
-        // Disable current diagnosis on all load channels
-        // (Select pins do not matter since line is high impedance.)
-        HAL_GPIO_WritePin(I_DIAG_SENSE_EN_GPIO_Port, I_DIAG_SENSE_EN_Pin, GPIO_PIN_RESET);
-
-        // At this point, all current sens buffers must have been filled with current data. 
         canPublishCurrents();
 
         watchdogTaskCheckIn(LOAD_SENSOR_TASK_ID);

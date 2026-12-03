@@ -1,8 +1,11 @@
 /**
  *******************************************************************************
  * @file    loadSensor.h
- * @author	Rijin + Jacky Lim
- * @date    Oct 2024
+ * @author	Rijin + Jacky Lim / Harry 
+ * @date    Oct 2024 / Dec 2026
+ *
+ * 2027 PDU: 23 load channels sensed through two 8:1 muxes (U801, U802) that
+ * share one ADC line (ADC_IS)
  *
  *******************************************************************************
  */
@@ -14,39 +17,70 @@
 /*********************************************************************************************************************/
 #include <stdint.h>
 
+/*
+ * channels listed in board order (HC1-7, MC1-8, LC1-8), matching the load notes on the 2027 PDU schematic.
+ * Names of loads that already existed on the 2025 PDU are unchanged so other files keep working.
+ */
 typedef enum PDU_Channels_t {
-    Pump_1_Channel,     // Channel 1
-    Pump_2_Channel,     // Channel 2
-    VCU_Channel,        // Channel 3
-    BMU_Channel,        // Channel 4
-    ACC_Fans_Channel_1, // Channel 5
-    Motec_Channel,      // Channel 6
-    Brake_Light_Channel,// Channel 7
-    ACC_Fans_Channel_2, // Channel 8
-    INV_Channel,        // Channel 9
-    Radiator_Channel_1, // Channel 10
-    Transponder_Channel,// Channel 11
-    Radiator_Channel_2, // Channel 12
-    ACC_Fans_Channel_3, // Channel 13
-    Lap_Beacon_Channel, // Channel 14
+    // High current switches (BTS7002-1EPP, single channel)
+    Pump_1_Channel,         // HC1
+    Pump_2_Channel,         // HC2
+    Radiator_Channel_1,     // HC3: Rad fan 1
+    Radiator_Channel_2,     // HC4: Rad fan 2
+    DCDC_Fans_Channel,      // HC5: DCDC stage 1 and 2 fans
+    ACC_Fans_Channel_1,     // HC6: Acc fans 1 and 2
+    ACC_Fans_Channel_2,     // HC7: Acc fans 3 and 4
+
+    // Medium current switches (BTS7008-2EPA, dual channel)
+    VCU_Channel,            // MC1
+    BMU_Channel,            // MC2: BMU + HVB
+    INV_Channel,            // MC3
+    Motec_Channel,          // MC4
+    ACC_Fans_Channel_3,     // MC5: Acc fan 5
+    Spare_MC6_Channel,      // MC6
+    Spare_MC7_Channel,      // MC7
+    Spare_MC8_Channel,      // MC8
+
+    // Low current switches (BTS7040-2EPA, dual channel)
+    Brake_Light_Channel,    // LC1
+    Transponder_Channel,    // LC2
+    Lap_Beacon_Channel,     // LC3
+    Radio_Channel,          // LC4: Radio board
+    Spare_LC5_Channel,      // LC5
+    Spare_LC6_Channel,      // LC6
+    Spare_LC7_Channel,      // LC7
+    Spare_LC8_Channel,      // LC8
     NUM_PDU_CHANNELS
 } PDU_Channels_t;
 
+// Must stay in the same order as PDU_Channels_t (it is overlaid on meas_a below)
+// consider replacing with not a union in the future
 typedef struct {
     float Pump_1_Channel_A;
     float Pump_2_Channel_A;
+    float Radiator_Channel_1_A;
+    float Radiator_Channel_2_A;
+    float DCDC_Fans_Channel_A;
+    float ACC_Fans_Channel_1_A;
+    float ACC_Fans_Channel_2_A;
+
     float VCU_Channel_A;
     float BMU_Channel_A;
-    float ACC_Fans_Channel_1_A;
-    float Motec_Channel_A;
-    float Brake_Light_Channel_A;
-    float ACC_Fans_Channel_2_A;
     float INV_Channel_A;
-    float Radiator_Channel_1_A;
-    float Transponder_Channel_A;
-    float Radiator_Channel_2_A;
+    float Motec_Channel_A;
     float ACC_Fans_Channel_3_A;
+    float Spare_MC6_Channel_A;
+    float Spare_MC7_Channel_A;
+    float Spare_MC8_Channel_A;
+
+    float Brake_Light_Channel_A;
+    float Transponder_Channel_A;
     float Lap_Beacon_Channel_A;
+    float Radio_Channel_A;
+    float Spare_LC5_Channel_A;
+    float Spare_LC6_Channel_A;
+    float Spare_LC7_Channel_A;
+    float Spare_LC8_Channel_A;
 } ChannelMeas_t;
 
 // This union allows us to print out the data easily
@@ -61,13 +95,35 @@ extern uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
 /*********************************************************************************************************************/
-#define MUX_CHANNELS 7
+#define NUM_SENSE_MUXES     2   // U801 (enable MCU_MUX_E0_N) and U802 (enable MCU_MUX_E1_N)
+#define MUX_INPUTS_PER_MUX  8   // NX3L4051: Y0 - Y7
 
 #define LOAD_SENSOR_TASK_INTERVAL_MS 100
 #define SETTLING_TIME_AFTER_CHANNEL_CHANGE_LOW_TO_HIGH_US 20    // Taking max interval as per datasheet (needs to be checked)
 #define SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US 20    // Taking max interval as per datasheet (needs to be checked)
+#define MUX_SETTLING_TIME_MS 2  // Wait after selecting a mux input before taking the ADC reading
 
-#define ADC3_TO_AMPS_DIVIDER (1 / (((3.3/4096) / 330) * 5500)) // 1 / ([(3.3/4096) / 330] * 5500)
+/*
+ * Current sense conversion.
+ *   The switch sources I_IS = I_load / kILIS out of its IS pin into a sense resistor R_IS to ground.
+ *   V_adc  = I_IS * R_IS
+ *   I_load = (raw * 3.3 / 4096) / R_IS * kILIS
+ * R_IS is 1.2k on every channel of the 2027 PDU
+ */
+#define ADC3_VREF_V         3.3f
+#define ADC3_FULL_SCALE     4096.0f
+#define I_SENSE_RESISTOR_OHM 1200.0f
+
+#define KILIS_HC 22700.0f   // BTS7002-1EPP. TODO: confirm against the datasheet
+#define KILIS_MC 5450.0f    // BTS7008-2EPA (datasheet typ. at nominal load)
+#define KILIS_LC 1800.0f    // BTS7040-2EPA (datasheet typ. at nominal load)
+
+#define ADC3_COUNTS_TO_AMPS(kilis) (((ADC3_VREF_V / ADC3_FULL_SCALE) / I_SENSE_RESISTOR_OHM) * (kilis))
+
+// ADC counts read at zero load current. TODO: measure on the 2027 board
+#define ZERO_CURRENT_OFFSET_HC 0.0f
+#define ZERO_CURRENT_OFFSET_MC 0.0f
+#define ZERO_CURRENT_OFFSET_LC 0.0f
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Prototypes------------------------------------------------*/
