@@ -6,6 +6,7 @@
 #include "FreeRTOS_CLI.h"
 #include "lvMeasure.h"
 #include "loadSensor.h"
+#include "tempSensor.h"
 #include "canReceive.h"
 #include "pdu_can.h"
 
@@ -616,6 +617,35 @@ static const CLI_Command_Definition_t auxEnableCommandDefinition =
     2 /* Number of parameters */
 };
 
+BaseType_t getPduTemp(char *writeBuffer, size_t writeBufferLength, const char *commandString)
+{
+    (void)commandString;
+
+    GPIO_PinState alertPin = READ_TEMP_ALERT_PIN;
+    const char *alertStr = (alertPin == GPIO_PIN_RESET) ? "ACTIVE" : "INACTIVE";
+
+    if (tempSensorIsReadingValid())
+    {
+        COMMAND_OUTPUT("PDU Temp: %.2f C (ALERT=%s)\r\n",
+                       tempSensorGetLastTempC(),
+                       alertStr);
+    }
+    else
+    {
+        COMMAND_OUTPUT("PDU Temp: INVALID (ALERT=%s)\r\n", alertStr);
+    }
+
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t getPduTempCommandDefinition =
+{
+    "getPduTemp",
+    "getPduTemp:\r\n Print cached PDU board temperature and ALERT pin state\r\n",
+    getPduTemp,
+    0 /* Number of parameters */
+};
+
 HAL_StatusTypeDef mockStateMachineInit()
 {
     if (FreeRTOS_CLIRegisterCommand(&debugUartOverCanCommandDefinition) != pdPASS) {
@@ -670,6 +700,9 @@ HAL_StatusTypeDef mockStateMachineInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&getBusMeasurementCommandDefinition) != pdPASS){
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&getPduTempCommandDefinition) != pdPASS){
         return HAL_ERROR;
     }
 
