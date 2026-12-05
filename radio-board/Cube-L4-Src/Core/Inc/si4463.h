@@ -50,9 +50,22 @@ typedef enum
 } si4463_status_t;
 
 /* ---- Hardware config ---- */
-// TODO: struct holding SPI handle + CS/SDN pins
+typedef struct
+{
+	SPI_HandleTypeDef *spi_handle;
+	GPIO_TypeDef *cs_port;
+	uint16_t cs_pin;
+	GPIO_TypeDef *sdn_port;
+	uint16_t sdn_pin;
+	GPIO_TypeDef *nirq_port;
+	uint16_t nirq_pin;
+
+}si4463_config_t;
 
 /* ---- API ---- */
-// TODO: reset, send command, wait for CTS, read reply, get part info
+si4463_status_t si4463_init(const si4463_config_t *si4463_config);
+
+si4463_status_t si4463_get_part_info(const si4463_config_t *si4463_config, uint16_t *part_number);
+
 
 #endif /* SI4463_H */
