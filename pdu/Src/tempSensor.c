@@ -23,6 +23,8 @@
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Prototypes------------------------------------------------*/
 /*********************************************************************************************************************/
+static void setReadingState(float tempC, bool valid);
+static void tempSensorRecoverI2C(void);
 static void handleOverTempWarning(float tempC, TickType_t now);
 
 /*********************************************************************************************************************/
@@ -32,23 +34,53 @@ static void handleOverTempWarning(float tempC, TickType_t now);
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
 /*********************************************************************************************************************/
-// Cached reading state so getters and periodic CAN publishes don't block on I2C
-static float lastTempC = 0.0f;
-static bool readingValid = false;
+// Cached reading state guarded by critical sections so getters and CAN publishes don't block on I2C
+static volatile float lastTempC = 0.0f;
+static volatile bool readingValid = false;
 static bool sensorInitialized = false;
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Definition------------------------------------------------*/
 /*********************************************************************************************************************/
 
+static void setReadingState(float tempC, bool valid)
+{
+    taskENTER_CRITICAL();
+    if (valid)
+    {
+        lastTempC = tempC;
+    }
+    readingValid = valid;
+    taskEXIT_CRITICAL();
+}
+
+static void tempSensorRecoverI2C(void)
+{
+    // Reset STM32 I2C1 peripheral to clear HAL_BUSY / bus-lockup states and force re-init
+    HAL_I2C_DeInit(&hi2c1);
+    MX_I2C1_Init();
+    sensorInitialized = false;
+    setReadingState(0.0f, false);
+}
+
 /**
  * @brief  Verify P3T1755 presence on I2C1 and apply default continuous-conversion config.
- * @retval HAL_OK on success, HAL_ERROR if the sensor does not ACK or write fails.
+ * @retval HAL_OK on success, HAL_BUSY/HAL_ERROR if the sensor does not ACK or write fails.
  */
 HAL_StatusTypeDef tempSensorInit(void)
 {
     // Ping 7-bit address 0x48 (shifted left to 0x90 for STM32 HAL) and wait for an ACK on the 9th clock
-    if (HAL_I2C_IsDeviceReady(&I2C_HANDLE, P3T1755_I2C_ADDR_HAL, 2U, TEMP_SENSOR_I2C_TIMEOUT_MS) != HAL_OK)
+    HAL_StatusTypeDef status = HAL_I2C_IsDeviceReady(&I2C_HANDLE,
+                                                     P3T1755_I2C_ADDR_HAL,
+                                                     2U,
+                                                     TEMP_SENSOR_I2C_TIMEOUT_MS);
+    if (status == HAL_BUSY)
+    {
+        ERROR_PRINT("I2C1 busy during P3T1755 init; resetting peripheral\n");
+        tempSensorRecoverI2C();
+        return HAL_BUSY;
+    }
+    if (status != HAL_OK)
     {
         ERROR_PRINT("P3T1755 temperature sensor not responding on I2C\n");
         return HAL_ERROR;
@@ -56,13 +88,20 @@ HAL_StatusTypeDef tempSensorInit(void)
 
     // Write Conf (0x01) explicitly so continuous 55 ms conversion is guaranteed even after a warm MCU reset (Datasheet Sec. 7.5.3, Table 13/19)
     uint8_t conf = P3T1755_CONF_DEFAULT;
-    if (HAL_I2C_Mem_Write(&I2C_HANDLE,
-                          P3T1755_I2C_ADDR_HAL,
-                          P3T1755_REG_CONF,
-                          I2C_MEMADD_SIZE_8BIT,
-                          &conf,
-                          sizeof(conf),
-                          TEMP_SENSOR_I2C_TIMEOUT_MS) != HAL_OK)
+    status = HAL_I2C_Mem_Write(&I2C_HANDLE,
+                               P3T1755_I2C_ADDR_HAL,
+                               P3T1755_REG_CONF,
+                               I2C_MEMADD_SIZE_8BIT,
+                               &conf,
+                               sizeof(conf),
+                               TEMP_SENSOR_I2C_TIMEOUT_MS);
+    if (status == HAL_BUSY)
+    {
+        ERROR_PRINT("I2C1 busy writing P3T1755 config; resetting peripheral\n");
+        tempSensorRecoverI2C();
+        return HAL_BUSY;
+    }
+    if (status != HAL_OK)
     {
         ERROR_PRINT("Failed to configure P3T1755 config register\n");
         return HAL_ERROR;
@@ -74,7 +113,7 @@ HAL_StatusTypeDef tempSensorInit(void)
 /**
  * @brief  Read and convert the P3T1755 Temp register (0x00) into degrees Celsius.
  * @param  tempC Output pointer for the converted temperature.
- * @retval HAL_OK on success, HAL_ERROR or HAL status on invalid input / I2C failure.
+ * @retval HAL_OK on success, HAL_BUSY on bus lockup, HAL_ERROR on invalid input/frame/range or I2C failure.
  */
 HAL_StatusTypeDef tempSensorReadTempC(float *tempC)
 {
@@ -97,27 +136,48 @@ HAL_StatusTypeDef tempSensorReadTempC(float *tempC)
         return status;
     }
 
-    // Temp is 12-bit two's complement packed MSB-first: raw[0]=T11..T4, raw[1][7:4]=T3..T0, raw[1][3:0]=0 (Tables 16-17, p. 17)
-    uint16_t raw12 = (uint16_t)(((uint16_t)raw[0] << 4U) | ((uint16_t)raw[1] >> 4U));
-    if ((raw12 & 0x0800U) != 0U)
+    // Lower 4 bits of Byte 2 are always 0 (Datasheet Table 17, p. 17); non-zero indicates bus corruption
+    if ((raw[1] & 0x0FU) != 0U)
     {
-        // Sign-extend bit 11 across bits [15:12] so negative temperatures stay negative when cast to int16_t
-        raw12 |= 0xF000U;
+        return HAL_ERROR;
     }
 
-    // Scale by 0.0625 C/LSB (Datasheet Table 29, p. 26)
-    *tempC = (float)(int16_t)raw12 * P3T1755_TEMP_LSB_C;
+    // Temp is 12-bit two's complement left-aligned in 16 bits; divide exact multiple of 16 to sign-extend portably
+    int16_t raw16 = (int16_t)(((uint16_t)raw[0] << 8U) | (uint16_t)raw[1]);
+    int16_t raw12 = raw16 / 16;
+
+    // Scale by 0.0625 C/LSB (Datasheet Table 29, p. 26) and enforce sensor operating bounds [-40, +125] C (Table 28, p. 26)
+    float decodedTempC = (float)raw12 * P3T1755_TEMP_LSB_C;
+    if ((decodedTempC < P3T1755_MIN_TEMP_C) || (decodedTempC > P3T1755_MAX_TEMP_C))
+    {
+        return HAL_ERROR;
+    }
+
+    *tempC = decodedTempC;
     return HAL_OK;
 }
 
-float tempSensorGetLastTempC(void)
+/**
+ * @brief  Atomically retrieve the latest cached board temperature and validity flag.
+ * @param  tempC Output pointer written only when the cached reading is valid.
+ * @retval true if a valid reading is available, false otherwise.
+ */
+bool tempSensorGetReading(float *tempC)
 {
-    return lastTempC;
-}
+    bool valid = false;
+    float cachedTemp = 0.0f;
 
-bool tempSensorIsReadingValid(void)
-{
-    return readingValid;
+    taskENTER_CRITICAL();
+    valid = readingValid;
+    cachedTemp = lastTempC;
+    taskEXIT_CRITICAL();
+
+    if (valid && (tempC != NULL))
+    {
+        *tempC = cachedTemp;
+    }
+
+    return valid;
 }
 
 /**
@@ -169,11 +229,20 @@ void tempSensorTask(void *pvParameters)
     sensorInitialized = (tempSensorInit() == HAL_OK);
     watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
 
+    if (sensorInitialized)
+    {
+        // At Conf=0x28, first conversion takes 55 ms typical; Temp returns 0x0000 until done (Sec. 7.5.2, p. 17; Table 21, p. 19)
+        vTaskDelay(pdMS_TO_TICKS(TEMP_SENSOR_FIRST_CONV_DELAY_MS));
+        watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
+    }
+
     TickType_t xLastWakeTime = xTaskGetTickCount();
     TickType_t lastInitRetryTick = xLastWakeTime;
     TickType_t lastPublishTick = xLastWakeTime;
     TickType_t lastI2cErrorLogTick = xLastWakeTime;
     bool hasLoggedI2cError = false;
+    bool hasPublished = false;
+    uint8_t consecutiveReadErrors = 0U;
 
     while (1)
     {
@@ -186,42 +255,61 @@ void tempSensorTask(void *pvParameters)
             {
                 sensorInitialized = (tempSensorInit() == HAL_OK);
                 lastInitRetryTick = now;
+                if (sensorInitialized)
+                {
+                    consecutiveReadErrors = 0U;
+                    // Wait 70 ms for first conversion before reading on the next loop pass
+                    watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
+                    vTaskDelay(pdMS_TO_TICKS(TEMP_SENSOR_FIRST_CONV_DELAY_MS));
+                    xLastWakeTime = xTaskGetTickCount();
+                }
             }
         }
         else
         {
             float tempC = 0.0f;
-            if (tempSensorReadTempC(&tempC) == HAL_OK)
+            HAL_StatusTypeDef readStatus = tempSensorReadTempC(&tempC);
+            if (readStatus == HAL_OK)
             {
-                lastTempC = tempC;
-                readingValid = true;
+                consecutiveReadErrors = 0U;
+                setReadingState(tempC, true);
                 hasLoggedI2cError = false;
                 handleOverTempWarning(tempC, now);
             }
             else
             {
                 // Invalidate cached reading so stale/zero data isn't published to CAN, and rate-limit error logs
-                readingValid = false;
+                setReadingState(0.0f, false);
+                consecutiveReadErrors++;
+
                 if (!hasLoggedI2cError || (now - lastI2cErrorLogTick) >= pdMS_TO_TICKS(TEMP_SENSOR_I2C_ERROR_LOG_PERIOD_MS))
                 {
                     ERROR_PRINT("Failed to read P3T1755 temperature\n");
                     lastI2cErrorLogTick = now;
                     hasLoggedI2cError = true;
                 }
+
+                // Recover I2C1 on bus lockup (HAL_BUSY) or 5 consecutive read failures, then back off to 5 s re-init
+                if ((readStatus == HAL_BUSY) || (consecutiveReadErrors >= TEMP_SENSOR_MAX_CONSECUTIVE_ERRORS))
+                {
+                    tempSensorRecoverI2C();
+                    consecutiveReadErrors = 0U;
+                    lastInitRetryTick = now;
+                }
             }
         }
 
-        // Publish PDU_Temp to CAN every 5000 ms to match the PDU's other diagnostic publish periods
-        if ((now - lastPublishTick) >= pdMS_TO_TICKS(TEMP_SENSOR_CAN_PUBLISH_INTERVAL_MS))
+        // Publish immediately on the first valid sample, then every 5000 ms to match PDU diagnostic publish cadence
+        float publishTempC = 0.0f;
+        if (tempSensorGetReading(&publishTempC) &&
+            (!hasPublished || ((now - lastPublishTick) >= pdMS_TO_TICKS(TEMP_SENSOR_CAN_PUBLISH_INTERVAL_MS))))
         {
-            if (readingValid)
+            PDU_Temp = publishTempC;
+            if (sendCAN_PDU_Temperature() != HAL_OK)
             {
-                PDU_Temp = lastTempC;
-                if (sendCAN_PDU_Temperature() != HAL_OK)
-                {
-                    ERROR_PRINT("Publish PDU temperature failed!\n");
-                }
+                ERROR_PRINT("Publish PDU temperature failed!\n");
             }
+            hasPublished = true;
             lastPublishTick = now;
         }
 

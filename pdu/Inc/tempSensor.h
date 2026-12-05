@@ -24,7 +24,9 @@
 #define TEMP_SENSOR_INIT_RETRY_INTERVAL_MS      5000U
 #define TEMP_SENSOR_I2C_ERROR_LOG_PERIOD_MS     5000U
 #define TEMP_SENSOR_POWERUP_DELAY_MS            25U
+#define TEMP_SENSOR_FIRST_CONV_DELAY_MS         70U
 #define TEMP_SENSOR_I2C_TIMEOUT_MS              10U
+#define TEMP_SENSOR_MAX_CONSECUTIVE_ERRORS      5U
 
 #define TEMP_SENSOR_WARNING_HIGH_C              80.0f
 #define TEMP_SENSOR_WARNING_CLEAR_C             75.0f
@@ -35,19 +37,18 @@
 
 #define P3T1755_REG_TEMP                        0x00U
 #define P3T1755_REG_CONF                        0x01U
-#define P3T1755_REG_TLOW                        0x02U
-#define P3T1755_REG_THIGH                       0x03U
 
 /* Conf POR default: SD=0 (continuous), TM=0 (comparator), POL=0 (active-low), F=01, R=01 (55 ms) */
 #define P3T1755_CONF_DEFAULT                    0x28U
 #define P3T1755_TEMP_LSB_C                      0.0625f
+#define P3T1755_MIN_TEMP_C                      (-40.0f)
+#define P3T1755_MAX_TEMP_C                      125.0f
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Prototypes------------------------------------------------*/
 /*********************************************************************************************************************/
 HAL_StatusTypeDef tempSensorInit(void);
 HAL_StatusTypeDef tempSensorReadTempC(float *tempC);
-float tempSensorGetLastTempC(void);
-bool tempSensorIsReadingValid(void);
+bool tempSensorGetReading(float *tempC);
 
 #endif /* TEMP_SENSOR_H_ */

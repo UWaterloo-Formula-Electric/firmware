@@ -623,12 +623,11 @@ BaseType_t getPduTemp(char *writeBuffer, size_t writeBufferLength, const char *c
 
     GPIO_PinState alertPin = READ_TEMP_ALERT_PIN;
     const char *alertStr = (alertPin == GPIO_PIN_RESET) ? "ACTIVE" : "INACTIVE";
+    float tempC = 0.0f;
 
-    if (tempSensorIsReadingValid())
+    if (tempSensorGetReading(&tempC))
     {
-        COMMAND_OUTPUT("PDU Temp: %.2f C (ALERT=%s)\r\n",
-                       tempSensorGetLastTempC(),
-                       alertStr);
+        COMMAND_OUTPUT("PDU Temp: %.2f C (ALERT=%s)\r\n", tempC, alertStr);
     }
     else
     {
