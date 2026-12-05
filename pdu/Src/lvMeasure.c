@@ -200,16 +200,6 @@ void canPublishChargingStatus(void)
     }
 }
 
-// void canPublishPDUTemp(void)
-// {
-//     // TODO: this should be moved to tempSensor.c
-//     PDU_Temp = 69.42;
-
-//     if (sendCAN_PDU_Temperature() != HAL_OK) {
-//         // ERROR_PRINT("Publish PDU temperature failed!\n");
-//     }
-// }
-
 void canPublishCarState() {
     // Boolean car states for telemetry dashboard
     CarStateIsLV = fsmGetState(&mainFsmHandle) == STATE_Boards_On;
@@ -227,7 +217,6 @@ void canPublishPeriod1s() {
 void canPublishPeriod5s() {
     canPublishDCDCInfo();
     canPublishLipoInfo();
-    // canPublishPDUTemp();    // TODO: move to tempSensor.c
 }
 
 void canPublishPeriod10s() {
