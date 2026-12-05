@@ -3,9 +3,10 @@
 
 #include "chargerRegs.h"
 #include "main.h"
+#include <stdbool.h>
 #include <stdint.h>
 
-// CE is active low: SET = charging enabled, RESET = charging disabled
+// CE is active high: SET = charging enabled, RESET = charging disabled
 #define CHARGE_ENABLE_ON           HAL_GPIO_WritePin(CHG_EN_GPIO_Port, CHG_EN_Pin, GPIO_PIN_SET)
 #define CHARGE_ENABLE_OFF          HAL_GPIO_WritePin(CHG_EN_GPIO_Port, CHG_EN_Pin, GPIO_PIN_RESET)
 #define CHARGER_TASK_PERIOD_MS     100 // 100 ms
@@ -13,7 +14,7 @@
 #define CHARGER_POLL_EVERY_N_LOOPS (5000 / CHARGER_TASK_PERIOD_MS) // full I2C poll every 5 s
 
 #define CHARGER_VFB_MV              1536            // datasheet default FB ref
-#define CHARGER_ICHG_MA             2000            // max charge current based on R_ICHG = 8.25k (6.06 A)
+#define CHARGER_ICHG_MA             2000            // charge current, max allowed by hardware based on R_ICHG = 8.25k (6.06 A)
 #define CHARGER_ITERM_MA            250             // TODO: datasheet minimum, must be below ICHG
 #define CHARGER_VRECHG_SETTING      (0x3 << 6)      // TODO: 97.6% (Li-ion recommendation); LiFePO4 uses 0x0
 
@@ -24,7 +25,7 @@
 typedef enum {
     CHARGER_OK, // charger IC is present and responding
     CHARGER_BUS_ERROR, // I2C read failed (single attempt, no retry)
-    CHARGER_WRONG_CHIP, // wrong chip ID read, mark the charger as unavailalbe, release CE
+    CHARGER_WRONG_CHIP, // wrong chip ID read, mark the charger as unavailalbe, disable charging
     CHARGER_INVALID_ARG, // invalid pointer 
     CHARGER_VERIFY_MISMATCH // config readback differs from what was written 
 } bqCommStatus_t;
@@ -51,6 +52,12 @@ typedef enum {
 } chargerState_t;
 
 chargerState_t chargerGetState(uint8_t stat1Level, uint8_t stat2Level);
+
+// Debounced state, safe to call from any task. CHARGE_FAULT if the chip is unavailable or fault latched.
+chargerState_t chargerGetStableState(void);
+
+// True if the charger IC passed startup verification.
+bool chargerIsHealthy(void);
 
 
 #endif  // CHARGER_H

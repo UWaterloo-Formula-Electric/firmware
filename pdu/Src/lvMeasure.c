@@ -21,6 +21,7 @@
 #include "pdu_can.h"
 #include "pdu_dtc.h"
 #include "watchdog.h"
+#include "charger.h"
 
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
@@ -191,10 +192,7 @@ void canPublishLipoInfo(void)
 
 void canPublishChargingStatus(void)
 {
-    // TODO: add logic to detect whether the DCDC is charging the LIPO or not
-
-    Charging_Lipo_Status = 0; // 1 = charging and 0 = not charging the LIPO
-
+    Charging_Lipo_Status = (chargerGetStableState() == CHARGE_IN_PROGRESS); // 1 = charging, 0 = not charging the LIPO
     if (sendCAN_PDU_Charging_Lipo_Status() != HAL_OK) {
         // ERROR_PRINT("Publish LIPO Charging status failed!\n");
     }

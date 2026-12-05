@@ -8,6 +8,12 @@
 #include "state_machine.h"
 #include "watchdog.h"
 
+static volatile chargerState_t stableState = CHARGE_DISABLED;
+static volatile bool chargerAvailable = false;
+// Fault latch: once set, CE stays off (power cycle clears it tho)
+static volatile bool faultLatched = false;
+
+
 //verifying youre talking to the right chip
 bqCommStatus_t chargerVerifyChip(uint8_t *data){
     if (data == NULL){
@@ -22,7 +28,7 @@ bqCommStatus_t chargerVerifyChip(uint8_t *data){
     uint8_t partInfoData = chargerDecodePartNumber(*data);
 
     if (partInfoData != BQ_PART_NUMBER_EXPECTED){
-        return CHARGER_WRONG_CHIP; // wrong chip ID read, mark the charger as unavailalbe, release CE
+        return CHARGER_WRONG_CHIP; // wrong chip ID read, mark the charger as unavailalbe, disable charging
     }
     return CHARGER_OK;   
 }  
@@ -48,6 +54,19 @@ chargerState_t chargerGetState(uint8_t stat1Level, uint8_t stat2Level){
     else{
         return CHARGE_DISABLED;
     }
+}
+
+// debounced charger state for other tasks to read
+chargerState_t chargerGetStableState(void){
+    if (!chargerAvailable || faultLatched){
+        return CHARGE_FAULT;
+    }
+    return stableState;
+}
+
+// lets other tasks know if the charger state can be trusted (chip passed verification at startup)
+bool chargerIsHealthy(void){
+    return chargerAvailable;
 }
 
 // read one 16 bit register and compare only the bits in mask
@@ -131,7 +150,7 @@ bqCommStatus_t chargerApplyConfig(void){
 void chargerTask(void const *argument){
     // verify once at startup: if the chip is missing or wrong, never poll it and never enable CE
     uint8_t chargerPartData = 0;
-    bool chargerAvailable = (chargerVerifyChip(&chargerPartData) == CHARGER_OK);
+    chargerAvailable = (chargerVerifyChip(&chargerPartData) == CHARGER_OK);
     if (!chargerAvailable){
         ERROR_PRINT("Charger verify failed (part info 0x%02X), charging stays disabled\n", chargerPartData);
     }
@@ -149,13 +168,9 @@ void chargerTask(void const *argument){
     TickType_t xLastWakeTime = xTaskGetTickCount();
 
     // STAT debounce: accept a new state only after CHARGER_STAT_DEBOUNCE_COUNT matching samples in a row
-    // Starts as DISABLED bc CE is driven low at GPIO init
-    chargerState_t stableState = CHARGE_DISABLED;
+    // Starts as DISABLED bc CE is driven low (charging off) at GPIO init
     chargerState_t candidateState = CHARGE_DISABLED;
     uint8_t candidateCount = 0;
-
-    // Fault latch: once set, CE stays off
-    bool faultLatched = false;
 
     uint8_t pollCount = 0;
     uint8_t faultStatData = 0, faultFlagData = 0, stat1Data = 0, stat2Data = 0;
