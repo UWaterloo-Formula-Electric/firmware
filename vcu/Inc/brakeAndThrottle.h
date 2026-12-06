@@ -20,7 +20,7 @@
 #define THROTTLE_FAILURE_DTC_DETAIL 0
 
 #define MIN_BRAKE_PRESSED_VAL_PERCENT 15
-#define APPS_BRAKE_PLAUSIBILITY_THRESHOLD 40  // set experimentally based on driver feedback
+#define APPS_BRAKE_PLAUSIBILITY_THRESHOLD 40.0f  // set experimentally based on driver feedback
 #define MAX_ZERO_THROTTLE_VAL_PERCENT 5
 
 #define BRAKE_PRESSURE_SENSOR_MIN_V 0.5f
@@ -34,30 +34,31 @@
 #define MOCK_BRAKE_PRESSURE_PERCENT 95
 #define BRAKE_POSITION_PRESSURE_TOLERANCE_PERCENT 10.0f
 
-#define BRAKE_PERCENT_USE_PRESSURE 0
+#define BRAKE_PERCENT_USE_PRESSURE 1
 #define BRAKE_PERCENT_USE_POSITION 0
-#define BRAKE_PERCENT_USE_COMBINED 1
+#define BRAKE_PERCENT_USE_COMBINED 0
 
 #if (BRAKE_PERCENT_USE_PRESSURE + BRAKE_PERCENT_USE_POSITION + BRAKE_PERCENT_USE_COMBINED) != 1
 #error "Exactly one brake percent source macro must be enabled"
 #endif
 
 #define TPS_TOLERANCE_PERCENT 15  // Should be 10 but pots are noisy
+#define TPS_IMPLAUSIBILITY_PERSIST_MS 50  // T.4.2.5 allows 100 ms, rest is margin for median filter delay
 #define TPS_MAX_WHILE_BRAKE_PRESSED_PERCENT 25
 #define TPS_WHILE_BRAKE_PRESSED_RESET_PERCENT 5
 
-#define THROTT_A_LOW (313)
-#define THROTT_B_LOW (2044)
+#define THROTT_A_LOW (380)
+#define THROTT_B_LOW (2030)
 
-#define THROTT_A_HIGH (2096)
-#define THROTT_B_HIGH (3804)
+#define THROTT_A_HIGH (2120)
+#define THROTT_B_HIGH (3765)
 
-#define BRAKE_POS_LOW (198)
-#define BRAKE_POS_HIGH (246)
+#define BRAKE_POS_LOW (175)
+#define BRAKE_POS_HIGH (204)
 
 
-#define BRAKE_PRES_LOW (418)
-#define BRAKE_PRES_HIGH (1419)
+#define BRAKE_PRES_LOW (425)
+#define BRAKE_PRES_HIGH (1720)
 
 
 #define STEERING_ADC_RANGE (4096)
@@ -70,8 +71,38 @@
 #define STEERING_UNWRAPPED_CENTER ((STEERING_UNWRAPPED_LEFT + STEERING_UNWRAPPED_RIGHT) /2)
 #define STEERING_HALF_TRAVEL ((STEERING_UNWRAPPED_LEFT - STEERING_UNWRAPPED_RIGHT) /2)
 
-#define MAX_THROTTLE_A_DEADZONE (30)
-#define MAX_THROTTLE_B_DEADZONE (30)
+// How far (raw ADC) each pot may read past its calibrated end before it counts as failed.
+// Named by pedal end, not raw high/low: A is inverted, so its 0% end is THROTT_A_HIGH.
+// The zero side is wider because the pedal can be pulled back past its rest position (no hard stop yet).
+// Zero side = measured max pull-back + ~50 (2026-12-01: A reached 2409, B 1752, so 289 and 278 past zero).
+// TODO: back to 100 once a pedal stop is fitted
+#define THROTT_A_ZERO_SIDE_DEADZONE (340)
+#define THROTT_A_FULL_SIDE_DEADZONE (100)
+#define THROTT_B_ZERO_SIDE_DEADZONE (330)
+#define THROTT_B_FULL_SIDE_DEADZONE (100)
+
+// Past its 0% end a pot reads 0%, but A and B slope opposite ways, so a ground shift, supply droop or slipped pot
+// pushes one past zero while the other reads above 0%, and their average could drive a few Nm with the pedal
+// released. A real pull-back moves both past zero together. So a pot may only go this far past its 0% end on its
+// own, beyond that (up to the zero side deadzone) the other pot must read at most
+// THROTT_PULLBACK_OTHER_POT_MAX_PERCENT
+#define THROTT_ZERO_SIDE_SOLO_DEADZONE (100)
+#define THROTT_PULLBACK_OTHER_POT_MAX_PERCENT MAX_ZERO_THROTTLE_VAL_PERCENT
+
+// Raw range each pot must stay in, outside it the pot has failed (open, short, or slipped)
+#define THROTT_A_MIN_VALID (THROTT_A_LOW - THROTT_A_FULL_SIDE_DEADZONE)
+#define THROTT_A_MAX_VALID (THROTT_A_HIGH + THROTT_A_ZERO_SIDE_DEADZONE)
+#define THROTT_B_MIN_VALID (THROTT_B_LOW - THROTT_B_ZERO_SIDE_DEADZONE)
+#define THROTT_B_MAX_VALID (THROTT_B_HIGH + THROTT_B_FULL_SIDE_DEADZONE)
+
+// An open or shorted pot is expected to read at an ADC rail, so the valid range must stay at least this far from
+// both. Depends on the board's pull resistors, check by unplugging each pot (getThrottleAB)
+#define THROTT_RAIL_MARGIN (100)
+
+// Faults in EM Enable send their FSM event once (see sendFsmEventOnce). The queue send itself never waits, but a
+// failed send prints. If the FSM queue is full the send is retried, no more often than this
+#define FSM_EVENT_SEND_TIMEOUT_MS 0
+#define FSM_EVENT_RETRY_MS 100
 
 #define INV_COMMAND_TASK_ID 4
 #define INV_COMMAND_FLAG_BIT (0)

@@ -18,9 +18,13 @@ typedef struct ChargerStatus {
     bool  OverallState;
 } ChargerStatus;
 
-HAL_StatusTypeDef startChargerCommunication(float maxVoltage, float maxCurrent, uint32_t watchdogTaskId);
 HAL_StatusTypeDef sendChargerCommand(float maxVoltage, float maxCurrent, bool startCharging);
 HAL_StatusTypeDef checkChargerStatus(ChargerStatus *statusOut);
 HAL_StatusTypeDef chargerInit();
+
+// True once at least one ChargeStatus frame has ever been parsed.
+bool chargerStatusEverReceived(void);
+// Milliseconds since the last parsed ChargeStatus frame (UINT32_MAX if none).
+uint32_t chargerStatusAgeMs(void);
 
 #endif /* end of include guard: CHARGERCONTROL_H */

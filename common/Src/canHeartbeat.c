@@ -13,8 +13,10 @@ uint32_t lastBMU_Heartbeat_ticks = 0;
 uint32_t lastPDU_Heartbeat_ticks = 0;
 uint32_t lastDCU_Heartbeat_ticks = 0;
 uint32_t lastVCU_F7_Heartbeat_ticks = 0;
-// For now, we don't use this, since BMU does its own checking of the heartbeat
+// Not checked for timeouts (the BMU enters charge mode on the first one in canReceive.c), only reported by
+// heartbeatInfo and carCanStatus
 uint32_t lastChargeCart_Heartbeat_ticks = 0;
+static volatile bool chargeCartHeartbeatSeen = false;
 
 void heartbeatReceived(BoardIDs board)
 {
@@ -42,6 +44,7 @@ void heartbeatReceived(BoardIDs board)
         case ID_ChargeCart:
             {
                 lastChargeCart_Heartbeat_ticks = xTaskGetTickCountFromISR();
+                chargeCartHeartbeatSeen = true;
                 break;
             }
         default:
@@ -139,4 +142,21 @@ void printHeartbeatStatus()
     DEBUG_PRINT("DCU\t%lu\n", lastDCU_Heartbeat_ticks);
     DEBUG_PRINT("BMU\t%lu\n", lastBMU_Heartbeat_ticks);
     DEBUG_PRINT("VCU_F7\t%lu\n", lastVCU_F7_Heartbeat_ticks);
+#if BOARD_ID == ID_BMU
+    uint32_t chargeCartAgeMs;
+    if (getChargeCartHeartbeatAgeMs(&chargeCartAgeMs)) {
+        DEBUG_PRINT("ChargeCart\t%lu (%lu ms ago)\n", lastChargeCart_Heartbeat_ticks, (unsigned long)chargeCartAgeMs);
+    } else {
+        DEBUG_PRINT("ChargeCart\tnever\n");
+    }
+#endif
+}
+
+bool getChargeCartHeartbeatAgeMs(uint32_t *ageMs)
+{
+    if (!chargeCartHeartbeatSeen) {
+        return false;
+    }
+    *ageMs = (xTaskGetTickCount() - lastChargeCart_Heartbeat_ticks) * portTICK_PERIOD_MS;
+    return true;
 }

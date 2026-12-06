@@ -37,6 +37,10 @@ typedef struct {
     FSM_Init_Struct init;
     QueueHandle_t eventQueue;
     uint32_t state;
+    // What the FSM task is doing, so a missed watchdog check in can say whether it was stuck on an event
+    volatile bool processingEvent;
+    volatile uint32_t currentEvent;
+    volatile TickType_t eventStartTick;
 } FSM_Handle_Struct;
 
 

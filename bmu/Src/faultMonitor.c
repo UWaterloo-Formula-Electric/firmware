@@ -21,6 +21,9 @@
 
 #define FAULT_MEASURE_TASK_PERIOD 100
 #define FAULT_TASK_ID 6
+// Consecutive low HW check samples (FAULT_MEASURE_TASK_PERIOD apart) before it counts as a fault. A single low
+// sample is usually a glitch when a contactor closes, and the loop hardware drops the contactors by itself anyway
+#define HW_CHECK_FAIL_SAMPLES 3
 
 #define ENABLE_IL_CHECKS
 #define IL_TEST
@@ -34,6 +37,9 @@ bool skip_il = false;
 
 // IL A
 bool getBOTS_Status() {
+    if (CHARGE_CART_MODE) {
+        return true;
+    }
     return (HAL_GPIO_ReadPin(BOTS_SENSE_GPIO_Port, BOTS_SENSE_Pin) == GPIO_PIN_SET);
 }
 
@@ -45,6 +51,9 @@ bool getEbox_Il_Status() {
 
 // IL C
 bool getBSPD_Status() {
+    if (CHARGE_CART_MODE) {
+        return true;
+    }
     return (HAL_GPIO_ReadPin(BSPD_SENSE_GPIO_Port, BSPD_SENSE_Pin) == GPIO_PIN_SET);
 }
 
@@ -65,11 +74,14 @@ bool getIMD_Status() {
 }
 
 // IL G
+// The first loop point after the IMD latch. The charge cart harness jumpers IL F to IL G in place of the cockpit
+// BRB, so on the cart this reads low when the IMD latch is open
 bool getCBRB_Status() {
     return (HAL_GPIO_ReadPin(COCKPIT_BRB_SENSE_GPIO_Port, COCKPIT_BRB_SENSE_Pin) == GPIO_PIN_SET || skip_il);
 }
 
 // IL H
+// The charge cart wires TSMS through its breakout (J3), so this is a real point there too
 bool getTSMS_Status() {
     return (HAL_GPIO_ReadPin(TSMS_SENSE_GPIO_Port, TSMS_SENSE_Pin) == GPIO_PIN_SET || skip_il);
 }
@@ -78,6 +90,43 @@ bool getTSMS_Status() {
 // power going to contactors
 bool getHwCheck_Status() {
     return (HAL_GPIO_ReadPin(HW_CHECK_SENSE_GPIO_Port, HW_CHECK_SENSE_Pin) == GPIO_PIN_SET);
+}
+
+// In faultMonitorBits_e order
+static const char *const IL_POINT_NAMES[] = {"BOTS", "EBOX", "BSPD", "HVD", "AMS", "IMD", "CBRB", "TSMS", "HW"};
+#define NUM_IL_POINTS (sizeof(IL_POINT_NAMES) / sizeof(IL_POINT_NAMES[0]))
+// The fewest ms between two "IL pins" prints, so a chattering pin can't fill the print queue
+#define IL_PINS_PRINT_MIN_PERIOD_MS 500
+
+#define IL_PIN_BIT(port, pin, bit) ((HAL_GPIO_ReadPin((port), (pin)) == GPIO_PIN_SET) ? (1u << (bit)) : 0u)
+
+uint16_t getIlRawPins(void) {
+    return IL_PIN_BIT(BOTS_SENSE_GPIO_Port, BOTS_SENSE_Pin, BOTS_FAILED_BIT)
+         | IL_PIN_BIT(IL_EBOX_SENSE_GPIO_Port, IL_EBOX_SENSE_Pin, EBOX_FAILED_BIT)
+         | IL_PIN_BIT(BSPD_SENSE_GPIO_Port, BSPD_SENSE_Pin, BSPD_FAILED_BIT)
+         | IL_PIN_BIT(HVD_SENSE_GPIO_Port, HVD_SENSE_Pin, HVD_FAILED_BIT)
+         | IL_PIN_BIT(AMS_SENSE_GPIO_Port, AMS_SENSE_Pin, AMS_FAILED_BIT)
+         | IL_PIN_BIT(IMD_SENSE_GPIO_Port, IMD_SENSE_Pin, IMD_FAILED_BIT)
+         | IL_PIN_BIT(COCKPIT_BRB_SENSE_GPIO_Port, COCKPIT_BRB_SENSE_Pin, CBRB_FAILED_BIT)
+         | IL_PIN_BIT(TSMS_SENSE_GPIO_Port, TSMS_SENSE_Pin, TSMS_FAILED_BIT)
+         | IL_PIN_BIT(HW_CHECK_SENSE_GPIO_Port, HW_CHECK_SENSE_Pin, HW_CHECK_FAILED_BIT);
+}
+
+void formatIlRawPins(uint16_t pins, char *buf, size_t len) {
+    size_t used = 0;
+
+    if (len == 0) {
+        return;
+    }
+    buf[0] = '\0';
+    for (size_t i = 0; i < NUM_IL_POINTS && used < len; i++) {
+        int written = snprintf(buf + used, len - used, "%s%s %u", i ? " " : "", IL_POINT_NAMES[i],
+                               (unsigned)((pins >> i) & 1u));
+        if (written < 0) {
+            break;
+        }
+        used += (size_t)written;
+    }
 }
 
 static bool isInitialized = false;
@@ -158,6 +207,9 @@ void faultMonitorTask(void *pvParameters) {
 #ifdef ENABLE_IL_CHECKS
 
     DEBUG_PRINT("Fault Monitor: IL Started.\n");
+    if (CHARGE_CART_MODE) {
+        DEBUG_PRINT("Fault Monitor: CHARGE_CART_MODE is 1, not checking BOTS, BSPD\r\n");
+    }
 
     if (getBOTS_Status() == false) {
         DEBUG_PRINT("Fault Monitor: BOTS is down!\r\n");
@@ -261,6 +313,9 @@ void faultMonitorTask(void *pvParameters) {
         DEBUG_PRINT("Fault Monitor: Things to check:\n");
         DEBUG_PRINT("Fault Monitor: * CBRB is not pressed in\r\n");
         DEBUG_PRINT("Fault Monitor: * IMD reset button was pressed\r\n");
+        if (CHARGE_CART_MODE) {
+            DEBUG_PRINT("Fault Monitor: * Charge cart: IMD latch LED is on, IL F-G jumper is in the cart harness\r\n");
+        }
     }
 
     while (getCBRB_Status() == false) {
@@ -319,12 +374,30 @@ void faultMonitorTask(void *pvParameters) {
     }
 
     bool last_cbrb_ok = false;
+    int hwCheckLowSamples = 0;
     TickType_t xLastWakeTime = xTaskGetTickCount();
+    uint16_t lastPrintedIlPins = 0xffff; // Not a valid pin set, so the first pass prints them
+    TickType_t lastIlPinsPrintTick = 0;
 
     uint16_t sentEvent = 0xffff;
     while (1) {
         watchdogTaskCheckIn(FAULT_TASK_ID);
         vTaskDelayUntil(&xLastWakeTime, FAULT_MEASURE_TASK_PERIOD);
+
+        if (CHARGE_CART_MODE) {
+            // BOTS and BSPD read OK here no matter what, so log the raw pins whenever they change. The log then
+            // shows which loop point drops, e.g. when a contactor closes
+            uint16_t ilPins = getIlRawPins();
+            TickType_t now = xTaskGetTickCount();
+            if (ilPins != lastPrintedIlPins &&
+                (lastPrintedIlPins == 0xffff || now - lastIlPinsPrintTick >= pdMS_TO_TICKS(IL_PINS_PRINT_MIN_PERIOD_MS))) {
+                char pinsText[80];
+                formatIlRawPins(ilPins, pinsText, sizeof(pinsText));
+                ERROR_PRINT("IL pins: %s\n", pinsText);
+                lastPrintedIlPins = ilPins;
+                lastIlPinsPrintTick = now;
+            }
+        }
 
         if (getBOTS_Status() == false && sentEvent > BOTS_FAILED) {
             ERROR_PRINT("Fault Monitor: BOTS tripped!\n");
@@ -358,7 +431,15 @@ void faultMonitorTask(void *pvParameters) {
         // task respectively, so won't monitor here
 
         bool cbrb_ok = getCBRB_Status();
-        if (!cbrb_ok && sentEvent > CBRB_FAILED) {
+        if (CHARGE_CART_MODE && !cbrb_ok && sentEvent > CBRB_FAILED) {
+            // The cart has no cockpit BRB, so this only drops when the IMD latch (or the IL F-G jumper) opens. That's
+            // an HV fault, not a button press: the cockpit BRB path doesn't stop the charger, and would precharge
+            // again by itself once the latch is reset
+            ERROR_PRINT("Fault Monitor: IMD latch open (CBRB sense low)!\n");
+            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
+            sentEvent = CBRB_FAILED;
+            continue;
+        } else if (!cbrb_ok && sentEvent > CBRB_FAILED) {
             if (!last_cbrb_ok) {
                 ERROR_PRINT("Fault Monitor: Cockpit BRB pressed!\n");
                 fsmSendEventUrgent(&fsmHandle, EV_Cockpit_BRB_Pressed, portMAX_DELAY);
@@ -380,7 +461,20 @@ void faultMonitorTask(void *pvParameters) {
             continue;
         }
 
-        if (getHwCheck_Status() == false && sentEvent > HW_CHECK_FAILED) {
+        if (getHwCheck_Status() == false) {
+            hwCheckLowSamples++;
+        } else {
+            if (hwCheckLowSamples > 0 && hwCheckLowSamples < HW_CHECK_FAIL_SAMPLES) {
+                ERROR_PRINT("Fault Monitor: HW check dipped low for %d sample(s), ignored\n", hwCheckLowSamples);
+            } else if (hwCheckLowSamples >= HW_CHECK_FAIL_SAMPLES && CHARGE_CART_MODE) {
+                ERROR_PRINT("Fault Monitor: HW check back after %d samples low\n", hwCheckLowSamples);
+            }
+            hwCheckLowSamples = 0;
+        }
+
+        // A fault on the charge cart too. Otherwise the contactors stay commanded closed, and close again without a
+        // precharge as soon as the coil power comes back (e.g. when the IMD latch is reset)
+        if (hwCheckLowSamples >= HW_CHECK_FAIL_SAMPLES && sentEvent > HW_CHECK_FAILED) {
             ERROR_PRINT("Fault Monitor: HW check failed!\n");
             fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
             sentEvent = HW_CHECK_FAILED;

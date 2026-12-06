@@ -11,17 +11,21 @@
 #include "controlStateMachine_mock.h"
 #include "debug.h"
 #include "string.h"
+#include "math.h"
 #include "state_machine.h"
 #include "FreeRTOS_CLI.h"
 #include "task.h"
 #include "cmsis_os.h"
 #include "prechargeDischarge.h"
+#include "contactorControl.h"
 #include "bmu_can.h"
 #include "controlStateMachine.h"
 #include "testData.h"
 #include "filters.h"
 #include "sense.h"
 #include "chargerControl.h"
+#include "userCan.h"
+#include "canHeartbeat.h"
 #include "batteries.h"
 #include "faultMonitor.h"
 #include "ltc_chip.h"
@@ -29,6 +33,7 @@
 #include "ltc_chip_interface.h"
 #include "imdDriver.h"
 #include "bmu_dtc.h"
+#include "canReceive.h"
 
 
 extern bool HITL_Precharge_Mode;
@@ -201,11 +206,14 @@ static const CLI_Command_Definition_t testLowPassFilterCommandDefinition =
     0 /* Number of parameters */
 };
 
+#define BATT_INFO_CELLS_PER_SEGMENT (CELLS_PER_BOARD * NUM_BOARDS_PER_SEGMENT)
+
 BaseType_t printBattInfo(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
 
     static int cellIdx = -6;
+    static bool segmentHeaderPrinted = false;
 
     float IBus, VBus, VBatt, packVoltage;
 
@@ -240,6 +248,15 @@ BaseType_t printBattInfo(char *writeBuffer, size_t writeBufferLength,
         cellIdx = 0;
         return pdTRUE;
     }
+    else if (cellIdx % BATT_INFO_CELLS_PER_SEGMENT == 0 && !segmentHeaderPrinted) {
+        // Separator at the start of each segment. Temp channels are split the same number per segment,
+        // so both columns line up with it
+        const int segment = cellIdx / BATT_INFO_CELLS_PER_SEGMENT;
+        COMMAND_OUTPUT("-- Segment %d (board %d): #%d-%d --\r\n", segment + 1, segment * NUM_BOARDS_PER_SEGMENT,
+                       cellIdx + 1, cellIdx + BATT_INFO_CELLS_PER_SEGMENT);
+        segmentHeaderPrinted = true;
+        return pdTRUE;
+    }
     // Note that the temperature channels are not correlated with the voltage cell
 	else if(cellIdx >= NUM_VOLTAGE_CELLS && cellIdx < NUM_TEMP_CELLS){
         COMMAND_OUTPUT("%d\t(N/A)\t%f\r\n", cellIdx+1, TempChannel[cellIdx]);
@@ -250,6 +267,7 @@ BaseType_t printBattInfo(char *writeBuffer, size_t writeBufferLength,
 		// Do nothing
 	}
 	++cellIdx;
+	segmentHeaderPrinted = false;
     if (cellIdx >= NUM_VOLTAGE_CELLS && cellIdx >= NUM_TEMP_CELLS) {
         cellIdx = -6;
         return pdFALSE;
@@ -588,6 +606,99 @@ static const CLI_Command_Definition_t printStateCommandDefinition =
     0 /* Number of parameters */
 };
 
+extern bool gChargeMode;
+
+#define OK_DOWN(ok) ((ok) ? "ok" : "DOWN")
+// For the car-only IL points, which aren't checked on the charge cart
+#define CAR_IL_OK_DOWN(ok) (CHARGE_CART_MODE ? "skipped" : OK_DOWN(ok))
+#define ON_OFF(on) ((on) ? "on" : "off")
+#if IS_BOARD_F7
+#define PIN_SET(port, pin) (HAL_GPIO_ReadPin((port), (pin)) == GPIO_PIN_SET)
+#endif
+
+// One line per call (the CLI output buffer only holds one line), so the output doesn't get dropped
+BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    static int line = 0;
+    BaseType_t more = pdTRUE;
+
+    switch (line) {
+        case 0: {
+            uint32_t state = fsmGetState(&fsmHandle);
+            COMMAND_OUTPUT("State: %s | charge mode %s\r\n",
+                           state < STATE_ANY ? BMU_states_string[state] : "unknown", ON_OFF(gChargeMode));
+            break;
+        }
+        case 1:
+            COMMAND_OUTPUT("IL: BOTS %s, EBOX %s, BSPD %s, HVD %s, AMS %s\r\n",
+                           CAR_IL_OK_DOWN(getBOTS_Status()), OK_DOWN(getEbox_Il_Status()),
+                           CAR_IL_OK_DOWN(getBSPD_Status()), OK_DOWN(getHVD_Status()), OK_DOWN(getAMS_Status()));
+            break;
+        case 2:
+            COMMAND_OUTPUT("IL: IMD %s, CBRB %s, TSMS %s, HW check %s\r\n",
+                           OK_DOWN(getIMD_Status()), OK_DOWN(getCBRB_Status()), OK_DOWN(getTSMS_Status()),
+                           OK_DOWN(getHwCheck_Status()));
+            break;
+        case 3: {
+            // The raw pins, which charge cart mode doesn't skip. 1 = loop powered at that point
+            char pinsText[80];
+            formatIlRawPins(getIlRawPins(), pinsText, sizeof(pinsText));
+            COMMAND_OUTPUT("IL pins: %s\r\n", pinsText);
+            break;
+        }
+        case 4:
+#if IS_BOARD_F7
+            COMMAND_OUTPUT("Commanded: POS %s, NEG %s, PRE %s, AMS relay %s, DCDC %s\r\n",
+                           PIN_SET(CONT_POS_GPIO_Port, CONT_POS_Pin) ? "closed" : "open",
+                           PIN_SET(CONT_NEG_GPIO_Port, CONT_NEG_Pin) ? "closed" : "open",
+                           PIN_SET(CONT_PRE_GPIO_Port, CONT_PRE_Pin) ? "closed" : "open",
+                           PIN_SET(AMS_CONT_GPIO_Port, AMS_CONT_Pin) ? "closed" : "open",
+                           ON_OFF(PIN_SET(CONT_DC_DC_GPIO_Port, CONT_DC_DC_Pin)));
+#else
+            COMMAND_OUTPUT("Contactors: F7 only\r\n");
+#endif
+            break;
+        case 5: {
+            float IBus = 0, VBus = 0, VBatt = 0, packVoltage = 0;
+            getIBus(&IBus);
+            getVBus(&VBus);
+            getVBatt(&VBatt);
+            getPackVoltage(&packVoltage);
+            COMMAND_OUTPUT("Pack %.1f V | VBATT %.1f V | VBUS %.1f V | IBUS %.3f A\r\n",
+                           packVoltage, VBatt, VBus, IBus);
+            break;
+        }
+        case 6:
+            COMMAND_OUTPUT("Cells %.3f to %.3f V | Temps %.1f to %.1f C\r\n",
+                           VoltageCellMin, VoltageCellMax, TempCellMin, TempCellMax);
+            break;
+        case 7: {
+            uint32_t errors = 0, redErrors = 0;
+            getBatteryErrorCounts(&errors, &redErrors);
+            COMMAND_OUTPUT("Battery task: fail bits 0x%lX | errors %lu | red errors %lu\r\n",
+                           (unsigned long)BatteryTaskFailure, (unsigned long)errors, (unsigned long)redErrors);
+            break;
+        }
+        default:
+            COMMAND_OUTPUT("Heartbeat checks %s | PDU %s, VCU %s, DCU %s\r\n",
+                           ON_OFF(heartbeatEnabled), ON_OFF(PDU_heartbeatEnabled),
+                           ON_OFF(VCU_F7_heartbeatEnabled), ON_OFF(DCU_heartbeatEnabled));
+            more = pdFALSE;
+            break;
+    }
+
+    line = more ? line + 1 : 0;
+    return more;
+}
+static const CLI_Command_Definition_t printStatusCommandDefinition =
+{
+    "status",
+    "status:\r\n  BMU state, shutdown loop, contactors, pack readings, error counters and heartbeat checks\r\n",
+    printStatus,
+    0 /* Number of parameters */
+};
+
 BaseType_t maxChargeCurrentCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
@@ -611,6 +722,168 @@ static const CLI_Command_Definition_t maxChargeCurrentCommandDefinition =
     "maxChargeCurrent <current>:\r\n  set the max current the charger will output\r\n",
     maxChargeCurrentCommand,
     1 /* Number of parameters */
+};
+
+// The CAN error status register's last error code (LEC)
+static const char *const CAN_LAST_ERROR_NAMES[] = {
+    "none", "stuff", "form", "no ACK", "bit recessive", "bit dominant", "CRC", "none (set by software)"
+};
+#define CAN_LEC_NONE            0
+#define CAN_LEC_NO_ACK          3
+#define CAN_LEC_SET_BY_SOFTWARE 7
+
+typedef struct {
+    bool started;
+    bool busOff;
+    unsigned long rxErrors;
+    uint32_t lastError; ///< CAN_LEC_* or another CAN_LAST_ERROR_NAMES index
+} CanControllerState_t;
+
+/*
+ * Prints a CAN controller's state and error counters from its error status register. They tell "nothing on the bus"
+ * (no frames, error counters at 0) apart from wiring, termination or bitrate problems (receive errors, stuff/form/CRC
+ * errors) and nothing ACKing the BMU's frames
+ */
+static CanControllerState_t printCanControllerState(CAN_HandleTypeDef *hcan)
+{
+    const uint32_t esr = hcan->Instance->ESR;
+    const unsigned long txErrors = (esr & CAN_ESR_TEC) >> CAN_ESR_TEC_Pos;
+    const CanControllerState_t state = {
+        .started = (HAL_CAN_GetState(hcan) == HAL_CAN_STATE_LISTENING),
+        .busOff = (esr & CAN_ESR_BOFF) != 0,
+        .rxErrors = (esr & CAN_ESR_REC) >> CAN_ESR_REC_Pos,
+        .lastError = (esr & CAN_ESR_LEC) >> CAN_ESR_LEC_Pos,
+    };
+    const char *busState = state.busOff ? "BUS-OFF" : ((esr & CAN_ESR_EPVF) ? "error passive" : "ok");
+
+    DEBUG_PRINT("  controller: %s, bus %s, TX errors %lu, RX errors %lu\n",
+                state.started ? "started" : "NOT started", busState, txErrors, state.rxErrors);
+    DEBUG_PRINT("  last bus error: %s\n", CAN_LAST_ERROR_NAMES[state.lastError]);
+    return state;
+}
+
+// Receive errors, or a last error that's a real bus error rather than none, no ACK or set by software
+static bool canHasBusErrors(const CanControllerState_t *state)
+{
+    return state->rxErrors > 0
+           || (state->lastError != CAN_LEC_NONE && state->lastError != CAN_LEC_NO_ACK
+               && state->lastError != CAN_LEC_SET_BY_SOFTWARE);
+}
+
+BaseType_t chargerStatusCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    // NOTE: COMMAND_OUTPUT can only be used once per command (it overwrites the
+    // CLI write buffer), so all the multi-line output goes through DEBUG_PRINT,
+    // matching getCellTemps and the other multi-line commands here.
+    uint32_t rawCount = getChargerRawRxCount();
+
+    DEBUG_PRINT("Charger CAN bus (hcan1):\n");
+    DEBUG_PRINT("  raw frames received: %lu\n", (unsigned long)rawCount);
+    if (rawCount > 0) {
+        DEBUG_PRINT("  last raw ext ID:     0x%lX\n", (unsigned long)getChargerRawLastId());
+    } else {
+        DEBUG_PRINT("  last raw ext ID:     (none seen)\n");
+    }
+
+    const CanControllerState_t can = printCanControllerState(&CHARGER_CAN_HANDLE);
+    if (!can.started) {
+        DEBUG_PRINT("  -> charger CAN isn't started, run enterChargeMode\n");
+    } else if (can.busOff) {
+        DEBUG_PRINT("  -> bus-off lasts until reset: fix the wiring, then power cycle\n");
+    } else if (canHasBusErrors(&can)) {
+        DEBUG_PRINT("  -> bus errors: check CANH/CANL swap, termination (~60 ohm) and bitrate\n");
+    } else if (can.lastError == CAN_LEC_NO_ACK) {
+        DEBUG_PRINT("  -> nothing ACKs the BMU's frames: charger off or not on this bus\n");
+    } else if (rawCount == 0) {
+        DEBUG_PRINT("  -> no frames and no errors: charger not transmitting (power/enable) or not connected\n");
+    }
+
+    if (!chargerStatusEverReceived()) {
+        DEBUG_PRINT("  ChargeStatus frames: NONE parsed - charger silent or wrong ID\n");
+    } else {
+        ChargerStatus status;
+        checkChargerStatus(&status);
+        DEBUG_PRINT("  last ChargeStatus:   %lu ms ago\n", (unsigned long)chargerStatusAgeMs());
+        DEBUG_PRINT("  output: %f V, %f A\n", status.voltage, status.current);
+        DEBUG_PRINT("  HWFail %u OverTemp %u InputV %u Starting %u Comms %u\n",
+                       (uint16_t)status.HWFail, (uint16_t)status.OverTemp,
+                       (uint16_t)status.InputVoltageStatus,
+                       (uint16_t)status.StartingStatus,
+                       (uint16_t)status.CommunicationState);
+    }
+
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t chargerStatusCommandDefinition =
+{
+    "chargerStatus",
+    "chargerStatus:\r\n  print charger CAN diagnostics (raw frame count, last ID, controller errors, parsed status)\r\n",
+    chargerStatusCommand,
+    0 /* Number of parameters */
+};
+
+BaseType_t carCanStatusCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    // Multi-line output goes through DEBUG_PRINT, like chargerStatus
+    DEBUG_PRINT("Car CAN bus (%s):\n", STRINGIZE(CAN_HANDLE));
+    const CanControllerState_t can = printCanControllerState(&CAN_HANDLE);
+
+    const uint32_t extCount = getCarRawExtRxCount();
+    if (extCount > 0) {
+        DEBUG_PRINT("  extended ID frames received: %lu (boards, IMD), last ID 0x%lX\n", (unsigned long)extCount,
+                    (unsigned long)getCarRawExtLastId());
+    } else {
+        DEBUG_PRINT("  extended ID frames received: 0 (boards, IMD)\n");
+    }
+    DEBUG_PRINT("  standard ID frames received: %lu (IVT, inverter)\n", (unsigned long)getCarRawStdRxCount());
+
+    uint32_t heartbeatAgeMs = 0;
+    const bool heartbeatSeen = getChargeCartHeartbeatAgeMs(&heartbeatAgeMs);
+    if (heartbeatSeen) {
+        DEBUG_PRINT("  charge cart heartbeat: %lu ms ago\n", (unsigned long)heartbeatAgeMs);
+    } else {
+        DEBUG_PRINT("  charge cart heartbeat: never received\n");
+    }
+
+    // Queued only means it went into the BMU's CAN send queue, not that the charge cart got it
+    bool chargeEnOn = false;
+    bool chargeEnQueued = false;
+    uint32_t chargeEnAgeMs = 0;
+    if (getLastChargeEnSend(&chargeEnOn, &chargeEnQueued, &chargeEnAgeMs)) {
+        DEBUG_PRINT("  ChargeEN last sent: %s, %lu ms ago, %s\n", chargeEnOn ? "On" : "Off",
+                    (unsigned long)chargeEnAgeMs, chargeEnQueued ? "queued" : "FAILED to queue");
+    } else {
+        DEBUG_PRINT("  ChargeEN last sent: never since boot (startCharge sends it)\n");
+    }
+
+    if (!can.started) {
+        DEBUG_PRINT("  -> car CAN isn't started (the control task starts it at boot)\n");
+    } else if (can.busOff) {
+        DEBUG_PRINT("  -> bus-off lasts until reset: fix the wiring, then power cycle\n");
+    } else if (canHasBusErrors(&can)) {
+        DEBUG_PRINT("  -> bus errors: check CANH/CANL swap, termination (~60 ohm) and bitrate\n");
+    } else if (can.lastError == CAN_LEC_NO_ACK) {
+        DEBUG_PRINT("  -> nothing ACKs the BMU's frames: nothing else on this bus is powered, or the BMU isn't on it\n");
+    }
+    if (!heartbeatSeen) {
+        DEBUG_PRINT("  -> no charge cart heartbeat: its controller is off, not on this bus, or not sending one\n");
+    } else if (heartbeatAgeMs >= HEARTBEAT_TIMEOUT_TICKS * portTICK_PERIOD_MS) {
+        DEBUG_PRINT("  -> charge cart heartbeat has stopped\n");
+    }
+
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t carCanStatusCommandDefinition =
+{
+    "carCanStatus",
+    "carCanStatus:\r\n  print car CAN diagnostics (controller errors, frames received, charge cart heartbeat, last "
+    "ChargeEN sent)\r\n",
+    carCanStatusCommand,
+    0 /* Number of parameters */
 };
 
 BaseType_t startChargeCommand(char *writeBuffer, size_t writeBufferLength,
@@ -667,11 +940,11 @@ BaseType_t setPosCont(char *writeBuffer, size_t writeBufferLength,
     switch (contState)
     {
         case 0:
-            CONT_POS_OPEN;
+            setPosContactor(CONTACTOR_OPEN);
         break;
 
         case 1:
-            CONT_POS_CLOSE;
+            setPosContactor(CONTACTOR_CLOSED);
         break;
 
         default:
@@ -702,11 +975,11 @@ BaseType_t setNegCont(char *writeBuffer, size_t writeBufferLength,
     switch (contState)
     {
         case 0:
-            CONT_NEG_OPEN;
+            setNegContactor(CONTACTOR_OPEN);
         break;
 
         case 1:
-            CONT_NEG_CLOSE;
+            setNegContactor(CONTACTOR_CLOSED);
         break;
 
         default:
@@ -737,11 +1010,11 @@ BaseType_t setPCDC(char *writeBuffer, size_t writeBufferLength,
     switch (contState)
     {
         case 0:
-            PCDC_DC;
+            setPrechargeContactor(CONTACTOR_OPEN);
         break;
 
         case 1:
-            PCDC_PC;
+            setPrechargeContactor(CONTACTOR_CLOSED);
         break;
 
         default:
@@ -866,6 +1139,48 @@ static const CLI_Command_Definition_t stopBalanceCommandDefinition =
     0 /* Number of parameters */
 };
 
+BaseType_t balanceNowCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    const char *onOffParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+    uint32_t state = fsmGetState(&fsmHandle);
+
+    if (STR_EQ(onOffParam, "on", paramLen)) {
+        if (state == STATE_HV_Disable) {
+            setBalanceNow(true);
+            fsmSendEventISR(&fsmHandle, EV_Balance_Start);
+        } else if (state == STATE_Balancing) {
+            setBalanceNow(true);
+        } else if (state == STATE_Charging) {
+            // Cell voltages read under charge current aren't good enough to balance on
+            COMMAND_OUTPUT("Can't balance now while charging, run stopCharge first\n");
+            return pdFALSE;
+        } else {
+            COMMAND_OUTPUT("Can't balance now in state %s, BMU must be HV disabled or balancing\n",
+                           state < STATE_ANY ? BMU_states_string[state] : "unknown");
+            return pdFALSE;
+        }
+        COMMAND_OUTPUT("Balancing now, stops once cells are balanced\n");
+    } else if (STR_EQ(onOffParam, "off", paramLen)) {
+        setBalanceNow(false);
+        if (state == STATE_Balancing) {
+            fsmSendEventISR(&fsmHandle, EV_Balance_Stop);
+        }
+        COMMAND_OUTPUT("Stopped balanceNow\n");
+    } else {
+        COMMAND_OUTPUT("Unknown parameter, use on or off\n");
+    }
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t balanceNowCommandDefinition =
+{
+    "balanceNow",
+    "balanceNow <on|off>:\r\n Balance right away without the charger, stops once cells are balanced. Not allowed while charging\r\n",
+    balanceNowCommand,
+    1 /* Number of parameters */
+};
+
 BaseType_t balanceCellCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
@@ -931,7 +1246,7 @@ static const CLI_Command_Definition_t hitlPrechargeModeCommandDefinition =
 BaseType_t bspdStatusCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    COMMAND_OUTPUT("BSPD State %s\n", getBSPD_Status()?"OK":"Fault");
+    COMMAND_OUTPUT("BSPD State %s\n", CHARGE_CART_MODE ? "skipped (CHARGE_CART_MODE)" : getBSPD_Status()?"OK":"Fault");
     return pdFALSE;
 }
 static const CLI_Command_Definition_t bspdStatusCommandDefinition =
@@ -1353,6 +1668,437 @@ static const CLI_Command_Definition_t getCellVoltagesADSVCommandDefinition =
     0 /* Number of parameters */
 };
 
+/*
+ * Open wire check on every AMS chip that answers. Unlike the battery task's check it doesn't need every configured
+ * board to answer, so it works with one segment on the bench while NUM_SEGMENTS is 5. Prints which chips answered,
+ * then each open cell, then a summary
+ */
+BaseType_t getOpenCommand(char *writeBuffer, size_t writeBufferLength,
+                          const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B
+    static int line = -1;
+    static bool deviceOk[NUM_DEVICES];
+    static float c[NUM_VOLTAGE_CELLS];
+    static float sEvenOn[NUM_VOLTAGE_CELLS];
+    static float sOddOn[NUM_VOLTAGE_CELLS];
+    static uint8_t openCells[NUM_VOLTAGE_CELLS];
+    static int numOpen = 0;
+    static int numSkipped = 0;
+    static int numUnchecked = 0;
+
+    if (line == -1) {
+        if (batt_open_wire_scan(deviceOk, c, sEvenOn, sOddOn) != HAL_OK) {
+            COMMAND_OUTPUT("getOpen: AMS read failed\r\n");
+            return pdFALSE;
+        }
+
+        numOpen = 0;
+        numSkipped = 0;
+        numUnchecked = 0;
+        for (int cell = 0; cell < NUM_VOLTAGE_CELLS; cell++) {
+            const int board = cell / CELLS_PER_BOARD;
+            const int chip = (cell % CELLS_PER_BOARD) / CELLS_PER_CHIP;
+            if (!deviceOk[board * NUM_LTC_CHIPS_PER_BOARD + chip]) {
+                numUnchecked++;
+            } else if (batt_open_wire_reason(cell, c[cell], sEvenOn[cell], sOddOn[cell]) != NULL) {
+                openCells[numOpen++] = cell;
+            } else if (!batt_cell_can_discharge(cell)) {
+                // Only got the C-ADC check
+                numSkipped++;
+            }
+        }
+        line = 0;
+    }
+
+    // One line per call: each board, then each open cell, then the summary
+    if (line < NUM_BOARDS) {
+        const int board = line;
+        COMMAND_OUTPUT("Board %d (segment %d): chip 0 %s, chip 1 %s\r\n", board, board / NUM_BOARDS_PER_SEGMENT + 1,
+                       deviceOk[board * NUM_LTC_CHIPS_PER_BOARD] ? "ok" : "NO REPLY",
+                       deviceOk[board * NUM_LTC_CHIPS_PER_BOARD + 1] ? "ok" : "NO REPLY");
+    } else if (line < NUM_BOARDS + numOpen) {
+        const int cell = openCells[line - NUM_BOARDS];
+        COMMAND_OUTPUT("Cell %d (#%d) %s: C %.4f, S even %.4f, S odd %.4f V\r\n", cell, cell + 1,
+                       batt_open_wire_reason(cell, c[cell], sEvenOn[cell], sOddOn[cell]),
+                       c[cell], sEvenOn[cell], sOddOn[cell]);
+    } else {
+        COMMAND_OUTPUT("%d open, %d C-ADC check only (NO_DISCHARGE_CELLS), %d not checked (no reply)\r\n",
+                       numOpen, numSkipped, numUnchecked);
+        line = -1;
+        return pdFALSE;
+    }
+
+    line++;
+    return pdTRUE;
+#else
+    COMMAND_OUTPUT("getOpen only supports the ADBMS6830\r\n");
+    return pdFALSE;
+#endif
+}
+
+static const CLI_Command_Definition_t getOpenCommandDefinition =
+{
+    "getOpen",
+    "getOpen:\r\n Open wire check on every AMS chip that answers, works with fewer segments connected than NUM_SEGMENTS\r\n",
+    getOpenCommand,
+    0 /* Number of parameters */
+};
+
+/*
+ * Every cell's open wire ratios on one board, passing or not, to see each channel's margin against the
+ * OPEN_WIRE_SWITCH_ON/OFF limits (ltc_chip.h). Per cell: its C-ADC voltage, its S-ADC reading over that with its own
+ * open wire switch on ("on") and with only its neighbours' on ("off"), and why it fails if it does. Then each chip's
+ * lowest, median and highest "on" ratio. Works with fewer segments connected than NUM_SEGMENTS, like getOpen
+ */
+BaseType_t getOpenBoardCommand(char *writeBuffer, size_t writeBufferLength,
+                               const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B
+    static int line = -1;
+    static int board = 0;
+    static bool deviceOk[NUM_DEVICES];
+    static float c[NUM_VOLTAGE_CELLS];
+    static float sEvenOn[NUM_VOLTAGE_CELLS];
+    static float sOddOn[NUM_VOLTAGE_CELLS];
+
+    if (line == -1) {
+        BaseType_t paramLen;
+        const char *boardParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+        if (boardParam == NULL || sscanf(boardParam, "%d", &board) != 1 || board < 0 || board >= NUM_BOARDS) {
+            COMMAND_OUTPUT("Board must be 0 to %d\r\n", NUM_BOARDS - 1);
+            return pdFALSE;
+        }
+        if (batt_open_wire_scan(deviceOk, c, sEvenOn, sOddOn) != HAL_OK) {
+            COMMAND_OUTPUT("getOpenBoard: AMS read failed\r\n");
+            return pdFALSE;
+        }
+        COMMAND_OUTPUT("Board %d (segment %d): on limits %.2f-%.2f, off limits %.2f-%.2f\r\n", board,
+                       board / NUM_BOARDS_PER_SEGMENT + 1, OPEN_WIRE_SWITCH_ON_RATIO_MIN, OPEN_WIRE_SWITCH_ON_RATIO_MAX,
+                       OPEN_WIRE_SWITCH_OFF_RATIO_MIN, OPEN_WIRE_SWITCH_OFF_RATIO_MAX);
+        line = 0;
+        return pdTRUE;
+    }
+
+    if (line < CELLS_PER_BOARD) {
+        // One line per cell
+        const int cell = board * CELLS_PER_BOARD + line;
+        const int chip = line / CELLS_PER_CHIP;
+        const int channel = line % CELLS_PER_CHIP + 1; // The datasheet's channel number
+        float on, off;
+        if (!deviceOk[board * NUM_LTC_CHIPS_PER_BOARD + chip]) {
+            COMMAND_OUTPUT("Cell %d (#%d) chip %d ch %d: NO REPLY\r\n", cell, cell + 1, chip, channel);
+        } else if (!batt_open_wire_ratios(cell, c[cell], sEvenOn[cell], sOddOn[cell], &on, &off)) {
+            COMMAND_OUTPUT("Cell %d (#%d) chip %d ch %d: C %.4f, C at 0 V\r\n", cell, cell + 1, chip, channel, c[cell]);
+        } else {
+            const char *reason = batt_open_wire_reason(cell, c[cell], sEvenOn[cell], sOddOn[cell]);
+            COMMAND_OUTPUT("Cell %d (#%d) chip %d ch %d: C %.4f on %.3f off %.3f%s%s\r\n", cell, cell + 1, chip,
+                           channel, c[cell], on, off, reason != NULL ? " " : "",
+                           reason != NULL ? reason : (batt_cell_can_discharge(cell) ? "" : " C check only"));
+        }
+    } else {
+        // One summary line per chip, of the cells whose S-ADC readings count
+        const int chip = line - CELLS_PER_BOARD;
+        float ratios[CELLS_PER_CHIP];
+        int lowestCell = -1;
+        int highestCell = -1;
+        int n = 0;
+        for (int i = 0; i < CELLS_PER_CHIP; i++) {
+            const int cell = board * CELLS_PER_BOARD + chip * CELLS_PER_CHIP + i;
+            float on, off;
+            if (!deviceOk[board * NUM_LTC_CHIPS_PER_BOARD + chip] || !batt_cell_can_discharge(cell)
+                || !batt_open_wire_ratios(cell, c[cell], sEvenOn[cell], sOddOn[cell], &on, &off)) {
+                continue;
+            }
+            // Insertion sort, for the median
+            int j = n++;
+            for (; j > 0 && ratios[j - 1] > on; j--) {
+                ratios[j] = ratios[j - 1];
+            }
+            ratios[j] = on;
+            if (j == 0) {
+                lowestCell = cell;
+            }
+            if (j == n - 1) {
+                highestCell = cell;
+            }
+        }
+
+        if (n == 0) {
+            COMMAND_OUTPUT("Chip %d on: no readings\r\n", chip);
+        } else {
+            const float median = (n % 2) ? ratios[n / 2] : (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0f;
+            COMMAND_OUTPUT("Chip %d on: lowest %.3f (cell %d), median %.3f, highest %.3f (cell %d)\r\n", chip,
+                           ratios[0], lowestCell, median, ratios[n - 1], highestCell);
+        }
+
+        if (chip == NUM_LTC_CHIPS_PER_BOARD - 1) {
+            line = -1;
+            return pdFALSE;
+        }
+    }
+
+    line++;
+    return pdTRUE;
+#else
+    COMMAND_OUTPUT("getOpenBoard only supports the ADBMS6830\r\n");
+    return pdFALSE;
+#endif
+}
+
+static const CLI_Command_Definition_t getOpenBoardCommandDefinition =
+{
+    "getOpenBoard",
+    "getOpenBoard <board>:\r\n Every cell's open wire ratios on one AMS board, passing or not, and each chip's spread\r\n",
+    getOpenBoardCommand,
+    1 /* Number of parameters */
+};
+
+/*
+ * C-ADC minus S-ADC of every cell, from the redundant readings the battery task takes each pass, for picking CTH. The
+ * worst cell first, then one line per cell. Information only
+ */
+BaseType_t csDiffCommand(char *writeBuffer, size_t writeBufferLength,
+                         const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B && CS_DIFF_LOG_ENABLED
+    static int line = -1;
+    float latest, lowest, highest;
+
+    if (line == -1) {
+        int worstCell;
+        const uint32_t samples = batt_get_cs_diff_samples(&worstCell);
+        if (samples == 0 || !batt_get_cs_diff(worstCell, &latest, &lowest, &highest)) {
+            COMMAND_OUTPUT("csDiff: nothing logged yet\r\n");
+            return pdFALSE;
+        }
+        COMMAND_OUTPUT("C-S over %lu readings: worst cell %d (#%d), %+.2f to %+.2f mV\r\n", (unsigned long)samples,
+                       worstCell, worstCell + 1, lowest * 1000.0f, highest * 1000.0f);
+        line = 0;
+        return pdTRUE;
+    }
+
+    if (batt_get_cs_diff(line, &latest, &lowest, &highest)) {
+        COMMAND_OUTPUT("Cell %d (#%d): now %+.2f, min %+.2f, max %+.2f mV\r\n", line, line + 1,
+                       latest * 1000.0f, lowest * 1000.0f, highest * 1000.0f);
+    } else {
+        COMMAND_OUTPUT("Cell %d (#%d): no reading\r\n", line, line + 1);
+    }
+
+    line++;
+    if (line >= NUM_VOLTAGE_CELLS) {
+        line = -1;
+        return pdFALSE;
+    }
+    return pdTRUE;
+#else
+    COMMAND_OUTPUT("csDiff needs the ADBMS6830 and CS_DIFF_LOG_ENABLED\r\n");
+    return pdFALSE;
+#endif
+}
+
+static const CLI_Command_Definition_t csDiffCommandDefinition =
+{
+    "csDiff",
+    "csDiff:\r\n Each cell's C-ADC minus S-ADC (now, min, max) since boot or csDiffReset, for picking CTH\r\n",
+    csDiffCommand,
+    0 /* Number of parameters */
+};
+
+BaseType_t csDiffResetCommand(char *writeBuffer, size_t writeBufferLength,
+                              const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B && CS_DIFF_LOG_ENABLED
+    batt_reset_cs_diff();
+    COMMAND_OUTPUT("C-S log cleared\r\n");
+#else
+    COMMAND_OUTPUT("csDiffReset needs the ADBMS6830 and CS_DIFF_LOG_ENABLED\r\n");
+#endif
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t csDiffResetCommandDefinition =
+{
+    "csDiffReset",
+    "csDiffReset:\r\n Clear the csDiff log\r\n",
+    csDiffResetCommand,
+    0 /* Number of parameters */
+};
+
+/*
+ * Each cell's open wire ratios over the battery task's open wire tests, to find a sense tap that only goes high
+ * resistance now and then. One line per cell that strayed from a healthy channel's ratios, then the range of every
+ * other cell, to check the healthy ratios fit this pack. Information only
+ */
+BaseType_t owLogCommand(char *writeBuffer, size_t writeBufferLength,
+                        const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B && OPEN_WIRE_LOG_ENABLED
+    static int cell = -1;
+    static int numStrayed = 0;
+    float onLowest, onHighest, offLowest, offHighest;
+    uint32_t strays;
+
+    if (cell == -1) {
+        const uint32_t tests = batt_get_open_wire_log_tests();
+        if (tests == 0) {
+            COMMAND_OUTPUT("owLog: no open wire test logged yet\r\n");
+            return pdFALSE;
+        }
+        COMMAND_OUTPUT("Open wire ratios over %lu tests. A stray is on outside %.3f-%.3f or off outside %.3f-%.3f\r\n",
+                       (unsigned long)tests, OPEN_WIRE_HEALTHY_ON_RATIO - OPEN_WIRE_STRAY_RATIO,
+                       OPEN_WIRE_HEALTHY_ON_RATIO + OPEN_WIRE_STRAY_RATIO,
+                       OPEN_WIRE_HEALTHY_OFF_RATIO - OPEN_WIRE_STRAY_RATIO,
+                       OPEN_WIRE_HEALTHY_OFF_RATIO + OPEN_WIRE_STRAY_RATIO);
+        cell = 0;
+        numStrayed = 0;
+        return pdTRUE;
+    }
+
+    // The next cell that strayed, one per call
+    for (; cell < NUM_VOLTAGE_CELLS; cell++) {
+        if (batt_get_open_wire_log(cell, &onLowest, &onHighest, &offLowest, &offHighest, &strays) && strays > 0) {
+            break;
+        }
+    }
+    if (cell < NUM_VOLTAGE_CELLS) {
+        const int board = cell / CELLS_PER_BOARD;
+        COMMAND_OUTPUT("Cell %d (#%d) board %d chip %d ch %d: on %.3f to %.3f, off %.3f to %.3f, strayed in %lu\r\n",
+                       cell, cell + 1, board, (cell % CELLS_PER_BOARD) / CELLS_PER_CHIP, cell % CELLS_PER_CHIP + 1,
+                       onLowest, onHighest, offLowest, offHighest, (unsigned long)strays);
+        numStrayed++;
+        cell++;
+        return pdTRUE;
+    }
+
+    // Every cell that never strayed together
+    float allOnLowest = INFINITY, allOnHighest = -INFINITY, allOffLowest = INFINITY, allOffHighest = -INFINITY;
+    for (int i = 0; i < NUM_VOLTAGE_CELLS; i++) {
+        if (batt_get_open_wire_log(i, &onLowest, &onHighest, &offLowest, &offHighest, &strays) && strays == 0) {
+            allOnLowest = fminf(allOnLowest, onLowest);
+            allOnHighest = fmaxf(allOnHighest, onHighest);
+            allOffLowest = fminf(allOffLowest, offLowest);
+            allOffHighest = fmaxf(allOffHighest, offHighest);
+        }
+    }
+    if (allOnLowest > allOnHighest) {
+        COMMAND_OUTPUT("%d of %d cells strayed\r\n", numStrayed, NUM_VOLTAGE_CELLS);
+    } else {
+        COMMAND_OUTPUT("%d of %d cells strayed. The rest: on %.3f to %.3f, off %.3f to %.3f\r\n", numStrayed,
+                       NUM_VOLTAGE_CELLS, allOnLowest, allOnHighest, allOffLowest, allOffHighest);
+    }
+    cell = -1;
+    return pdFALSE;
+#else
+    COMMAND_OUTPUT("owLog needs the ADBMS6830 and OPEN_WIRE_LOG_ENABLED\r\n");
+    return pdFALSE;
+#endif
+}
+
+static const CLI_Command_Definition_t owLogCommandDefinition =
+{
+    "owLog",
+    "owLog:\r\n Cells whose open wire ratios strayed from a healthy channel's in the battery task's tests, since boot or owLogReset\r\n",
+    owLogCommand,
+    0 /* Number of parameters */
+};
+
+BaseType_t owLogResetCommand(char *writeBuffer, size_t writeBufferLength,
+                             const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B && OPEN_WIRE_LOG_ENABLED
+    batt_reset_open_wire_log();
+    COMMAND_OUTPUT("Open wire log cleared\r\n");
+#else
+    COMMAND_OUTPUT("owLogReset needs the ADBMS6830 and OPEN_WIRE_LOG_ENABLED\r\n");
+#endif
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t owLogResetCommandDefinition =
+{
+    "owLogReset",
+    "owLogReset:\r\n Clear the owLog log\r\n",
+    owLogResetCommand,
+    0 /* Number of parameters */
+};
+
+// Each AMS chip's die temperature, as the battery task last read it. One line per chip
+BaseType_t chipTempsCommand(char *writeBuffer, size_t writeBufferLength,
+                            const char *commandString)
+{
+#if LTC_CHIP == ADBMS_CHIP_6830B
+    static int dev = 0;
+    float latest, highest;
+
+    if (batt_get_die_temp(dev, &latest, &highest)) {
+        COMMAND_OUTPUT("Board %d chip %d: die %.1f C now, %.1f C max since boot\r\n",
+                       dev / NUM_LTC_CHIPS_PER_BOARD, dev % NUM_LTC_CHIPS_PER_BOARD, latest, highest);
+    } else {
+        COMMAND_OUTPUT("Board %d chip %d: not read yet\r\n", dev / NUM_LTC_CHIPS_PER_BOARD, dev % NUM_LTC_CHIPS_PER_BOARD);
+    }
+
+    dev++;
+    if (dev >= NUM_DEVICES) {
+        dev = 0;
+        return pdFALSE;
+    }
+    return pdTRUE;
+#else
+    COMMAND_OUTPUT("chipTemps only supports the ADBMS6830\r\n");
+    return pdFALSE;
+#endif
+}
+
+static const CLI_Command_Definition_t chipTempsCommandDefinition =
+{
+    "chipTemps",
+    "chipTemps:\r\n Each AMS chip's die temperature, now and highest since boot\r\n",
+    chipTempsCommand,
+    0 /* Number of parameters */
+};
+
+// The IVT current sensor's last frame of each result: value, result state, message counter, frame count and age.
+// One line per result. A result that never arrived, or stopped updating, shows the IVT or the CAN filter isn't
+// sending it; a non-zero state is the IVT itself flagging that result. State bits are from the IVT-S datasheet
+// (v1.03, section 8.2). Bits 2 and 3 are only reported if the IVT is configured to (Config Result flag bit 5),
+// except after CRC (and, for bit 2, Vref) errors
+BaseType_t ivtStatusCommand(char *writeBuffer, size_t writeBufferLength,
+                            const char *commandString)
+{
+    static const char *const NAMES[IVT_RESULT_COUNT] = { "I (IBus before flip)", "U1 (VBus)", "U2 (VBatt)", "U3", "T" };
+    static const char *const UNITS[IVT_RESULT_COUNT] = { "A", "V", "V", "V", "" };
+    static int line = 0;
+
+    if (line == IVT_RESULT_COUNT) {
+        COMMAND_OUTPUT("state bits: 1 overcurrent, 2 this result out of range/error, 4 any meas error, 8 system error\r\n");
+        line = 0;
+        return pdFALSE;
+    }
+
+    IvtResultRecord_t record;
+    ivtGetResult((IvtResult_t)line, &record);
+    if (record.frames == 0) {
+        COMMAND_OUTPUT("%s: never received\r\n", NAMES[line]);
+    } else {
+        COMMAND_OUTPUT("%s: %.3f %s, state 0x%X, count %u, %lu frames, %lu ms ago\r\n", NAMES[line], record.value,
+                       UNITS[line], record.state, record.msgCount, record.frames,
+                       (uint32_t)((xTaskGetTickCount() - record.lastTick) * portTICK_PERIOD_MS));
+    }
+
+    // The legend line after the last result
+    line++;
+    return pdTRUE;
+}
+
+static const CLI_Command_Definition_t ivtStatusCommandDefinition =
+{
+    "ivtStatus",
+    "ivtStatus:\r\n IVT current sensor: each result's last value, state bits, counter and age\r\n",
+    ivtStatusCommand,
+    0 /* Number of parameters */
+};
+
 /**
  * @brief Manual PWM discharge for one global cell, same sequence as @ref handleCharge
  *        balance path (batteries.c): per-cell state, WRPWM, then discharge timer + WRCFGA/B.
@@ -1746,6 +2492,9 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&printStateCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
+    if (FreeRTOS_CLIRegisterCommand(&printStatusCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
     if (FreeRTOS_CLIRegisterCommand(&setChannelTempCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
@@ -1793,6 +2542,12 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&maxChargeCurrentCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
+    if (FreeRTOS_CLIRegisterCommand(&chargerStatusCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&carCanStatusCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
     if (FreeRTOS_CLIRegisterCommand(&chargeCartHeartbeatMockCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
@@ -1806,6 +2561,9 @@ HAL_StatusTypeDef stateMachineMockInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&stopBalanceCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&balanceNowCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&balanceCellCommandDefinition) != pdPASS) {
@@ -1870,6 +2628,30 @@ HAL_StatusTypeDef stateMachineMockInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&getCellVoltagesADSVCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&getOpenCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&getOpenBoardCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&csDiffCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&csDiffResetCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&owLogCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&owLogResetCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&ivtStatusCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&chipTempsCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&dischargeCellsCommandDefinition) != pdPASS) {

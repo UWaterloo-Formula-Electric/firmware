@@ -27,7 +27,12 @@ typedef enum PCDC_Notifications_t {
  * Precharge constants
  */
 
-#define PRECHARGE_RESISTOR_OHMS (1020)
+/*
+ * The precharge resistor is two stage in hardware: 4700 R on its own, then a 1500 R is switched in
+ * parallel once the bus reaches about 300 V, giving 4700 || 1500 = 1137 R
+ */
+#define PRECHARGE_RESISTOR_STAGE_1_OHMS (4700.0F)
+#define PRECHARGE_RESISTOR_STAGE_2_OHMS (1137.0F)
 
 // Timeouts
 #define PRECHARGE_STEP_1_WAIT_TIME_MS 2000

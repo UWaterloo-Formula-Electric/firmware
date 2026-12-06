@@ -36,6 +36,7 @@ HAL_StatusTypeDef fsmInit(uint32_t startingState, FSM_Init_Struct *init,
     }
 
     handle->state = startingState;
+    handle->processingEvent = false;
 
     if (handle->init.sizeofEventEnumType > sizeof(uint32_t)) {
         ERROR_PRINT("Event Enum type size exceeds chosen event size of event queue\n");
@@ -158,6 +159,10 @@ void fsmTaskFunction(FSM_Handle_Struct *handle)
             continue;
         }
 
+        handle->currentEvent = event;
+        handle->eventStartTick = xTaskGetTickCount();
+        handle->processingEvent = true;
+
         if (event != UINT32_MAX) {
             DEBUG_PRINT("Received event %lu\n", event);
         }
@@ -166,6 +171,8 @@ void fsmTaskFunction(FSM_Handle_Struct *handle)
         {
             ERROR_PRINT("Failed to process event %lu\n", event);
         }
+
+        handle->processingEvent = false;
     }
 }
 
