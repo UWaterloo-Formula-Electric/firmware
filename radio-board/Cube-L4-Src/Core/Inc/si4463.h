@@ -37,6 +37,7 @@
 #define SI4463_SDN_HIGH_MS      1U      // ≥10 µs required (datasheet §3.3.2)
 #define SI4463_BOOT_WAIT_MS     15U     // Typical response time (Table 9)
 #define SI4463_CTS_TIMEOUT_MS   50U     // Not in datasheet: ~3x worst case (15 ms boot, Table 9)
+#define SI4463_SPI_TIMEOUT_MS   10U    // not in datasheet: per-transfer limit, transfers take µs at 2 MHz
 
 /* ---- Return codes ---- */
 typedef enum 

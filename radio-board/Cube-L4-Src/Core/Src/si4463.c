@@ -1,18 +1,8 @@
 #include "si4463.h"
 
-#define HIGH    1
-#define LOW     0
+static inline void pull_cs_low(const si4463_config_t *si4463_config){   HAL_GPIO_WritePin(si4463_config->cs_port, si4463_config->cs_pin, GPIO_PIN_RESET);   }
 
-static inline void pull_cs_low(const si4463_config_t *si4463_config)
-{
-    HAL_GPIO_WritePin(si4463_config->cs_port, si4463_config->cs_pin, GPIO_PIN_RESET);
-}
-
-
-static inline void pull_cs_high(const si4463_config_t *si4463_config)
-{
-    HAL_GPIO_WritePin(si4463_config->cs_port, si4463_config->cs_pin, GPIO_PIN_SET);
-}
+static inline void pull_cs_high(const si4463_config_t *si4463_config){  HAL_GPIO_WritePin(si4463_config->cs_port, si4463_config->cs_pin, GPIO_PIN_SET);     }
 
 /* Poll READ_CMD_BUFF until the radio reports CTS (0xFF) or the timeout expires. */
 static si4463_status_t wait_for_cts(const si4463_config_t *si4463_config)
@@ -27,7 +17,7 @@ static si4463_status_t wait_for_cts(const si4463_config_t *si4463_config)
     while ((HAL_GetTick() - start) < SI4463_CTS_TIMEOUT_MS)
     {
         pull_cs_low(si4463_config);
-        result = HAL_SPI_TransmitReceive(si4463_config->spi_handle, Tx, Rx, sizeof(Tx), SI4463_CTS_TIMEOUT_MS);
+        result = HAL_SPI_TransmitReceive(si4463_config->spi_handle, Tx, Rx, sizeof(Tx), SI4463_SPI_TIMEOUT_MS);
         pull_cs_high(si4463_config);
 
         // SPI peripheral failed (error, busy or transfer timeout)
@@ -45,6 +35,41 @@ static si4463_status_t wait_for_cts(const si4463_config_t *si4463_config)
 
     // Radio never reported ready within SI4463_CTS_TIMEOUT_MS
     return SI4463_ERR_CTS_TIMEOUT;
+}
+
+static si4463_status_t send_command(const si4463_config_t *si4463_config, uint8_t command, const uint8_t *args, uint8_t len_args)
+{
+    HAL_StatusTypeDef result;
+
+    if ((args == NULL) && (len_args > 0))
+    {
+        return SI4463_ERR_INVALID_ARG;
+    }
+
+    pull_cs_low(si4463_config);
+
+    result = HAL_SPI_Transmit(si4463_config->spi_handle, &command, sizeof(command), SI4463_SPI_TIMEOUT_MS);
+
+    if(result != HAL_OK)
+    {
+        pull_cs_high(si4463_config);
+        return SI4463_ERR_SPI;
+    }
+    
+    if(len_args > 0)
+    {
+        result = HAL_SPI_Transmit(si4463_config->spi_handle, args, len_args, SI4463_SPI_TIMEOUT_MS);
+
+        if(result != HAL_OK)
+        {
+            pull_cs_high(si4463_config);
+            return SI4463_ERR_SPI;
+        }
+    }
+
+    pull_cs_high(si4463_config);
+
+    return wait_for_cts(si4463_config);
 }
 
 
