@@ -99,8 +99,10 @@ extern uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
 #define MUX_INPUTS_PER_MUX  8   // NX3L4051: Y0 - Y7
 
 #define LOAD_SENSOR_TASK_INTERVAL_MS 100
-#define SETTLING_TIME_AFTER_CHANNEL_CHANGE_LOW_TO_HIGH_US 20    // Taking max interval as per datasheet (needs to be checked)
-#define SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US 20    // Taking max interval as per datasheet (needs to be checked)
+// Sense settling time after a DSEL change: datasheet max is 20 us (60 us at small loads).
+// The reading is taken MUX_SETTLING_TIME_MS after this anyway, so the small load case is covered
+#define SETTLING_TIME_AFTER_CHANNEL_CHANGE_LOW_TO_HIGH_US 20
+#define SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US 20
 #define MUX_SETTLING_TIME_MS 2  // Wait after selecting a mux input before taking the ADC reading
 
 /*
@@ -114,7 +116,7 @@ extern uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
 #define ADC3_FULL_SCALE     4096.0f
 #define I_SENSE_RESISTOR_OHM 1200.0f
 
-#define KILIS_HC 22700.0f   // BTS7002-1EPP. TODO: confirm against the datasheet
+#define KILIS_HC 22900.0f   // BTS7002-1EPP (datasheet typ. at nominal load)
 #define KILIS_MC 5450.0f    // BTS7008-2EPA (datasheet typ. at nominal load)
 #define KILIS_LC 1800.0f    // BTS7040-2EPA (datasheet typ. at nominal load)
 

@@ -60,8 +60,8 @@ uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
 
 /*
  * See 2027 PDU schematic.
- * For the dual switches the lower numbered channel is assumed to be on IN0/OUT0 (e.g. MC1 = OUT0, MC2 = OUT1).
- * TODO: confirm pairing against the schematic.
+ * For the dual switches the lower numbered channel is on IN0/OUT0 (e.g. MC1 = OUT0, MC2 = OUT1).
+ * Mux inputs and pairing checked against CurrSenseMux.SchDoc and LoadChannels.SchDoc (Dec 2026).
  */
 static const LoadChannelCfg_t CHANNEL_CFG[NUM_PDU_CHANNELS] = {
     [Pump_1_Channel]      = {MUX_U801, 0, DSEL_NA,   SWITCH_HC},    // HC1
