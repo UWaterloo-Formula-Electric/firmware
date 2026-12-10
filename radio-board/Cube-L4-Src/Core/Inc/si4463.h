@@ -25,6 +25,7 @@
 #define SI4463_PART_INFO_PART_L_IDX    2U
 
 #define SI4463_PART_INFO_READ_LEN   3U
+#define SI4463_MAX_REPLY_LEN   16U   // longest reply read via READ_CMD_BUFF
 
 #define SI4463_PART_ID_EXPECTED   0x4463U   // PART field for Si4463
 
