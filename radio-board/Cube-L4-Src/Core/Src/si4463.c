@@ -4,6 +4,10 @@ static inline void pull_cs_low(const si4463_config_t *si4463_config){   HAL_GPIO
 
 static inline void pull_cs_high(const si4463_config_t *si4463_config){  HAL_GPIO_WritePin(si4463_config->cs_port, si4463_config->cs_pin, GPIO_PIN_SET);     }
 
+static inline void pull_sdn_low(const si4463_config_t *si4463_config){HAL_GPIO_WritePin(si4463_config->sdn_port, si4463_config->sdn_pin, GPIO_PIN_RESET);}
+
+static inline void pull_sdn_high(const si4463_config_t *si4463_config){HAL_GPIO_WritePin(si4463_config->sdn_port, si4463_config->sdn_pin, GPIO_PIN_SET);}
+
 /* Poll READ_CMD_BUFF until the radio reports CTS (0xFF) or the timeout expires. */
 static si4463_status_t wait_for_cts(const si4463_config_t *si4463_config)
 {
@@ -136,7 +140,45 @@ static si4463_status_t read_reply(const si4463_config_t *si4463_config, uint8_t 
  */
 si4463_status_t si4463_init(const si4463_config_t *si4463_config)
 {
-    return SI4463_ERR_INVALID_ARG;
+    si4463_status_t result;
+    uint8_t command;
+    uint8_t power_up_args[6] = {0};
+
+    // Config and its SPI handle must exist (config checked first so -> is safe)
+    if ((si4463_config == NULL) || (si4463_config->spi_handle == NULL))
+    {
+        return SI4463_ERR_INVALID_ARG;
+    }
+
+    // Deselect the radio before resetting it
+    pull_cs_high(si4463_config);
+
+    // Reset: hold SDN high (shutdown) for >= 10 us, datasheet §3.3.2
+    pull_sdn_high(si4463_config);
+    HAL_Delay(SI4463_SDN_HIGH_MS);
+
+    // Release SDN and wait for the radio to boot, datasheet Table 9
+    pull_sdn_low(si4463_config);
+    HAL_Delay(SI4463_BOOT_WAIT_MS);
+
+    // Confirm the radio is ready before sending POWER_UP
+    result = wait_for_cts(si4463_config);
+    if (result != SI4463_OK)
+    {
+        return result;
+    }
+
+    // POWER_UP arguments (EZRadioPRO API REVB1)
+    command = SI4463_CMD_POWER_UP;
+    power_up_args[0] = (SI4463_POWER_UP_BOOT_NO_PATCH << 7) | (SI4463_POWER_UP_FUNC_PRO << 0);  // BOOT_OPTIONS: no patch, PRO mode
+    power_up_args[1] = SI4463_POWER_UP_XTAL << 0;                                              // XTAL_OPTIONS: crystal, not TCXO
+    power_up_args[2] = (uint8_t)(SI4463_POWER_UP_XO_FREQ_HZ >> 24);                            // XO_FREQ, MSB first
+    power_up_args[3] = (uint8_t)(SI4463_POWER_UP_XO_FREQ_HZ >> 16);
+    power_up_args[4] = (uint8_t)(SI4463_POWER_UP_XO_FREQ_HZ >> 8);
+    power_up_args[5] = (uint8_t)(SI4463_POWER_UP_XO_FREQ_HZ >> 0);                             // XO_FREQ, LSB
+
+    // Send POWER_UP (send_command waits for CTS afterwards)
+    return send_command(si4463_config, command, power_up_args, sizeof(power_up_args));
 }
 
 
