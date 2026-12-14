@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "si4463.h"
 
 /* USER CODE END Includes */
 
@@ -50,6 +51,10 @@ DMA_HandleTypeDef hdma_sai1_b;
 SPI_HandleTypeDef hspi1;
 
 /* USER CODE BEGIN PV */
+si4463_config_t si4463_config;
+volatile si4463_status_t init_response, part_info_response;
+uint16_t si4463_part_number;
+
 
 /* USER CODE END PV */
 
@@ -78,6 +83,13 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
+  si4463_config.spi_handle = &hspi1;
+  si4463_config.cs_port = RF_CS_GPIO_Port;
+  si4463_config.cs_pin = RF_CS_Pin;
+  si4463_config.sdn_port = RF_SDN_GPIO_Port; 
+  si4463_config.sdn_pin = RF_SDN_Pin;
+  si4463_config.nirq_port = RF_nIRQ_GPIO_Port;
+  si4463_config.nirq_pin = RF_nIRQ_Pin;
 
   /* USER CODE END 1 */
 
@@ -107,6 +119,12 @@ int main(void)
   MX_I2C2_Init();
   MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
+  init_response = si4463_init(&si4463_config);
+  if(init_response == SI4463_OK)
+  {
+    part_info_response = si4463_get_part_info(&si4463_config, &si4463_part_number);
+  }
+
 
   /* USER CODE END 2 */
 
@@ -117,6 +135,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+
+
   }
   /* USER CODE END 3 */
 }
