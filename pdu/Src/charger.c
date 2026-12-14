@@ -172,16 +172,26 @@ void chargerTask(void const *argument){
     chargerState_t candidateState = CHARGE_DISABLED;
     uint8_t candidateCount = 0;
 
+    /* PG debounce starts as not good, so CE stays off until input is confirmed good.
+    Not good = input absent, under ACUV or over ACOV, alert and keep CE off, self clears when good again.
+    By design this also alerts on every normal HV shutdown (no CAN so a commanded DCDC off
+    can't be told apart) only an alert while driving is meaningful */
+    bool pgGood = false;
+    TickType_t pgGoodSinceTick = 0; // tick when PG last went good, CE waits CHARGER_PG_GRACE_MS from here
+    uint8_t pgChangeCount = 0;
+
     uint8_t pollCount = 0;
     uint8_t faultStatData = 0, faultFlagData = 0, stat1Data = 0, stat2Data = 0;
     uint16_t vBatData = 0, iBatData = 0, tsData = 0;
 
     
     while (1){
-        // check-then-act on the lockout must be atomic: main control (higher priority) could
-        // lock between the check and the pin write. No I2C in here: only a GPIO write.
+        // check on the lockout: main control (higher priority) could
+        // lock between the check and the pin write. No I2C, only a GPIO write
         taskENTER_CRITICAL();
-        if (configOk && !faultLatched && !chargerIsLockedOut()){
+        if (configOk && pgGood && !faultLatched && !chargerIsLockedOut()
+            && (xTaskGetTickCount() - pgGoodSinceTick >= pdMS_TO_TICKS(CHARGER_PG_GRACE_MS)))
+        {
             CHARGE_ENABLE_ON;
         }
         else{
@@ -207,6 +217,22 @@ void chargerTask(void const *argument){
         else{
             candidateState = sample; // new candidate, start counting
             candidateCount = 1;
+        }
+
+        bool pgSample = (READ_CHARGE_PG_N == GPIO_PIN_RESET); //low means PG
+        if (pgSample == pgGood){
+            pgChangeCount = 0; //nothing changed, drop
+        }
+        else if (++pgChangeCount >= CHARGER_STAT_DEBOUNCE_COUNT){
+            pgGood = pgSample;  // can accept this sample as new state since its been stable
+            pgChangeCount = 0;
+            if (!pgGood){
+                ERROR_PRINT("Charger input power bad (PG not good), CE off\n");
+            }
+            else{
+                DEBUG_PRINT("Charger input power good\n");
+                pgGoodSinceTick = xTaskGetTickCount();
+            }
         }
 
         if (chargerAvailable && pollCount == 0){

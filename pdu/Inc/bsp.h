@@ -64,11 +64,11 @@
 #define LAP_BEACON_EN HAL_GPIO_WritePin(AUX_4_PWR_GPIO_Port, AUX_4_PWR_Pin, GPIO_PIN_SET)
 #define LAP_BEACON_DISABLE HAL_GPIO_WritePin(AUX_4_PWR_GPIO_Port, AUX_4_PWR_Pin, GPIO_PIN_RESET)
 
-// charge stat (2), temp alert, 
-/* See Table 2 in BQ24650RVAT's datasheet for logic */
+/* STAT pin logic: BQ25756 datasheet, STAT pin table, decoded in chargerGetState() */
 #define READ_CHARGE_STAT_1 (HAL_GPIO_ReadPin(CHG_STAT_1_GPIO_Port, CHG_STAT_1_Pin))
 #define READ_CHARGE_STAT_2 (HAL_GPIO_ReadPin(CHG_STAT_2_GPIO_Port, CHG_STAT_2_Pin))
 #define READ_TEMP_ALERT_PIN (HAL_GPIO_ReadPin(TEMP_ALERT_GPIO_Port, TEMP_ALERT_Pin))
+#define READ_CHARGE_PG_N (HAL_GPIO_ReadPin(CHG_PG_N_GPIO_Port, CHG_PG_N_Pin)) // low = input power good
 
 /*********** For NUCLEO! ***********/
 #elif IS_BOARD_NUCLEO_F7

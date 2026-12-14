@@ -11,6 +11,7 @@
 #define CHARGE_ENABLE_OFF          HAL_GPIO_WritePin(CHG_EN_GPIO_Port, CHG_EN_Pin, GPIO_PIN_RESET)
 #define CHARGER_TASK_PERIOD_MS     100 // 100 ms
 #define CHARGER_STAT_DEBOUNCE_COUNT 3  // samples in a row to accept a new state: 3 x 100 ms = 300 ms
+#define CHARGER_PG_GRACE_MS         3000 // CE held off for 3 s to wait for DCDC, confirmed with Tunio
 #define CHARGER_POLL_EVERY_N_LOOPS (5000 / CHARGER_TASK_PERIOD_MS) // full I2C poll every 5 s
 
 #define CHARGER_VFB_MV              1536            // datasheet default FB ref

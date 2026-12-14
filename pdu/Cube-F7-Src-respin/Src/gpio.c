@@ -76,6 +76,12 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
+  /*Configure GPIO pin : CHG_PG_N_Pin */
+  GPIO_InitStruct.Pin = CHG_PG_N_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(CHG_PG_N_GPIO_Port, &GPIO_InitStruct);
+
   /*Configure GPIO pins : I_DIAG_SENSE_SEL_Pin I_DIAG_SENSE_EN_Pin AUX_4_PWR_Pin */
   GPIO_InitStruct.Pin = I_DIAG_SENSE_SEL_Pin|I_DIAG_SENSE_EN_Pin|AUX_4_PWR_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;

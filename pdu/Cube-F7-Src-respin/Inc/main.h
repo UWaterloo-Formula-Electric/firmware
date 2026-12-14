@@ -105,6 +105,8 @@ void Error_Handler(void);
 #define CURR_SENSE_MUX_S2_GPIO_Port GPIOE
 #define CURR_SENSE_MUX_S1_Pin GPIO_PIN_10
 #define CURR_SENSE_MUX_S1_GPIO_Port GPIOE
+#define CHG_PG_N_Pin GPIO_PIN_12
+#define CHG_PG_N_GPIO_Port GPIOB
 #define I_DIAG_SENSE_SEL_Pin GPIO_PIN_13
 #define I_DIAG_SENSE_SEL_GPIO_Port GPIOB
 #define I_DIAG_SENSE_EN_Pin GPIO_PIN_14
