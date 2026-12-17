@@ -5,6 +5,7 @@
 #include "main.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include "FreeRTOS.h"
 
 // CE is active high: SET = charging enabled, RESET = charging disabled
 #define CHARGE_ENABLE_ON           HAL_GPIO_WritePin(CHG_EN_GPIO_Port, CHG_EN_Pin, GPIO_PIN_SET)
@@ -13,7 +14,6 @@
 #define CHARGER_STAT_DEBOUNCE_COUNT 3  // samples in a row to accept a new state: 3 x 100 ms = 300 ms
 #define CHARGER_PG_GRACE_MS         3000 // CE held off for 3 s to wait for DCDC, confirmed with Tunio
 #define CHARGER_POLL_EVERY_N_LOOPS (5000 / CHARGER_TASK_PERIOD_MS) // full I2C poll every 5 s
-
 #define CHARGER_VFB_MV              1536            // datasheet default FB ref
 #define CHARGER_ICHG_MA             2000            // charge current, max allowed by hardware based on R_ICHG = 8.25k (6.06 A)
 #define CHARGER_ITERM_MA            250             // TODO: datasheet minimum, must be below ICHG
@@ -51,6 +51,29 @@ typedef enum {
     CHARGE_FAULT, // stat1 low, stat2 low
     CHARGE_DISABLED //stat1 high, stat2 high
 } chargerState_t;
+
+typedef enum {
+    NOT_CHARGING,
+    TRICKLE_CHARGE, //below vbat short threshold, must limit charge
+    PRE_CHARGE,
+    FAST_CHARGE,
+    TAPER_CHARGE,
+    RESERVED,
+    TOP_OFF_TIMER_CHARGE,
+    CHARGE_COMPLETE
+} chargerCycleStatus_t;
+
+typedef struct {
+    uint32_t vBat_mV;
+    int32_t iBat_mA;
+    uint8_t faultStatus;
+    uint8_t faultFlags;
+    TickType_t lastTickCount;
+    chargerCycleStatus_t cycleStatus;
+} chargerData_t;
+
+void chargerDecode(uint16_t vBatRaw, uint16_t iBatRaw, uint8_t stat1,
+                   uint8_t faultStat, uint8_t faultFlag, chargerData_t *out);
 
 chargerState_t chargerGetState(uint8_t stat1Level, uint8_t stat2Level);
 

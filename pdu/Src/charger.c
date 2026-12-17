@@ -146,6 +146,18 @@ bqCommStatus_t chargerApplyConfig(void){
     }
     return chargerVerifyConfig();
 }
+// latest decoded poll, written only by chargerTask after every read in the poll succeeded
+static chargerData_t chargerData = {0};
+
+// raw register values in, units out
+void chargerDecode(uint16_t vBatRaw, uint16_t iBatRaw, uint8_t stat1,
+                   uint8_t faultStat, uint8_t faultFlag, chargerData_t *out){
+    out->vBat_mV     = (uint32_t)vBatRaw * BQ_VBAT_ADC_STEP_MV;
+    out->iBat_mA     = (int32_t)(int16_t)iBatRaw * BQ_IBAT_ADC_STEP_MA; // sign first, then scale
+    out->cycleStatus = (chargerCycleStatus_t)(stat1 & BQ_CHARGE_STAT_MASK);
+    out->faultStatus = faultStat;
+    out->faultFlags  = faultFlag;
+}
 
 void chargerTask(void const *argument){
     // verify once at startup: if the chip is missing or wrong, never poll it and never enable CE
@@ -179,10 +191,11 @@ void chargerTask(void const *argument){
     bool pgGood = false;
     TickType_t pgGoodSinceTick = 0; // tick when PG last went good, CE waits CHARGER_PG_GRACE_MS from here
     uint8_t pgChangeCount = 0;
-
     uint8_t pollCount = 0;
     uint8_t faultStatData = 0, faultFlagData = 0, stat1Data = 0, stat2Data = 0;
     uint16_t vBatData = 0, iBatData = 0, tsData = 0;
+
+
 
     
     while (1){
@@ -279,10 +292,13 @@ void chargerTask(void const *argument){
                 pollOk = false;
             }
     
-            // only print a complete, fresh set: a failed read leaves stale data in its variable
+            // only print complete, fresh data. Failed read leaves stale data in its variable
             if (pollOk){
-                DEBUG_PRINT("Charger: state %d, fault 0x%02X, stat1 0x%02X, stat2 0x%02X, vbat raw %u, ibat raw %d, ts raw %u\n",
-                    stableState, faultStatData, stat1Data, stat2Data, vBatData, (int16_t)iBatData, tsData);
+                chargerDecode(vBatData, iBatData, stat1Data, faultStatData, faultFlagData, &chargerData);
+                chargerData.lastTickCount = xTaskGetTickCount(); // stamped only on a complete poll
+                DEBUG_PRINT("Charger: state %d, phase %d, fault 0x%02X, stat2 0x%02X, vbat %lu mV, ibat %ld mA, ts raw %u\n",
+                    stableState, chargerData.cycleStatus, chargerData.faultStatus, stat2Data,
+                    (unsigned long)chargerData.vBat_mV, (long)chargerData.iBat_mA, tsData);
             }
             else{ //cant confirm limits, so its better to assume something is wrong and disable charging
                 configOk = false;
