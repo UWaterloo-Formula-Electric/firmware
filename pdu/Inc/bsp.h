@@ -33,41 +33,101 @@
 
 #define CAN_ENABLED
 
-#define RADIATOR_1_EN HAL_GPIO_WritePin(RAD_EN_GPIO_Port, RAD_EN_Pin, GPIO_PIN_SET)
-#define RADIATOR_1_DISABLE HAL_GPIO_WritePin(RAD_EN_GPIO_Port, RAD_EN_Pin, GPIO_PIN_RESET)
-#define INVERTER_EN HAL_GPIO_WritePin(INV_EN_GPIO_Port, INV_EN_Pin, GPIO_PIN_SET)
-#define INVERTER_DISABLE HAL_GPIO_WritePin(INV_EN_GPIO_Port, INV_EN_Pin, GPIO_PIN_RESET)
-#define ACC_FANS_2_EN HAL_GPIO_WritePin(ACC_FANS_EN_GPIO_Port, ACC_FANS_EN_Pin, GPIO_PIN_SET)
-#define ACC_FANS_2_DISABLE HAL_GPIO_WritePin(ACC_FANS_EN_GPIO_Port, ACC_FANS_EN_Pin, GPIO_PIN_RESET)
-#define BRAKE_LIGHT_ENABLE HAL_GPIO_WritePin(BRAKE_LIGHT_EN_GPIO_Port, BRAKE_LIGHT_EN_Pin, GPIO_PIN_SET)
-#define BRAKE_LIGHT_DISABLE HAL_GPIO_WritePin(BRAKE_LIGHT_EN_GPIO_Port, BRAKE_LIGHT_EN_Pin, GPIO_PIN_RESET)
-#define MOTEC_EN HAL_GPIO_WritePin(TCU_EN_GPIO_Port, TCU_EN_Pin, GPIO_PIN_SET)
-#define MOTEC_DISABLE HAL_GPIO_WritePin(TCU_EN_GPIO_Port, TCU_EN_Pin, GPIO_PIN_RESET)
-#define ACC_FANS_1_EN HAL_GPIO_WritePin(WSB_EN_GPIO_Port, WSB_EN_Pin, GPIO_PIN_SET)
-#define ACC_FANS_1_DISABLE HAL_GPIO_WritePin(WSB_EN_GPIO_Port, WSB_EN_Pin, GPIO_PIN_RESET)
-#define BMU_EN HAL_GPIO_WritePin(BMU_EN_GPIO_Port, BMU_EN_Pin, GPIO_PIN_SET)
-#define BMU_DISABLE HAL_GPIO_WritePin(BMU_EN_GPIO_Port, BMU_EN_Pin, GPIO_PIN_RESET)
-#define VCU_EN HAL_GPIO_WritePin(CDU_EN_GPIO_Port, CDU_EN_Pin, GPIO_PIN_SET)
-#define VCU_DISABLE HAL_GPIO_WritePin(CDU_EN_GPIO_Port, CDU_EN_Pin, GPIO_PIN_RESET)
-#define PUMP_2_EN HAL_GPIO_WritePin(PUMP_2_EN_GPIO_Port, PUMP_2_EN_Pin, GPIO_PIN_SET)
-#define PUMP_2_DISABLE HAL_GPIO_WritePin(PUMP_2_EN_GPIO_Port, PUMP_2_EN_Pin, GPIO_PIN_RESET)
-#define PUMP_1_EN HAL_GPIO_WritePin(PUMP_1_EN_GPIO_Port, PUMP_1_EN_Pin, GPIO_PIN_SET)
-#define PUMP_1_DISABLE HAL_GPIO_WritePin(PUMP_1_EN_GPIO_Port, PUMP_1_EN_Pin, GPIO_PIN_RESET)
+/*
+ * 2027 PDU load channel -> load assignment (from the load notes on the 2027 PDU schematic, LoadChannels.SchDoc)
+ *
+ * The 2027 board drives every load through a generic high-side switch input (MCU_IN_HCx / MCU_IN_MCx / MCU_IN_LCx).
+ * Each load is assigned to a channel here, and the enable macros below are built on these.
+ * Every channel is listed, including spares and loads the firmware does not switch yet.
+ * If a load moves, update it here AND the channel order in loadSensor.h.
+ *
+ * The PWM column is the timer channel the pin can be muxed to. All of these pins are currently plain
+ * GPIO outputs in CubeMX (on/off only); using PWM needs the pin reassigned to the timer in the .ioc.
+ */
+// High current: BTS7002-1EPP, single channel
+#define PUMP_1_CH               MCU_IN_HC1      // HC1: Pump 1             PWM TIM3_CH1   -> J1-1
+#define PUMP_2_CH               MCU_IN_HC2      // HC2: Pump 2             PWM TIM3_CH2   -> J1-2
+#define RADIATOR_1_CH           MCU_IN_HC3      // HC3: Rad fan 1          PWM TIM3_CH3   -> J1-3
+#define RADIATOR_2_CH           MCU_IN_HC4      // HC4: Rad fan 2          PWM TIM3_CH4   -> J1-4
+#define DCDC_FANS_CH            MCU_IN_HC5      // HC5: DCDC stage 1+2 fans PWM TIM4_CH1  -> J1-5, J1-6
+#define ACC_FANS_1_CH           MCU_IN_HC6      // HC6: Acc fans 1+2       PWM TIM4_CH2   -> J1-7, J1-8
+#define ACC_FANS_2_CH           MCU_IN_HC7      // HC7: Acc fans 3+4       PWM TIM12_CH2  -> J1-9, J1-10
+// Medium current: BTS7008-2EPA, dual channel
+#define VCU_CH                  MCU_IN_MC1      // MC1: VCU                               -> J2-1
+#define BMU_CH                  MCU_IN_MC2      // MC2: BMU + HVB                         -> J2-2
+#define INVERTER_CH             MCU_IN_MC3      // MC3: Inverter                          -> J2-3
+#define MOTEC_CH                MCU_IN_MC4      // MC4: Motec                             -> J2-4
+#define ACC_FANS_3_CH           MCU_IN_MC5      // MC5: Acc fan 5          PWM TIM4_CH3   -> J2-5
+#define SPARE_MC6_CH            MCU_IN_MC6      // MC6: Spare              PWM TIM4_CH4   -> J2-6
+#define SPARE_MC7_CH            MCU_IN_MC7      // MC7: Spare              PWM TIM1_CH2   -> J2-7
+#define SPARE_MC8_CH            MCU_IN_MC8      // MC8: Spare                             -> J2-8
+// Low current: BTS7040-2EPA, dual channel
+#define BRAKE_LIGHT_CH          MCU_IN_LC1      // LC1: Brake light                       -> J3-1
+#define TRANSPONDER_CH          MCU_IN_LC2      // LC2: Transponder                       -> J3-2
+#define LAP_BEACON_CH           MCU_IN_LC3      // LC3: Lap beacon                        -> J3-3
+#define RADIO_CH                MCU_IN_LC4      // LC4: Radio board                       -> J3-4
+#define SPARE_LC5_CH            MCU_IN_LC5      // LC5: Spare                             -> J3-5
+#define SPARE_LC6_CH            MCU_IN_LC6      // LC6: Spare              PWM TIM9_CH1   -> J3-6
+#define SPARE_LC7_CH            MCU_IN_LC7      // LC7: Spare              PWM TIM9_CH2   -> J3-7
+#define SPARE_LC8_CH            MCU_IN_LC8      // LC8: Spare                             -> J3-8
 
-// AUX
-#define TRANSPONDER_EN HAL_GPIO_WritePin(AUX_1_PWR_GPIO_Port, AUX_1_PWR_Pin, GPIO_PIN_SET)
-#define TRANSPONDER_DISABLE HAL_GPIO_WritePin(AUX_1_PWR_GPIO_Port, AUX_1_PWR_Pin, GPIO_PIN_RESET)
-#define RADIATOR_2_EN HAL_GPIO_WritePin(AUX_2_PWR_GPIO_Port, AUX_2_PWR_Pin, GPIO_PIN_SET)
-#define RADIATOR_2_DISABLE HAL_GPIO_WritePin(AUX_2_PWR_GPIO_Port, AUX_2_PWR_Pin, GPIO_PIN_RESET)
-#define ACC_FANS_3_EN HAL_GPIO_WritePin(AUX_3_PWR_GPIO_Port, AUX_3_PWR_Pin, GPIO_PIN_SET)
-#define ACC_FANS_3_DISABLE HAL_GPIO_WritePin(AUX_3_PWR_GPIO_Port, AUX_3_PWR_Pin, GPIO_PIN_RESET)
-#define LAP_BEACON_EN HAL_GPIO_WritePin(AUX_4_PWR_GPIO_Port, AUX_4_PWR_Pin, GPIO_PIN_SET)
-#define LAP_BEACON_DISABLE HAL_GPIO_WritePin(AUX_4_PWR_GPIO_Port, AUX_4_PWR_Pin, GPIO_PIN_RESET)
+// Drive a load channel's switch input (BTS700x IN pin: high = output on).
+// LOAD_ON/LOAD_OFF expand the *_CH alias to its MCU_IN_* name first, then LOAD_CH_WRITE pastes on _Pin/_GPIO_Port
+#define LOAD_CH_WRITE(ch, state)    HAL_GPIO_WritePin(ch##_GPIO_Port, ch##_Pin, (state))
+#define LOAD_ON(ch)                 LOAD_CH_WRITE(ch, GPIO_PIN_SET)
+#define LOAD_OFF(ch)                LOAD_CH_WRITE(ch, GPIO_PIN_RESET)
 
-// charge stat (2), temp alert, 
+#define PUMP_1_EN               LOAD_ON(PUMP_1_CH)
+#define PUMP_1_DISABLE          LOAD_OFF(PUMP_1_CH)
+#define PUMP_2_EN               LOAD_ON(PUMP_2_CH)
+#define PUMP_2_DISABLE          LOAD_OFF(PUMP_2_CH)
+#define RADIATOR_1_EN           LOAD_ON(RADIATOR_1_CH)
+#define RADIATOR_1_DISABLE      LOAD_OFF(RADIATOR_1_CH)
+#define RADIATOR_2_EN           LOAD_ON(RADIATOR_2_CH)
+#define RADIATOR_2_DISABLE      LOAD_OFF(RADIATOR_2_CH)
+#define DCDC_FANS_EN            LOAD_ON(DCDC_FANS_CH)
+#define DCDC_FANS_DISABLE       LOAD_OFF(DCDC_FANS_CH)
+#define ACC_FANS_1_EN           LOAD_ON(ACC_FANS_1_CH)
+#define ACC_FANS_1_DISABLE      LOAD_OFF(ACC_FANS_1_CH)
+#define ACC_FANS_2_EN           LOAD_ON(ACC_FANS_2_CH)
+#define ACC_FANS_2_DISABLE      LOAD_OFF(ACC_FANS_2_CH)
+#define ACC_FANS_3_EN           LOAD_ON(ACC_FANS_3_CH)
+#define ACC_FANS_3_DISABLE      LOAD_OFF(ACC_FANS_3_CH)
+#define VCU_EN                  LOAD_ON(VCU_CH)
+#define VCU_DISABLE             LOAD_OFF(VCU_CH)
+#define BMU_EN                  LOAD_ON(BMU_CH)
+#define BMU_DISABLE             LOAD_OFF(BMU_CH)
+#define INVERTER_EN             LOAD_ON(INVERTER_CH)
+#define INVERTER_DISABLE        LOAD_OFF(INVERTER_CH)
+#define MOTEC_EN                LOAD_ON(MOTEC_CH)
+#define MOTEC_DISABLE           LOAD_OFF(MOTEC_CH)
+#define BRAKE_LIGHT_ENABLE      LOAD_ON(BRAKE_LIGHT_CH)
+#define BRAKE_LIGHT_DISABLE     LOAD_OFF(BRAKE_LIGHT_CH)
+#define TRANSPONDER_EN          LOAD_ON(TRANSPONDER_CH)
+#define TRANSPONDER_DISABLE     LOAD_OFF(TRANSPONDER_CH)
+#define LAP_BEACON_EN           LOAD_ON(LAP_BEACON_CH)
+#define LAP_BEACON_DISABLE      LOAD_OFF(LAP_BEACON_CH)
+#define RADIO_EN                LOAD_ON(RADIO_CH)
+#define RADIO_DISABLE           LOAD_OFF(RADIO_CH)
+#define SPARE_MC6_EN            LOAD_ON(SPARE_MC6_CH)
+#define SPARE_MC6_DISABLE       LOAD_OFF(SPARE_MC6_CH)
+#define SPARE_MC7_EN            LOAD_ON(SPARE_MC7_CH)
+#define SPARE_MC7_DISABLE       LOAD_OFF(SPARE_MC7_CH)
+#define SPARE_MC8_EN            LOAD_ON(SPARE_MC8_CH)
+#define SPARE_MC8_DISABLE       LOAD_OFF(SPARE_MC8_CH)
+#define SPARE_LC5_EN            LOAD_ON(SPARE_LC5_CH)
+#define SPARE_LC5_DISABLE       LOAD_OFF(SPARE_LC5_CH)
+#define SPARE_LC6_EN            LOAD_ON(SPARE_LC6_CH)
+#define SPARE_LC6_DISABLE       LOAD_OFF(SPARE_LC6_CH)
+#define SPARE_LC7_EN            LOAD_ON(SPARE_LC7_CH)
+#define SPARE_LC7_DISABLE       LOAD_OFF(SPARE_LC7_CH)
+#define SPARE_LC8_EN            LOAD_ON(SPARE_LC8_CH)
+#define SPARE_LC8_DISABLE       LOAD_OFF(SPARE_LC8_CH)
+
+// charge stat (2), temp alert
 /* See Table 2 in BQ24650RVAT's datasheet for logic */
-#define READ_CHARGE_STAT_1 (HAL_GPIO_ReadPin(CHG_STAT_1_GPIO_Port, CHG_STAT_1_Pin))
-#define READ_CHARGE_STAT_2 (HAL_GPIO_ReadPin(CHG_STAT_2_GPIO_Port, CHG_STAT_2_Pin))
+#define READ_CHARGE_STAT_1 (HAL_GPIO_ReadPin(CHG_STAT1_GPIO_Port, CHG_STAT1_Pin))
+#define READ_CHARGE_STAT_2 (HAL_GPIO_ReadPin(CHG_STAT2_GPIO_Port, CHG_STAT2_Pin))
 #define READ_TEMP_ALERT_PIN (HAL_GPIO_ReadPin(TEMP_ALERT_GPIO_Port, TEMP_ALERT_Pin))
 
 /*********** For NUCLEO! ***********/
