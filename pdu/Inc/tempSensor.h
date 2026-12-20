@@ -49,4 +49,20 @@ HAL_StatusTypeDef tempSensorInit(void);
 HAL_StatusTypeDef tempSensorReadTempC(float *tempC);
 bool tempSensorGetReading(float *tempC);
 
+// Snapshot of what the temp task last saw, for the getPduTemp CLI. Taken from the task's cached state so the CLI never
+// has to touch the I2C bus.
+typedef struct {
+    bool haveRaw;                   // at least one successful register read since boot
+    uint16_t rawReg;                // Temp register (0x00) as read: 12-bit two's complement, left aligned in 16 bits
+    float convertedC;               // rawReg converted to C (no range check, so out of range values are visible)
+    float cachedC;                  // last value accepted as valid (what is published on CAN)
+    bool cachedValid;               // cached value is currently valid
+    bool haveStatus;                // at least one read has been attempted
+    HAL_StatusTypeDef lastReadStatus;   // result of the most recent read attempt
+    uint32_t ageMs;                 // time since the last successful register read
+    bool initialized;               // tempSensorInit() succeeded and the task is reading
+} TempSensorDebug_t;
+
+void tempSensorGetDebug(TempSensorDebug_t *out);
+
 #endif /* TEMP_SENSOR_H_ */

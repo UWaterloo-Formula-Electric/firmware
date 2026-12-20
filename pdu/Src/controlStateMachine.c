@@ -214,56 +214,98 @@ HAL_StatusTypeDef turnBoardsOff()
     return HAL_OK;
 }
 
-void toggleChannel(uint8_t channel, uint8_t On)
+// Switch input pin of every load channel (the *_CH aliases are in bsp.h). Indexed by PDU_Channels_t.
+typedef struct {
+    GPIO_TypeDef *port;
+    uint16_t pin;
+} LoadChannelPin_t;
+
+#define LOAD_PIN_OF(ch)     { ch##_GPIO_Port, ch##_Pin }
+#define LOAD_PIN(ch)        LOAD_PIN_OF(ch)     // expands the *_CH alias to its MCU_IN_* name before pasting
+
+static const LoadChannelPin_t LOAD_CHANNEL_PINS[NUM_PDU_CHANNELS] = {
+    [Pump_1_Channel]      = LOAD_PIN(PUMP_1_CH),
+    [Pump_2_Channel]      = LOAD_PIN(PUMP_2_CH),
+    [Radiator_Channel_1]  = LOAD_PIN(RADIATOR_1_CH),
+    [Radiator_Channel_2]  = LOAD_PIN(RADIATOR_2_CH),
+    [DCDC_Fans_Channel]   = LOAD_PIN(DCDC_FANS_CH),
+    [ACC_Fans_Channel_1]  = LOAD_PIN(ACC_FANS_1_CH),
+    [ACC_Fans_Channel_2]  = LOAD_PIN(ACC_FANS_2_CH),
+
+    [VCU_Channel]         = LOAD_PIN(VCU_CH),
+    [BMU_Channel]         = LOAD_PIN(BMU_CH),
+    [INV_Channel]         = LOAD_PIN(INVERTER_CH),
+    [Motec_Channel]       = LOAD_PIN(MOTEC_CH),
+    [ACC_Fans_Channel_3]  = LOAD_PIN(ACC_FANS_3_CH),
+    [Spare_MC6_Channel]   = LOAD_PIN(SPARE_MC6_CH),
+    [Spare_MC7_Channel]   = LOAD_PIN(SPARE_MC7_CH),
+    [Spare_MC8_Channel]   = LOAD_PIN(SPARE_MC8_CH),
+
+    [Brake_Light_Channel] = LOAD_PIN(BRAKE_LIGHT_CH),
+    [Transponder_Channel] = LOAD_PIN(TRANSPONDER_CH),
+    [Lap_Beacon_Channel]  = LOAD_PIN(LAP_BEACON_CH),
+    [Radio_Channel]       = LOAD_PIN(RADIO_CH),
+    [Spare_LC5_Channel]   = LOAD_PIN(SPARE_LC5_CH),
+    [Spare_LC6_Channel]   = LOAD_PIN(SPARE_LC6_CH),
+    [Spare_LC7_Channel]   = LOAD_PIN(SPARE_LC7_CH),
+    [Spare_LC8_Channel]   = LOAD_PIN(SPARE_LC8_CH),
+};
+
+// Update the PDU_ChannelStatus CAN signal of a channel. Returns false if the channel has no status signal
+// (the DBC only has signals for 14 of the 23 channels, the rest are not published yet).
+static bool setChannelStatusSignal(uint8_t channel, uint8_t On)
 {
     switch (channel)
     {
-        case Pump_1_Channel:
-            if (On) { PUMP_1_EN; } else { PUMP_1_DISABLE; }
-            break;
-        case Pump_2_Channel: 
-            if (On) { PUMP_2_EN; } else { PUMP_2_DISABLE; }
-            break;
-        case VCU_Channel:
-            if (On) { VCU_EN; } else { VCU_DISABLE; }
-            break;
-        case BMU_Channel:
-            if (On) { BMU_EN; } else { BMU_DISABLE; }
-            break;
-        case ACC_Fans_Channel_1:
-            if (On) { ACC_FANS_1_EN; } else { ACC_FANS_1_DISABLE; }
-            break;
-        case Motec_Channel:
-            if (On) { MOTEC_EN; } else { MOTEC_DISABLE; }
-            break;
-        case Brake_Light_Channel:
-            if (On) { BRAKE_LIGHT_ENABLE; } else { BRAKE_LIGHT_DISABLE; }
-            break;
-        case ACC_Fans_Channel_2:
-            if (On) { ACC_FANS_2_EN; } else { ACC_FANS_2_DISABLE; }
-            break;
-        case INV_Channel:
-            if (On) { INVERTER_EN; } else { INVERTER_DISABLE; }
-            break;
-        case Radiator_Channel_1:
-            if (On) { RADIATOR_1_EN; } else { RADIATOR_1_DISABLE; }
-            break;
-        case Transponder_Channel:
-            if (On) { TRANSPONDER_EN; } else { TRANSPONDER_DISABLE; }
-            break;
-        case Radiator_Channel_2:
-            if (On) { RADIATOR_2_EN; } else { RADIATOR_2_DISABLE; }
-            break;
-        case ACC_Fans_Channel_3:
-             if (On) { ACC_FANS_3_EN; } else { ACC_FANS_3_DISABLE; }
-            break;
-        case Lap_Beacon_Channel:
-            if (On) { LAP_BEACON_EN; } else { LAP_BEACON_DISABLE; }
-            break;
-        default:
-            ERROR_PRINT("Error: Reached default case in toggleChannel\r\n");
-            break;
+        case Pump_1_Channel:      StatusPowerCoolingPump1 = On ? StatusPowerCoolingPump1_CHANNEL_ON : StatusPowerCoolingPump1_CHANNEL_OFF; return true;
+        case Pump_2_Channel:      StatusPowerCoolingPump2 = On ? StatusPowerCoolingPump2_CHANNEL_ON : StatusPowerCoolingPump2_CHANNEL_OFF; return true;
+        case Radiator_Channel_1:  StatusPowerRadiator1 = On ? StatusPowerRadiator1_CHANNEL_ON : StatusPowerRadiator1_CHANNEL_OFF; return true;
+        case Radiator_Channel_2:  StatusPowerRadiator2 = On ? StatusPowerRadiator2_CHANNEL_ON : StatusPowerRadiator2_CHANNEL_OFF; return true;
+        case ACC_Fans_Channel_1:  StatusPowerAccFan1 = On ? StatusPowerAccFan1_CHANNEL_ON : StatusPowerAccFan1_CHANNEL_OFF; return true;
+        case ACC_Fans_Channel_2:  StatusPowerAccFan2 = On ? StatusPowerAccFan2_CHANNEL_ON : StatusPowerAccFan2_CHANNEL_OFF; return true;
+        case ACC_Fans_Channel_3:  StatusPowerAccFan3 = On ? StatusPowerAccFan3_CHANNEL_ON : StatusPowerAccFan3_CHANNEL_OFF; return true;
+        case VCU_Channel:         StatusPowerVCU = On ? StatusPowerVCU_CHANNEL_ON : StatusPowerVCU_CHANNEL_OFF; return true;
+        case BMU_Channel:         StatusPowerBMU = On ? StatusPowerBMU_CHANNEL_ON : StatusPowerBMU_CHANNEL_OFF; return true;
+        case INV_Channel:         StatusPowerInverter = On ? StatusPowerInverter_CHANNEL_ON : StatusPowerInverter_CHANNEL_OFF; return true;
+        case Motec_Channel:       StatusPowerMotec = On ? StatusPowerMotec_CHANNEL_ON : StatusPowerMotec_CHANNEL_OFF; return true;
+        case Brake_Light_Channel: StatusPowerBrakeLight = On ? StatusPowerBrakeLight_CHANNEL_ON : StatusPowerBrakeLight_CHANNEL_OFF; return true;
+        case Transponder_Channel: StatusPowerTransponder = On ? StatusPowerTransponder_CHANNEL_ON : StatusPowerTransponder_CHANNEL_OFF; return true;
+        case Lap_Beacon_Channel:  StatusPowerLapBeacon = On ? StatusPowerLapBeacon_CHANNEL_ON : StatusPowerLapBeacon_CHANNEL_OFF; return true;
+        default:                  return false;   // DCDC fans, radio and the spares have no CAN status signal yet
     }
+}
+
+// True if the channel's switch input pin is currently driven high (channel commanded on)
+bool isChannelOn(uint8_t channel)
+{
+    if (channel >= NUM_PDU_CHANNELS)
+    {
+        return false;
+    }
+    return HAL_GPIO_ReadPin(LOAD_CHANNEL_PINS[channel].port, LOAD_CHANNEL_PINS[channel].pin) == GPIO_PIN_SET;
+}
+
+// Turn a load channel on/off by PDU_Channels_t, update its CAN status signal and log which load it was.
+void toggleChannel(uint8_t channel, uint8_t On)
+{
+    if (channel >= NUM_PDU_CHANNELS)
+    {
+        ERROR_PRINT("Error: toggleChannel called with invalid channel %u\r\n", channel);
+        return;
+    }
+
+    HAL_GPIO_WritePin(LOAD_CHANNEL_PINS[channel].port, LOAD_CHANNEL_PINS[channel].pin, On ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    bool hasStatusSignal = setChannelStatusSignal(channel, On);
+    if (hasStatusSignal && (sendCAN_PDU_ChannelStatus() != HAL_OK))
+    {
+        ERROR_PRINT("Failed to send pdu channel status CAN message\n");
+    }
+
+    // Report what the IN pin actually reads back, not just what was requested
+    bool pinHigh = isChannelOn(channel);
+    DEBUG_PRINT("%s [%s]: %s (IN pin %s)%s\r\n", channelNames[channel], channelLabels[channel],
+                On ? "ON" : "OFF", pinHigh ? "high" : "low", hasStatusSignal ? "" : ", no CAN status");
 }
 
 uint32_t motorsOn(uint32_t event)

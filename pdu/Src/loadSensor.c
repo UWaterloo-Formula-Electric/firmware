@@ -14,6 +14,8 @@
 #include "loadSensor.h"
 
 #include <stdbool.h>
+#include <ctype.h>
+#include <string.h>
 
 #include "bsp.h"
 #include "controlStateMachine.h"
@@ -88,29 +90,60 @@ static const float ZERO_CURRENT_OFFSET[NUM_SWITCH_TYPES] = {
 };
 
 volatile uint32_t adcData[ADC_BUFFER_LENGTH];
-const char *channelNames[NUM_PDU_CHANNELS] = {  "Pump 1",
-                                                "Pump 2",
-                                                "Rad. Fan 1",
-                                                "Rad. Fan 2",
-                                                "DCDC Fans",
-                                                "Acc. Fans (1+2)",
-                                                "Acc. Fans (3+4)",
-                                                "VCU",
-                                                "BMU + HVB",
-                                                "Inverter",
-                                                "Motec",
-                                                "Acc. Fan 5",
-                                                "Spare MC6",
-                                                "Spare MC7",
-                                                "Spare MC8",
-                                                "Brake Light",
-                                                "Transponder",
-                                                "Lap Beacon",
-                                                "Radio Board",
-                                                "Spare LC5",
-                                                "Spare LC6",
-                                                "Spare LC7",
-                                                "Spare LC8"};
+// Display names with the board reference (HCx/MCx/LCx on the 2027 PDU schematic). Same order as PDU_Channels_t.
+const char *channelNames[NUM_PDU_CHANNELS] = {  [Pump_1_Channel]      = "Pump 1 (HC1)",
+                                                [Pump_2_Channel]      = "Pump 2 (HC2)",
+                                                [Radiator_Channel_1]  = "Rad. Fan 1 (HC3)",
+                                                [Radiator_Channel_2]  = "Rad. Fan 2 (HC4)",
+                                                [DCDC_Fans_Channel]   = "DCDC Fans (HC5)",
+                                                [ACC_Fans_Channel_1]  = "Acc. Fans 1+2 (HC6)",
+                                                [ACC_Fans_Channel_2]  = "Acc. Fans 3+4 (HC7)",
+                                                [VCU_Channel]         = "VCU (MC1)",
+                                                [BMU_Channel]         = "BMU + HVB (MC2)",
+                                                [INV_Channel]         = "Inverter (MC3)",
+                                                [Motec_Channel]       = "Motec (MC4)",
+                                                [ACC_Fans_Channel_3]  = "Acc. Fan 5 (MC5)",
+                                                [Spare_MC6_Channel]   = "Spare MC6",
+                                                [Spare_MC7_Channel]   = "Spare MC7",
+                                                [Spare_MC8_Channel]   = "Spare MC8",
+                                                [Brake_Light_Channel] = "Brake Light (LC1)",
+                                                [Transponder_Channel] = "Transponder (LC2)",
+                                                [Lap_Beacon_Channel]  = "Lap Beacon (LC3)",
+                                                [Radio_Channel]       = "Radio Board (LC4)",
+                                                [Spare_LC5_Channel]   = "Spare LC5",
+                                                [Spare_LC6_Channel]   = "Spare LC6",
+                                                [Spare_LC7_Channel]   = "Spare LC7",
+                                                [Spare_LC8_Channel]   = "Spare LC8"};
+
+// Labels typed on the CLI (channel <label> on|off, channelCurrent <label> ...). Lowercase, no spaces.
+const char *channelLabels[NUM_PDU_CHANNELS] = { [Pump_1_Channel]      = "pump1",
+                                                [Pump_2_Channel]      = "pump2",
+                                                [Radiator_Channel_1]  = "rad1",
+                                                [Radiator_Channel_2]  = "rad2",
+                                                [DCDC_Fans_Channel]   = "dcdc_fans",
+                                                [ACC_Fans_Channel_1]  = "acc_fans_1_2",
+                                                [ACC_Fans_Channel_2]  = "acc_fans_3_4",
+                                                [VCU_Channel]         = "vcu",
+                                                [BMU_Channel]         = "bmu",
+                                                [INV_Channel]         = "inverter",
+                                                [Motec_Channel]       = "motec",
+                                                [ACC_Fans_Channel_3]  = "acc_fan_5",
+                                                [Spare_MC6_Channel]   = "spare_mc6",
+                                                [Spare_MC7_Channel]   = "spare_mc7",
+                                                [Spare_MC8_Channel]   = "spare_mc8",
+                                                [Brake_Light_Channel] = "brake_light",
+                                                [Transponder_Channel] = "transponder",
+                                                [Lap_Beacon_Channel]  = "lap_beacon",
+                                                [Radio_Channel]       = "radio",
+                                                [Spare_LC5_Channel]   = "spare_lc5",
+                                                [Spare_LC6_Channel]   = "spare_lc6",
+                                                [Spare_LC7_Channel]   = "spare_lc7",
+                                                [Spare_LC8_Channel]   = "spare_lc8"};
+
+// Current overrides set from the CLI (channelCurrent). While active, the reported current of that channel is the
+// override instead of the measurement.
+static volatile bool currentOverrideActive[NUM_PDU_CHANNELS];
+static volatile float currentOverrideAmps[NUM_PDU_CHANNELS];
 
 /*********************************************************************************************************************/
 /*-----------------------------------------------------Helpers-------------------------------------------------------*/
@@ -243,20 +276,57 @@ void readChannelsOnDsel(DselLevel_t dsel)
             counts = 0.0f;
         }
         channelCurrents.meas_a[channel] = counts * AMPS_PER_COUNT[cfg->type];
+
+        if (currentOverrideActive[channel])
+        {
+            // Report the forced current, and the raw count that would produce it
+            float amps = currentOverrideAmps[channel];
+            float rawCounts = (amps / AMPS_PER_COUNT[cfg->type]) + ZERO_CURRENT_OFFSET[cfg->type];
+            if (rawCounts < 0.0f) { rawCounts = 0.0f; }
+            if (rawCounts > (ADC3_FULL_SCALE - 1.0f)) { rawCounts = ADC3_FULL_SCALE - 1.0f; }
+            rawADC3Buffer[channel] = (uint32_t)(rawCounts + 0.5f);
+            channelCurrents.meas_a[channel] = amps;
+        }
         // consider replacing channel currents with something that's not a union in the future
     }
 }
 
-void printRawChannelADCVals(void) {
+int channelFromLabel(const char *label, size_t len) {
+    if (label == NULL) {
+        return -1;
+    }
     for (int i = 0; i < NUM_PDU_CHANNELS; i++) {
-        DEBUG_PRINT("%s: %lu\r\n", channelNames[i], rawADC3Buffer[i]);
+        if (strlen(channelLabels[i]) != len) {
+            continue;
+        }
+        size_t c = 0;
+        while (c < len && tolower((unsigned char)label[c]) == channelLabels[i][c]) {
+            c++;
+        }
+        if (c == len) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool loadSensorSetCurrentOverride(PDU_Channels_t channel, float amps) {
+    if ((int)channel < 0 || channel >= NUM_PDU_CHANNELS) {
+        return false;
+    }
+    currentOverrideAmps[channel] = amps;
+    currentOverrideActive[channel] = true;
+    return true;
+}
+
+void loadSensorClearCurrentOverride(PDU_Channels_t channel) {
+    if ((int)channel >= 0 && channel < NUM_PDU_CHANNELS) {
+        currentOverrideActive[channel] = false;
     }
 }
 
-void printChannelCurrent(void) {
-    for (int i = 0; i < NUM_PDU_CHANNELS; i++) {
-        DEBUG_PRINT("%s: %f\r\n", channelNames[i], channelCurrents.meas_a[i]);
-    }
+bool loadSensorIsCurrentOverridden(PDU_Channels_t channel) {
+    return ((int)channel >= 0 && channel < NUM_PDU_CHANNELS) && currentOverrideActive[channel];
 }
 
 // note that AccFan1/2/3 have changed to HC6/7 and MC5
@@ -406,6 +476,7 @@ void loadSensorTask(void *pvParameters)
  * TODO(bench): verify the NX3L4051 select bit order (S0 = LSB assumed) and active low enable on hardware, and that ADC3
  *      really free-runs in continuous mode (a loaded channel must not bleed into the others).
  *
- * TODO(channels): toggleChannel() in controlStateMachine.c only handles the 14 old channels, and canPublishCurrents()
- *      only publishes 14. DCDC fans, radio, spare MC6-8 and spare LC5-8 are measured but have no control or CAN signal.
+ * TODO(channels): canPublishCurrents() only publishes 14 channels and PDU_ChannelStatus (DBC) only has status signals
+ *      for 14. DCDC fans, radio, spare MC6-8 and spare LC5-8 are measured and can be switched from the CLI
+ *      (toggleChannel), but have no current or status CAN signal.
  */

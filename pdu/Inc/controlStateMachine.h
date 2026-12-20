@@ -2,6 +2,7 @@
 #define __CONTROL_STATE_MACHINE_H_
 #include "stm32f7xx_hal.h"
 #include "state_machine.h"
+#include <stdbool.h>
 
 
 typedef enum Main_PDU_States_t {
@@ -38,6 +39,7 @@ HAL_StatusTypeDef mainControlInit();
 HAL_StatusTypeDef turnBoardsOn();
 HAL_StatusTypeDef turnBoardsOff();
 void toggleChannel(uint8_t channel, uint8_t On);
+bool isChannelOn(uint8_t channel);     // reads back the channel's IN pin
 void mainControlTask(void *pvParameters);
 
 // Watchdog Task IDs - not sure where else to put these

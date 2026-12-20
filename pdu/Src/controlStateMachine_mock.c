@@ -27,17 +27,56 @@ static const CLI_Command_Definition_t debugUartOverCanCommandDefinition =
     0 /* Number of parameters */
 };
 
+typedef enum {
+    CHANNEL_LIST_CURRENT,
+    CHANNEL_LIST_RAW,
+    CHANNEL_LIST_STATE,
+} ChannelListKind_t;
+
+// Writes one channel per call and returns pdTRUE until the last one (same mechanism as the CLI's help command), so
+// the whole list comes out without going through the small debug print queue.
+static BaseType_t channelListNext(char *writeBuffer, size_t writeBufferLength, ChannelListKind_t kind)
+{
+    static int next = 0;
+    int i = next;
+    const char *overrideStr = loadSensorIsCurrentOverridden((PDU_Channels_t)i) ? " (override)" : "";
+
+    switch (kind)
+    {
+        case CHANNEL_LIST_CURRENT:
+            COMMAND_OUTPUT("[%s] %s: %s %.3f A%s\r\n", channelLabels[i], channelNames[i],
+                           isChannelOn((uint8_t)i) ? "ON" : "OFF", channelCurrents.meas_a[i], overrideStr);
+            break;
+        case CHANNEL_LIST_RAW:
+            COMMAND_OUTPUT("[%s] %s: %lu%s\r\n", channelLabels[i], channelNames[i],
+                           (unsigned long)rawADC3Buffer[i], overrideStr);
+            break;
+        case CHANNEL_LIST_STATE:
+        default:
+            COMMAND_OUTPUT("[%s] %s: %s\r\n", channelLabels[i], channelNames[i],
+                           isChannelOn((uint8_t)i) ? "ON" : "OFF");
+            break;
+    }
+
+    next++;
+    if (next >= NUM_PDU_CHANNELS)
+    {
+        next = 0;
+        return pdFALSE;
+    }
+    return pdTRUE;
+}
+
 BaseType_t getChannelCurrents(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    printChannelCurrent();
-    return pdFALSE;
+    return channelListNext(writeBuffer, writeBufferLength, CHANNEL_LIST_CURRENT);
 }
 
 static const CLI_Command_Definition_t getChannelCurrentsCommandDefinition =
 {
     "getChannels",
-    "getChannels:\r\n Print all channels currents\r\n",
+    "getChannels:\r\n Print every load channel's label, on/off state and current\r\n",
     getChannelCurrents,
     0,
 };
@@ -45,15 +84,28 @@ static const CLI_Command_Definition_t getChannelCurrentsCommandDefinition =
 BaseType_t getChannelsRaw(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    printRawChannelADCVals();
-    return pdFALSE;
+    return channelListNext(writeBuffer, writeBufferLength, CHANNEL_LIST_RAW);
 }
 
 static const CLI_Command_Definition_t getChannelsRawDefinition =
 {
     "adcRaw",
-    "adcRaw:\r\n Print all channels raw adc values\r\n",
+    "adcRaw:\r\n Print every load channel's label and raw ADC count\r\n",
     getChannelsRaw,
+    0,
+};
+
+BaseType_t getChannelStates(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    return channelListNext(writeBuffer, writeBufferLength, CHANNEL_LIST_STATE);
+}
+
+static const CLI_Command_Definition_t getChannelStatesDefinition =
+{
+    "channelStates",
+    "channelStates:\r\n List every load channel label and name with its on/off state\r\n",
+    getChannelStates,
     0,
 };
 
@@ -93,30 +145,38 @@ static const CLI_Command_Definition_t getBusRawDefinition =
 BaseType_t setChannelCurrent(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    BaseType_t paramLen;
-    int channelIdx;
-    float current;
+    BaseType_t labelLen;
+    BaseType_t valueLen;
 
-    const char *idxParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-    const char *currentParam = FreeRTOS_CLIGetParameter(commandString, 2, &paramLen);
+    const char *labelParam = FreeRTOS_CLIGetParameter(commandString, 1, &labelLen);
+    const char *currentParam = FreeRTOS_CLIGetParameter(commandString, 2, &valueLen);
 
-    sscanf(idxParam, "%u", &channelIdx);
-
-    if ((channelIdx < 0) || (channelIdx >= NUM_PDU_CHANNELS)) {
-        COMMAND_OUTPUT("channelIdx Index must be between 0 and %d\n", NUM_PDU_CHANNELS);
+    int channelIdx = channelFromLabel(labelParam, (size_t)labelLen);
+    if (channelIdx < 0) {
+        COMMAND_OUTPUT("Unknown channel label. Run channelStates to list the labels\r\n");
         return pdFALSE;
     }
 
-    sscanf(currentParam, "%f", &current);
-    COMMAND_OUTPUT("Channel %d current = %f A\n", channelIdx, current);
+    if ((valueLen == 3 && strncmp(currentParam, "off", 3) == 0) || (valueLen == 5 && strncmp(currentParam, "clear", 5) == 0)) {
+        loadSensorClearCurrentOverride((PDU_Channels_t)channelIdx);
+        COMMAND_OUTPUT("%s: override cleared, reporting measured current\r\n", channelLabels[channelIdx]);
+        return pdFALSE;
+    }
 
-    // rawADC3Buffer[channelIdx] = current * ADC3_TO_AMPS_DIVIDER; // TODO: either read from CAN message or an array
+    float current;
+    if (sscanf(currentParam, "%f", &current) != 1) {
+        COMMAND_OUTPUT("Current must be a number in amps, or off\r\n");
+        return pdFALSE;
+    }
+
+    loadSensorSetCurrentOverride((PDU_Channels_t)channelIdx, current);
+    COMMAND_OUTPUT("%s: reporting %.3f A (override)\r\n", channelLabels[channelIdx], current);
     return pdFALSE;
 }
 static const CLI_Command_Definition_t setChannelCurrentCommandDefinition =
 {
     "channelCurrent",
-    "channelCurrent <channel> <current>:\r\n  Set channel <channel> current\r\n",
+    "channelCurrent <label> <amps|off>:\r\n  Force a load's reported current. Labels: channelStates\r\n",
     setChannelCurrent,
     2 /* Number of parameters */
 };
@@ -235,20 +295,24 @@ BaseType_t channelEnableCommand(char *writeBuffer, size_t writeBufferLength,
     const char * onOffParam = FreeRTOS_CLIGetParameter(commandString, 2, &paramLen);
 
     bool onOff = false;
-    if (STR_EQ(onOffParam, "on", paramLen)) {
+    if (paramLen == 2 && strncmp(onOffParam, "on", 2) == 0) {
         onOff = true;
-    } else if (STR_EQ(onOffParam, "off", paramLen)) {
+    } else if (paramLen == 3 && strncmp(onOffParam, "off", 3) == 0) {
         onOff = false;
     } else {
-        COMMAND_OUTPUT("Unknown parameter\n");
+        COMMAND_OUTPUT("Second parameter must be on or off\r\n");
         return pdFALSE;
     }
 
-    int channel;
-    const char *selectionParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-    sscanf(selectionParam, "%u", &channel);
+    const char *labelParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+    int channel = channelFromLabel(labelParam, (size_t)paramLen);
+    if (channel < 0) {
+        COMMAND_OUTPUT("Unknown channel label. Run channelStates to list the labels\r\n");
+        return pdFALSE;
+    }
 
-    toggleChannel(channel, onOff);
+    // toggleChannel logs the load name and its new state
+    toggleChannel((uint8_t)channel, onOff);
 
     return pdFALSE;
 }
@@ -256,7 +320,7 @@ BaseType_t channelEnableCommand(char *writeBuffer, size_t writeBufferLength,
 static const CLI_Command_Definition_t channelEnableCommandDefinition =
 {
     "channel",
-    "channel <0-13> <on|off>:\r\n  Turn on/off channel\r\n",
+    "channel <label> <on|off>:\r\n  Switch a load on/off. Labels: run channelStates\r\n",
     channelEnableCommand,
     2 /* Number of parameters */
 };
@@ -623,15 +687,32 @@ BaseType_t getPduTemp(char *writeBuffer, size_t writeBufferLength, const char *c
 
     GPIO_PinState alertPin = READ_TEMP_ALERT_PIN;
     const char *alertStr = (alertPin == GPIO_PIN_RESET) ? "ACTIVE" : "INACTIVE";
-    float tempC = 0.0f;
 
-    if (tempSensorGetReading(&tempC))
+    // Raw/converted come from the temp task's last I2C read (the CLI never touches the bus itself, so it can't
+    // collide with the task). cached is what gets published on CAN.
+    TempSensorDebug_t dbg;
+    tempSensorGetDebug(&dbg);
+
+    const char *statusStr = "NONE";
+    if (dbg.haveStatus)
     {
-        COMMAND_OUTPUT("PDU Temp: %.2f C (ALERT=%s)\r\n", tempC, alertStr);
+        statusStr = (dbg.lastReadStatus == HAL_OK)   ? "OK"   :
+                    (dbg.lastReadStatus == HAL_BUSY) ? "BUSY" :
+                    (dbg.lastReadStatus == HAL_TIMEOUT) ? "TMO" : "ERR";
+    }
+
+    // Everything on one line (output buffer is only 100 chars)
+    if (dbg.haveRaw)
+    {
+        COMMAND_OUTPUT("Temp raw=0x%04X conv=%.2fC cache=%.2fC %s ALERT=%s rd=%s age=%lums\r\n",
+                       (unsigned)dbg.rawReg, dbg.convertedC, dbg.cachedC, dbg.cachedValid ? "valid" : "INVALID",
+                       alertStr, statusStr, (unsigned long)dbg.ageMs);
     }
     else
     {
-        COMMAND_OUTPUT("PDU Temp: INVALID (ALERT=%s)\r\n", alertStr);
+        COMMAND_OUTPUT("Temp raw=none conv=none cache=%.2fC %s ALERT=%s rd=%s init=%s\r\n",
+                       dbg.cachedC, dbg.cachedValid ? "valid" : "INVALID", alertStr, statusStr,
+                       dbg.initialized ? "yes" : "no");
     }
 
     return pdFALSE;
@@ -640,7 +721,7 @@ BaseType_t getPduTemp(char *writeBuffer, size_t writeBufferLength, const char *c
 static const CLI_Command_Definition_t getPduTempCommandDefinition =
 {
     "getPduTemp",
-    "getPduTemp:\r\n Print cached PDU board temperature and ALERT pin state\r\n",
+    "getPduTemp:\r\n Print raw, converted and cached PDU temp, ALERT pin and last read status\r\n",
     getPduTemp,
     0 /* Number of parameters */
 };
@@ -678,6 +759,9 @@ HAL_StatusTypeDef mockStateMachineInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&getChannelsRawDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&getChannelStatesDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&controlPumpsCommandDefinition) != pdPASS) {

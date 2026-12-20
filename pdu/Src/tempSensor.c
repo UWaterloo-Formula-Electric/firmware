@@ -37,11 +37,39 @@ static void handleOverTempWarning(float tempC, TickType_t now);
 // Cached reading state guarded by critical sections so getters and CAN publishes don't block on I2C
 static volatile float lastTempC = 0.0f;
 static volatile bool readingValid = false;
-static bool sensorInitialized = false;
+static volatile bool sensorInitialized = false;
+
+// Last register read, kept for the getPduTemp CLI
+static volatile uint16_t lastRawReg = 0U;
+static volatile bool haveRaw = false;
+static volatile bool haveReadStatus = false;
+static volatile HAL_StatusTypeDef lastReadStatus = HAL_OK;
+static volatile TickType_t lastRawTick = 0U;
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Definition------------------------------------------------*/
 /*********************************************************************************************************************/
+
+// Convert the 16-bit Temp register word to C. 12-bit two's complement left-aligned in 16 bits, 0.0625 C/LSB
+static float decodeRawTempC(uint16_t raw16)
+{
+    int16_t raw12 = ((int16_t)raw16) / 16;
+    return (float)raw12 * P3T1755_TEMP_LSB_C;
+}
+
+static void recordRead(HAL_StatusTypeDef status, bool gotWord, uint16_t raw16)
+{
+    taskENTER_CRITICAL();
+    lastReadStatus = status;
+    haveReadStatus = true;
+    if (gotWord)
+    {
+        lastRawReg = raw16;
+        haveRaw = true;
+        lastRawTick = xTaskGetTickCount();
+    }
+    taskEXIT_CRITICAL();
+}
 
 static void setReadingState(float tempC, bool valid)
 {
@@ -133,25 +161,29 @@ HAL_StatusTypeDef tempSensorReadTempC(float *tempC)
                                                 TEMP_SENSOR_I2C_TIMEOUT_MS);
     if (status != HAL_OK)
     {
+        recordRead(status, false, 0U);
         return status;
     }
+
+    // Temp is 12-bit two's complement left-aligned in 16 bits
+    uint16_t rawWord = (uint16_t)(((uint16_t)raw[0] << 8U) | (uint16_t)raw[1]);
 
     // Lower 4 bits of Byte 2 are always 0 (Datasheet Table 17, p. 17); non-zero indicates bus corruption
     if ((raw[1] & 0x0FU) != 0U)
     {
+        recordRead(HAL_ERROR, true, rawWord);
         return HAL_ERROR;
     }
-
-    // Temp is 12-bit two's complement left-aligned in 16 bits; divide exact multiple of 16 to sign-extend portably
-    int16_t raw16 = (int16_t)(((uint16_t)raw[0] << 8U) | (uint16_t)raw[1]);
-    int16_t raw12 = raw16 / 16;
 
     // Scale by 0.0625 C/LSB (Datasheet Table 29, p. 26) and enforce sensor operating bounds [-40, +125] C (Table 28, p. 26)
-    float decodedTempC = (float)raw12 * P3T1755_TEMP_LSB_C;
+    float decodedTempC = decodeRawTempC(rawWord);
     if ((decodedTempC < P3T1755_MIN_TEMP_C) || (decodedTempC > P3T1755_MAX_TEMP_C))
     {
+        recordRead(HAL_ERROR, true, rawWord);
         return HAL_ERROR;
     }
+
+    recordRead(HAL_OK, true, rawWord);
 
     *tempC = decodedTempC;
     return HAL_OK;
@@ -178,6 +210,32 @@ bool tempSensorGetReading(float *tempC)
     }
 
     return valid;
+}
+
+/**
+ * @brief  Snapshot of the last register read and cached state for the getPduTemp CLI command.
+ */
+void tempSensorGetDebug(TempSensorDebug_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+
+    taskENTER_CRITICAL();
+    uint16_t raw16 = lastRawReg;
+    out->haveRaw = haveRaw;
+    out->haveStatus = haveReadStatus;
+    out->lastReadStatus = lastReadStatus;
+    out->cachedC = lastTempC;
+    out->cachedValid = readingValid;
+    out->initialized = sensorInitialized;
+    TickType_t tick = lastRawTick;
+    taskEXIT_CRITICAL();
+
+    out->rawReg = raw16;
+    out->convertedC = haveRaw ? decodeRawTempC(raw16) : 0.0f;
+    out->ageMs = haveRaw ? (uint32_t)((xTaskGetTickCount() - tick) * portTICK_PERIOD_MS) : 0U;
 }
 
 /**

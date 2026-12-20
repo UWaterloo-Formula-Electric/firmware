@@ -16,6 +16,8 @@
 /*-----------------------------------------------------Includes------------------------------------------------------*/
 /*********************************************************************************************************************/
 #include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
 
 /*
  * channels listed in board order (HC1-7, MC1-8, LC1-8), matching the load notes on the 2027 PDU schematic.
@@ -93,7 +95,8 @@ typedef union {
 _Static_assert(sizeof(ChannelMeas_t) == NUM_PDU_CHANNELS * sizeof(float),
                "ChannelMeas_t needs exactly one float per PDU_Channels_t entry, in the same order");
 
-extern const char *channelNames[NUM_PDU_CHANNELS];
+extern const char *channelNames[NUM_PDU_CHANNELS];     // display name + board ref, e.g. "Pump 1 (HC1)"
+extern const char *channelLabels[NUM_PDU_CHANNELS];    // short CLI label, e.g. "pump1"
 extern channelMeas_u channelCurrents;
 extern uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
 
@@ -173,7 +176,13 @@ typedef struct {
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Prototypes------------------------------------------------*/
 /*********************************************************************************************************************/
-void printRawChannelADCVals(void);
-void printChannelCurrent(void);
+// Look up a channel by its CLI label (case insensitive, len = length of the label string). Returns -1 if unknown.
+int channelFromLabel(const char *label, size_t len);
+
+// Force a channel to report a given current (for testing / HIL) instead of the measured one. The measurement still
+// runs, its result is just replaced. Returns false for an invalid channel.
+bool loadSensorSetCurrentOverride(PDU_Channels_t channel, float amps);
+void loadSensorClearCurrentOverride(PDU_Channels_t channel);
+bool loadSensorIsCurrentOverridden(PDU_Channels_t channel);
 
 #endif /* LOAD_SENSOR_H_ */
