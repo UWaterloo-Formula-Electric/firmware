@@ -224,20 +224,9 @@ void tempSensorTask(void *pvParameters)
         Error_Handler();
     }
 
-    // P3T1755 needs up to 20 ms after VCC >= VPOR before recognizing I2C commands (Datasheet Sec. 7.3.1, p. 5 & Table 29, p. 27)
-    vTaskDelay(pdMS_TO_TICKS(TEMP_SENSOR_POWERUP_DELAY_MS));
-    sensorInitialized = (tempSensorInit() == HAL_OK);
-    watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
-
-    if (sensorInitialized)
-    {
-        // At Conf=0x28, first conversion takes 55 ms typical; Temp returns 0x0000 until done (Sec. 7.5.2, p. 17; Table 21, p. 19)
-        vTaskDelay(pdMS_TO_TICKS(TEMP_SENSOR_FIRST_CONV_DELAY_MS));
-        watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
-    }
-
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    TickType_t lastInitRetryTick = xLastWakeTime;
+    // Back-dated by one retry interval so the first init attempt happens on the first loop pass
+    TickType_t lastInitRetryTick = xLastWakeTime - pdMS_TO_TICKS(TEMP_SENSOR_INIT_RETRY_INTERVAL_MS);
     TickType_t lastPublishTick = xLastWakeTime;
     TickType_t lastI2cErrorLogTick = xLastWakeTime;
     bool hasLoggedI2cError = false;
@@ -246,6 +235,11 @@ void tempSensorTask(void *pvParameters)
 
     while (1)
     {
+        // Delay at the top of the loop so that:
+        //  - the first I2C access is >= 100 ms after task start (P3T1755 needs 20 ms after power-up, Datasheet Sec. 7.3.1)
+        //  - a pass never does both init and read, so the first read is >= 100 ms after init
+        //    (first conversion takes 55 ms at Conf=0x28; Temp reads 0x0000 until then, Datasheet Sec. 7.5.2, Table 21)
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(TEMP_SENSOR_TASK_INTERVAL_MS));
         TickType_t now = xTaskGetTickCount();
 
         if (!sensorInitialized)
@@ -255,14 +249,7 @@ void tempSensorTask(void *pvParameters)
             {
                 sensorInitialized = (tempSensorInit() == HAL_OK);
                 lastInitRetryTick = now;
-                if (sensorInitialized)
-                {
-                    consecutiveReadErrors = 0U;
-                    // Wait 70 ms for first conversion before reading on the next loop pass
-                    watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
-                    vTaskDelay(pdMS_TO_TICKS(TEMP_SENSOR_FIRST_CONV_DELAY_MS));
-                    xLastWakeTime = xTaskGetTickCount();
-                }
+                consecutiveReadErrors = 0U;
             }
         }
         else
@@ -314,7 +301,5 @@ void tempSensorTask(void *pvParameters)
         }
 
         watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
-        // vTaskDelayUntil maintains a fixed 100 ms cadence regardless of how long I2C/CAN took
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(TEMP_SENSOR_TASK_INTERVAL_MS));
     }
 }
