@@ -95,8 +95,9 @@ jobs:
             **Commit:** ${{ github.sha }}
             **Date:** ${{ github.event.head_commit.timestamp }}
           files: |
-            Bin/pdu/Release/pdu.bin
-            Bin/pdu/Release/pdu.elf
+            Bin/**/pdu.bin
+            Bin/**/pdu.elf
+          fail_on_unmatched_files: true
           draft: false
           prerelease: true
         env:
