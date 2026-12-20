@@ -325,6 +325,77 @@ static const CLI_Command_Definition_t channelEnableCommandDefinition =
     2 /* Number of parameters */
 };
 
+BaseType_t powerPathCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    const char *pathParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+    bool isLipo = (paramLen == 4 && strncmp(pathParam, "lipo", 4) == 0);
+    bool isDcdc = (paramLen == 4 && strncmp(pathParam, "dcdc", 4) == 0);
+    if (!isLipo && !isDcdc)
+    {
+        COMMAND_OUTPUT("First parameter must be lipo or dcdc\r\n");
+        return pdFALSE;
+    }
+
+    const char *onOffParam = FreeRTOS_CLIGetParameter(commandString, 2, &paramLen);
+    bool connect = false;
+    if (paramLen == 2 && strncmp(onOffParam, "on", 2) == 0)
+    {
+        connect = true;
+    }
+    else if (!(paramLen == 3 && strncmp(onOffParam, "off", 3) == 0))
+    {
+        COMMAND_OUTPUT("Second parameter must be on or off\r\n");
+        return pdFALSE;
+    }
+
+    if (isLipo && connect)
+    {
+        LIPO_PATH_CONNECT;
+    }
+    else if (isLipo)
+    {
+        LIPO_PATH_DISCONNECT;
+    }
+    else if (connect)
+    {
+        DCDC_PATH_CONNECT;
+    }
+    else
+    {
+        DCDC_PATH_DISCONNECT;
+    }
+
+    COMMAND_OUTPUT("%s path %s\r\n", isLipo ? "lipo" : "dcdc", connect ? "connected" : "DISCONNECTED");
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t powerPathCommandDefinition =
+{
+    "path",
+    "path <lipo|dcdc> <on|off>:\r\n  Connect/cut a power path (off from the battery cuts the board)\r\n",
+    powerPathCommand,
+    2 /* Number of parameters */
+};
+
+BaseType_t powerPathStatusCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    (void)commandString;
+    COMMAND_OUTPUT("lipo %s FLT=%s | dcdc %s FLT=%s\r\n",
+                   READ_LIPO_PATH_DISCONNECTED ? "OFF" : "on", (READ_LIPO_FLT_PIN == GPIO_PIN_RESET) ? "ACTIVE" : "none",
+                   READ_DCDC_PATH_DISCONNECTED ? "OFF" : "on", (READ_DCDC_FLT_PIN == GPIO_PIN_RESET) ? "ACTIVE" : "none");
+    return pdFALSE;
+}
+
+static const CLI_Command_Definition_t powerPathStatusCommandDefinition =
+{
+    "pathStatus",
+    "pathStatus:\r\n  Print the state and fault pin of the lipo and dcdc power paths\r\n",
+    powerPathStatusCommand,
+    0 /* Number of parameters */
+};
 
 BaseType_t mockEMEnableDisable(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
@@ -753,6 +824,12 @@ HAL_StatusTypeDef mockStateMachineInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&channelEnableCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&powerPathCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&powerPathStatusCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&getChannelCurrentsCommandDefinition) != pdPASS) {

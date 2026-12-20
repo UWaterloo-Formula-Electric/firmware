@@ -130,6 +130,17 @@
 #define READ_CHARGE_STAT_2 (HAL_GPIO_ReadPin(CHG_STAT2_GPIO_Port, CHG_STAT2_Pin))
 #define READ_TEMP_ALERT_PIN (HAL_GPIO_ReadPin(TEMP_ALERT_GPIO_Port, TEMP_ALERT_Pin))
 
+// LM74930 power path controllers: the MCU pin turns an NMOS on that pulls the controller's EN low (path open)
+#define LIPO_PATH_DISCONNECT    HAL_GPIO_WritePin(MCU_BAT_DISC_GPIO_Port, MCU_BAT_DISC_Pin, GPIO_PIN_SET)
+#define LIPO_PATH_CONNECT       HAL_GPIO_WritePin(MCU_BAT_DISC_GPIO_Port, MCU_BAT_DISC_Pin, GPIO_PIN_RESET)
+#define DCDC_PATH_DISCONNECT    HAL_GPIO_WritePin(MCU_DCDC_PATH_OFF_GPIO_Port, MCU_DCDC_PATH_OFF_Pin, GPIO_PIN_SET)
+#define DCDC_PATH_CONNECT       HAL_GPIO_WritePin(MCU_DCDC_PATH_OFF_GPIO_Port, MCU_DCDC_PATH_OFF_Pin, GPIO_PIN_RESET)
+#define READ_LIPO_PATH_DISCONNECTED (HAL_GPIO_ReadPin(MCU_BAT_DISC_GPIO_Port, MCU_BAT_DISC_Pin) == GPIO_PIN_SET)
+#define READ_DCDC_PATH_DISCONNECTED (HAL_GPIO_ReadPin(MCU_DCDC_PATH_OFF_GPIO_Port, MCU_DCDC_PATH_OFF_Pin) == GPIO_PIN_SET)
+// *FLT outputs are open drain, low = fault
+#define READ_LIPO_FLT_PIN   (HAL_GPIO_ReadPin(LIPO_FLT_N_GPIO_Port, LIPO_FLT_N_Pin))
+#define READ_DCDC_FLT_PIN   (HAL_GPIO_ReadPin(DCDC_FLT_N_GPIO_Port, DCDC_FLT_N_Pin))
+
 /*********** For NUCLEO! ***********/
 #elif IS_BOARD_NUCLEO_F7
 #include "stm32f7xx_hal.h"
