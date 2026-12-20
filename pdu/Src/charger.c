@@ -4,8 +4,9 @@
 #include "chargerI2c.h"
 #include "debug.h"
 #include "FreeRTOS.h"
-#include "task.h"
+#include "lvMeasure.h"
 #include "state_machine.h"
+#include "task.h"
 #include "watchdog.h"
 
 static volatile chargerState_t stableState = CHARGE_DISABLED;
@@ -159,6 +160,11 @@ void chargerDecode(uint16_t vBatRaw, uint16_t iBatRaw, uint8_t stat1,
     out->faultFlags  = faultFlag;
 }
 
+static bool chargerTempWatch(uint32_t lipoThermReading){
+    // voltage increases as temperature decreases, so the lower limit is the upper bound and vice versa
+    return (lipoThermReading <= CHARGER_LOWER_TEMP_LIM && lipoThermReading >= CHARGER_UPPER_TEMP_LIM);
+}
+
 void chargerTask(void const *argument){
     // verify once at startup: if the chip is missing or wrong, never poll it and never enable CE
     uint8_t chargerPartData = 0;
@@ -189,20 +195,26 @@ void chargerTask(void const *argument){
     By design this also alerts on every normal HV shutdown (no CAN so a commanded DCDC off
     can't be told apart) only an alert while driving is meaningful */
     bool pgGood = false;
+    bool tempOk = true; //gets updated every change, if it changes to false, we'll know
     TickType_t pgGoodSinceTick = 0; // tick when PG last went good, CE waits CHARGER_PG_GRACE_MS from here
     uint8_t pgChangeCount = 0;
     uint8_t pollCount = 0;
     uint8_t faultStatData = 0, faultFlagData = 0, stat1Data = 0, stat2Data = 0;
     uint16_t vBatData = 0, iBatData = 0, tsData = 0;
 
-
-
-    
     while (1){
+        uint32_t lipoThermReading = ADC1_Buffer[Lipo_Therm_Channel];
+        bool tempSample = chargerTempWatch(lipoThermReading);
+        if (tempSample != tempOk){
+            tempOk = tempSample;
+            if (!tempOk){
+                ERROR_PRINT("Charger temperature out of range, charging disabled\n");
+            }
+        }
         // check on the lockout: main control (higher priority) could
         // lock between the check and the pin write. No I2C, only a GPIO write
         taskENTER_CRITICAL();
-        if (configOk && pgGood && !faultLatched && !chargerIsLockedOut()
+        if (configOk && pgGood && !faultLatched && tempOk && !chargerIsLockedOut()
             && (xTaskGetTickCount() - pgGoodSinceTick >= pdMS_TO_TICKS(CHARGER_PG_GRACE_MS)))
         {
             CHARGE_ENABLE_ON;
@@ -236,6 +248,7 @@ void chargerTask(void const *argument){
         if (pgSample == pgGood){
             pgChangeCount = 0; //nothing changed, drop
         }
+
         else if (++pgChangeCount >= CHARGER_STAT_DEBOUNCE_COUNT){
             pgGood = pgSample;  // can accept this sample as new state since its been stable
             pgChangeCount = 0;

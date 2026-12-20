@@ -18,6 +18,8 @@
 #define CHARGER_ICHG_MA             2000            // charge current, max allowed by hardware based on R_ICHG = 8.25k (6.06 A)
 #define CHARGER_ITERM_MA            250             // TODO: datasheet minimum, must be below ICHG
 #define CHARGER_VRECHG_SETTING      (0x3 << 6)      // TODO: 97.6% (Li-ion recommendation); LiFePO4 uses 0x0
+#define CHARGER_UPPER_TEMP_LIM      1245            // resistance ratio r/r25 = 0.4369 at 45°C, V after divide = 1.00 V, count = 4095 x 1.00 / 3.3 
+#define CHARGER_LOWER_TEMP_LIM      3135            // r/r25 = 3.265 at 0°C, V after divide = 2.5 V, count = 4095 x 2.5 /3.3  
 
 // register encodings (datasheet 6.5.1, 6.5.2, 6.5.8)
 #define BQ_VFB_MV_TO_REG(mv)        ((uint16_t)(((mv) - 1504) / 2))
@@ -82,6 +84,5 @@ chargerState_t chargerGetStableState(void);
 
 // True if the charger IC passed startup verification.
 bool chargerIsHealthy(void);
-
 
 #endif  // CHARGER_H

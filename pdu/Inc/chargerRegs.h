@@ -42,5 +42,5 @@
 #define BQ_TS_ADC_REG               0x37
 #define BQ_IBAT_ADC_REG             0x2F
 #define BQ_VBAT_ADC_STEP_MV         2   // 0x33 unsigned, clamped at 0
-#define BQ_IBAT_ADC_STEP_MA         2   // 0x2F 2s complement
+#define BQ_IBAT_ADC_STEP_MA         2   // 0x2F 2s complement with 5 milliohm sense resistor
 #endif // CHARGER_REGS_H
