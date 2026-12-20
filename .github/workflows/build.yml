@@ -51,6 +51,10 @@ jobs:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || contains(fromJSON('["PDU_2027"]'), github.ref_name))
     
     steps:
+      # Checkout first, it cleans untracked files so it must run before the artifact download
+      - name: Checkout code
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -73,10 +77,6 @@ jobs:
           fi
 
       # Dev branches get their own prerelease with only the PDU binaries, tag moved to the latest commit
-      - name: Checkout code
-        if: steps.set_tag.outputs.dev == 'true'
-        uses: actions/checkout@v4
-
       - name: Move dev branch tag to this commit
         if: steps.set_tag.outputs.dev == 'true'
         run: |
