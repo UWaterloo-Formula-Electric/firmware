@@ -315,18 +315,6 @@ void canPublishCurrents() {
     }
 }
 
-// TODO: implement logic to check if the e-fuse is triggered
-// void canPublishFuseStatus() {
-//     for (PDU_Channels_t channel = 0; channel < NUM_PDU_CHANNELS; channel++) {
-//         float channelCurrent = readCurrent(channel);
-//         uint8_t fuseStatus = checkBlownFuse(channelCurrent);
-//         setFuseStatusSignal(channel, fuseStatus);
-//     }
-//     if (sendCAN_PDU_Fuse_Status() != HAL_OK) {
-//         ERROR_PRINT("Publish PDU fuse statuses failed!\n");
-//     }
-// }
-
 /*********************************************************************************************************************/
 /*-------------------------------------------------------Task--------------------------------------------------------*/
 /*********************************************************************************************************************/
@@ -385,3 +373,39 @@ void loadSensorTask(void *pvParameters)
 #endif
 
 }
+
+/*********************************************************************************************************************/
+/*-------------------------------------------------------TODOs-------------------------------------------------------*/
+/*********************************************************************************************************************/
+/*
+ * The switches protect themselves in silicon (short circuit, overcurrent, overtemperature: HC latches, MC/LC retry a
+ * few times then latch), so firmware current tracking is not needed for hardware protection. It is needed for
+ * diagnosis, so the following still need doing:
+ *
+ * TODO(fault detect): firmware cannot currently tell that a switch shut a channel off. A latched or retrying channel
+ *      drives IIS(FAULT) (4.4 mA min) out of IS while DEN is high, which rails ADC3 at about 4095 counts and is just
+ *      published as a huge current. Add a count threshold (about 3900-4000, tune to rated currents), debounce it over
+ *      2-3 cycles, keep a per channel fault bitmask and report it over CAN / as a DTC. The DBC already has a
+ *      PDU_Fuse_Status message (sendCAN_PDU_Fuse_Status()) but it is 2 bytes with the old 2024 channel names, so it
+ *      needs redoing for 23 channels (24 bits or more). Also catch a channel commanded ON that reads about 0 A (dead load / open circuit).
+ *      Do not reset latches automatically at first, let the state machine decide (HC needs IN low long enough or a DEN
+ *      pulse while IN is low).
+ *
+ * TODO(load limits): the switch trip point is independent of what is normal for each load. A stalled fan, a failing
+ *      pump or a partly shorted harness can draw far more than normal and still be under the trip point. Add a per
+ *      channel expected current range (min/max A, from the real load specs) and flag a channel outside of it.
+ *
+ * TODO(offset): ZERO_CURRENT_OFFSET_* are 0. Measure the offset once at task start from the grounded mux input
+ *      (SENSE_ZERO_REF_MUX / SENSE_ZERO_REF_INPUT), averaged over 16-32 samples, with a plausibility check and the
+ *      constants as the fallback. Y7 cannot be used to check the mux select bit order (7 = 0b111 in either order).
+ *
+ * TODO(noise): each reading is a single adcData[0] sample. Grow ADC_BUFFER_LENGTH (e.g. 32) and average the circular
+ *      DMA buffer after the settle time, optionally with a moving average on the CAN value. Keep the fault check on the
+ *      unsmoothed average.
+ *
+ * TODO(bench): verify the NX3L4051 select bit order (S0 = LSB assumed) and active low enable on hardware, and that ADC3
+ *      really free-runs in continuous mode (a loaded channel must not bleed into the others).
+ *
+ * TODO(channels): toggleChannel() in controlStateMachine.c only handles the 14 old channels, and canPublishCurrents()
+ *      only publishes 14. DCDC fans, radio, spare MC6-8 and spare LC5-8 are measured but have no control or CAN signal.
+ */
