@@ -89,13 +89,56 @@ typedef union {
     float meas_a[NUM_PDU_CHANNELS];
 } channelMeas_u;
 
+// Catches a channel added to PDU_Channels_t but not to ChannelMeas_t (or the other way round)
+_Static_assert(sizeof(ChannelMeas_t) == NUM_PDU_CHANNELS * sizeof(float),
+               "ChannelMeas_t needs exactly one float per PDU_Channels_t entry, in the same order");
+
 extern const char *channelNames[NUM_PDU_CHANNELS];
 extern channelMeas_u channelCurrents;
 extern uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
+
+/*
+ * 2027 PDU current sense routing: load channel -> (mux, mux input, DSEL level).
+ *
+ * Each switch's IS pin goes through its 1.2k sense resistor and a filter to one input of one of two NX3L4051 muxes
+ * (U801, U802). Both mux outputs are tied together on MUX_Z -> ADC_IS (PA3, ADC3_IN3), so only one mux may be
+ * enabled at a time.
+ * Dual switches (MC, LC) have one IS pin shared by two loads: DSEL low reports OUT0 (the odd load, e.g. MC1) and
+ * DSEL high reports OUT1 (the even load, e.g. MC2). DSEL is a single net shared by every dual switch.
+ * The row for every channel is in CHANNEL_CFG in loadSensor.c.
+ */
+typedef enum {
+    SENSE_MUX_U801,     // enabled by MCU_MUX_E0_N (active low)
+    SENSE_MUX_U802,     // enabled by MCU_MUX_E1_N (active low)
+    NUM_SENSE_MUXES
+} SenseMux_t;
+
+typedef enum {
+    DSEL_LOW,           // report OUT0 of a dual switch
+    DSEL_HIGH,          // report OUT1 of a dual switch
+    DSEL_DONT_CARE      // single channel switch (HC), it has no DSEL pin
+} DselLevel_t;
+
+typedef enum {
+    SWITCH_HC,          // BTS7002-1EPP, single channel
+    SWITCH_MC,          // BTS7008-2EPA, dual channel
+    SWITCH_LC,          // BTS7040-2EPA, dual channel
+    NUM_SWITCH_TYPES
+} SwitchType_t;
+
+typedef struct {
+    SenseMux_t mux;         // which mux the load's IS line is on
+    uint8_t muxInput;       // mux input Y0-Y7, driven onto MCU_MUX_S0-S2 (S0 = LSB)
+    DselLevel_t dsel;       // DSEL level needed to see this load on the shared IS pin
+    SwitchType_t type;      // selects the kILIS ratio
+} LoadChannelCfg_t;
+
+// U802 input Y7 is tied to GND through R801 (10k): selecting it reads the zero-current level of the ADC path
+#define SENSE_ZERO_REF_MUX      SENSE_MUX_U802
+#define SENSE_ZERO_REF_INPUT    7
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
 /*********************************************************************************************************************/
-#define NUM_SENSE_MUXES     2   // U801 (enable MCU_MUX_E0_N) and U802 (enable MCU_MUX_E1_N)
 #define MUX_INPUTS_PER_MUX  8   // NX3L4051: Y0 - Y7
 
 #define LOAD_SENSOR_TASK_INTERVAL_MS 100

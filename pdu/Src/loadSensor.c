@@ -13,6 +13,8 @@
 
 #include "loadSensor.h"
 
+#include <stdbool.h>
+
 #include "bsp.h"
 #include "controlStateMachine.h"
 #include "debug.h"
@@ -26,30 +28,6 @@
 /*********************************************************************************************************************/
 #define ADC_BUFFER_LENGTH           1
 
-#define MUX_U801                    0       // MCU_MUX_E0_N
-#define MUX_U802                    1       // MCU_MUX_E1_N
-
-#define DSEL_OUT0                   0       // DSEL low:  OUT0 of every dual switch
-#define DSEL_OUT1                   1       // DSEL high: OUT1 of every dual switch
-#define DSEL_NA                     DSEL_OUT0   // Single channel switches ignore DSEL, put them on low pass
-
-/*********************************************************************************************************************/
-/*------------------------------------------------------Types--------------------------------------------------------*/
-/*********************************************************************************************************************/
-typedef enum {
-    SWITCH_HC,
-    SWITCH_MC,
-    SWITCH_LC,
-    NUM_SWITCH_TYPES
-} SwitchType_t;
-
-typedef struct {
-    uint8_t mux;        // MUX_U801 or MUX_U802
-    uint8_t muxInput;   // which mux input for channel (Y0-Y7)
-    uint8_t dsel;       // required dsel level
-    SwitchType_t type;  // for kILIS
-} LoadChannelCfg_t;
-
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
 /*********************************************************************************************************************/
@@ -59,36 +37,41 @@ channelMeas_u channelCurrents;
 uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
 
 /*
- * See 2027 PDU schematic.
- * For the dual switches the lower numbered channel is on IN0/OUT0 (e.g. MC1 = OUT0, MC2 = OUT1).
- * Mux inputs and pairing checked against CurrSenseMux.SchDoc and LoadChannels.SchDoc (Dec 2026).
+ * Current sense routing for every load channel (types are in loadSensor.h).
+ * Derived from the 2027 PDU netlist (CurrSenseMux.SchDoc, LoadChannels.SchDoc), Dec 2026.
+ *
+ * HC: single channel switch, its IS goes to its own mux input, DSEL is ignored by the chip.
+ * MC/LC: dual channel switch. The lower numbered load is on IN0/OUT0 (DSEL low), the higher one on IN1/OUT1
+ *        (DSEL high), e.g. MC1 = OUT0, MC2 = OUT1. Both loads share one IS net and so one mux input.
+ * U802 Y7 is not a load, it is the zero reference (see SENSE_ZERO_REF_* in loadSensor.h).
  */
 static const LoadChannelCfg_t CHANNEL_CFG[NUM_PDU_CHANNELS] = {
-    [Pump_1_Channel]      = {MUX_U801, 0, DSEL_NA,   SWITCH_HC},    // HC1
-    [Pump_2_Channel]      = {MUX_U801, 1, DSEL_NA,   SWITCH_HC},    // HC2
-    [Radiator_Channel_1]  = {MUX_U801, 2, DSEL_NA,   SWITCH_HC},    // HC3
-    [Radiator_Channel_2]  = {MUX_U801, 3, DSEL_NA,   SWITCH_HC},    // HC4
-    [DCDC_Fans_Channel]   = {MUX_U801, 4, DSEL_NA,   SWITCH_HC},    // HC5
-    [ACC_Fans_Channel_1]  = {MUX_U801, 5, DSEL_NA,   SWITCH_HC},    // HC6
-    [ACC_Fans_Channel_2]  = {MUX_U802, 6, DSEL_NA,   SWITCH_HC},    // HC7
+    //                           mux             input  dsel            switch
+    [Pump_1_Channel]      = {SENSE_MUX_U801, 0, DSEL_DONT_CARE, SWITCH_HC},    // HC1 (ISM_HC1)
+    [Pump_2_Channel]      = {SENSE_MUX_U801, 1, DSEL_DONT_CARE, SWITCH_HC},    // HC2 (ISM_HC2)
+    [Radiator_Channel_1]  = {SENSE_MUX_U801, 2, DSEL_DONT_CARE, SWITCH_HC},    // HC3 (ISM_HC3)
+    [Radiator_Channel_2]  = {SENSE_MUX_U801, 3, DSEL_DONT_CARE, SWITCH_HC},    // HC4 (ISM_HC4)
+    [DCDC_Fans_Channel]   = {SENSE_MUX_U801, 4, DSEL_DONT_CARE, SWITCH_HC},    // HC5 (ISM_HC5)
+    [ACC_Fans_Channel_1]  = {SENSE_MUX_U801, 5, DSEL_DONT_CARE, SWITCH_HC},    // HC6 (ISM_HC6)
+    [ACC_Fans_Channel_2]  = {SENSE_MUX_U802, 6, DSEL_DONT_CARE, SWITCH_HC},    // HC7 (ISM_HC7), on the second mux
 
-    [VCU_Channel]         = {MUX_U801, 6, DSEL_OUT0, SWITCH_MC},    // MC1 (ISM_MC12)
-    [BMU_Channel]         = {MUX_U801, 6, DSEL_OUT1, SWITCH_MC},    // MC2 (ISM_MC12)
-    [INV_Channel]         = {MUX_U801, 7, DSEL_OUT0, SWITCH_MC},    // MC3 (ISM_MC34)
-    [Motec_Channel]       = {MUX_U801, 7, DSEL_OUT1, SWITCH_MC},    // MC4 (ISM_MC34)
-    [ACC_Fans_Channel_3]  = {MUX_U802, 0, DSEL_OUT0, SWITCH_MC},    // MC5 (ISM_MC56)
-    [Spare_MC6_Channel]   = {MUX_U802, 0, DSEL_OUT1, SWITCH_MC},    // MC6 (ISM_MC56)
-    [Spare_MC7_Channel]   = {MUX_U802, 1, DSEL_OUT0, SWITCH_MC},    // MC7 (ISM_MC78)
-    [Spare_MC8_Channel]   = {MUX_U802, 1, DSEL_OUT1, SWITCH_MC},    // MC8 (ISM_MC78)
+    [VCU_Channel]         = {SENSE_MUX_U801, 6, DSEL_LOW,       SWITCH_MC},    // MC1 (ISM_MC12)
+    [BMU_Channel]         = {SENSE_MUX_U801, 6, DSEL_HIGH,      SWITCH_MC},    // MC2 (ISM_MC12)
+    [INV_Channel]         = {SENSE_MUX_U801, 7, DSEL_LOW,       SWITCH_MC},    // MC3 (ISM_MC34)
+    [Motec_Channel]       = {SENSE_MUX_U801, 7, DSEL_HIGH,      SWITCH_MC},    // MC4 (ISM_MC34)
+    [ACC_Fans_Channel_3]  = {SENSE_MUX_U802, 0, DSEL_LOW,       SWITCH_MC},    // MC5 (ISM_MC56)
+    [Spare_MC6_Channel]   = {SENSE_MUX_U802, 0, DSEL_HIGH,      SWITCH_MC},    // MC6 (ISM_MC56)
+    [Spare_MC7_Channel]   = {SENSE_MUX_U802, 1, DSEL_LOW,       SWITCH_MC},    // MC7 (ISM_MC78)
+    [Spare_MC8_Channel]   = {SENSE_MUX_U802, 1, DSEL_HIGH,      SWITCH_MC},    // MC8 (ISM_MC78)
 
-    [Brake_Light_Channel] = {MUX_U802, 2, DSEL_OUT0, SWITCH_LC},    // LC1 (ISM_LC12)
-    [Transponder_Channel] = {MUX_U802, 2, DSEL_OUT1, SWITCH_LC},    // LC2 (ISM_LC12)
-    [Lap_Beacon_Channel]  = {MUX_U802, 3, DSEL_OUT0, SWITCH_LC},    // LC3 (ISM_LC34)
-    [Radio_Channel]       = {MUX_U802, 3, DSEL_OUT1, SWITCH_LC},    // LC4 (ISM_LC34)
-    [Spare_LC5_Channel]   = {MUX_U802, 4, DSEL_OUT0, SWITCH_LC},    // LC5 (ISM_LC56)
-    [Spare_LC6_Channel]   = {MUX_U802, 4, DSEL_OUT1, SWITCH_LC},    // LC6 (ISM_LC56)
-    [Spare_LC7_Channel]   = {MUX_U802, 5, DSEL_OUT0, SWITCH_LC},    // LC7 (ISM_LC78)
-    [Spare_LC8_Channel]   = {MUX_U802, 5, DSEL_OUT1, SWITCH_LC},    // LC8 (ISM_LC78)
+    [Brake_Light_Channel] = {SENSE_MUX_U802, 2, DSEL_LOW,       SWITCH_LC},    // LC1 (ISM_LC12)
+    [Transponder_Channel] = {SENSE_MUX_U802, 2, DSEL_HIGH,      SWITCH_LC},    // LC2 (ISM_LC12)
+    [Lap_Beacon_Channel]  = {SENSE_MUX_U802, 3, DSEL_LOW,       SWITCH_LC},    // LC3 (ISM_LC34)
+    [Radio_Channel]       = {SENSE_MUX_U802, 3, DSEL_HIGH,      SWITCH_LC},    // LC4 (ISM_LC34)
+    [Spare_LC5_Channel]   = {SENSE_MUX_U802, 4, DSEL_LOW,       SWITCH_LC},    // LC5 (ISM_LC56)
+    [Spare_LC6_Channel]   = {SENSE_MUX_U802, 4, DSEL_HIGH,      SWITCH_LC},    // LC6 (ISM_LC56)
+    [Spare_LC7_Channel]   = {SENSE_MUX_U802, 5, DSEL_LOW,       SWITCH_LC},    // LC7 (ISM_LC78)
+    [Spare_LC8_Channel]   = {SENSE_MUX_U802, 5, DSEL_HIGH,      SWITCH_LC},    // LC8 (ISM_LC78)
 };
 
 // different kILIS per switch type, so different conversion factor 
@@ -171,7 +154,7 @@ void disableSenseMuxes(void)
 }
 
 // route the given mux input for the given mux to ADC3_IS
-void selectMuxChannelForRead(uint8_t mux, uint8_t input)
+void selectMuxChannelForRead(SenseMux_t mux, uint8_t input)
 {
     disableSenseMuxes(); // break before make
 
@@ -183,7 +166,7 @@ void selectMuxChannelForRead(uint8_t mux, uint8_t input)
     HAL_GPIO_WritePin(MCU_MUX_S1_GPIO_Port, MCU_MUX_S1_Pin, muxS1);
     HAL_GPIO_WritePin(MCU_MUX_S2_GPIO_Port, MCU_MUX_S2_Pin, muxS2);
 
-    if (mux == MUX_U801)
+    if (mux == SENSE_MUX_U801)
     {
         HAL_GPIO_WritePin(MCU_MUX_E0_N_GPIO_Port, MCU_MUX_E0_N_Pin, GPIO_PIN_RESET);
     }
@@ -193,10 +176,45 @@ void selectMuxChannelForRead(uint8_t mux, uint8_t input)
     }
 }
 
-// reads every channel that is on the given DSEL level
-void readChannelsOnDsel(uint8_t dsel)
+// Sanity check of the routing table, run once at task start. Only prints, never fatal.
+static void validateChannelCfg(void)
 {
-    HAL_GPIO_WritePin(DSEL_GPIO_Port, DSEL_Pin, (dsel == DSEL_OUT1) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    for (uint8_t a = 0; a < NUM_PDU_CHANNELS; a++)
+    {
+        const LoadChannelCfg_t *ca = &CHANNEL_CFG[a];
+
+        if (ca->mux >= NUM_SENSE_MUXES || ca->muxInput >= MUX_INPUTS_PER_MUX || ca->type >= NUM_SWITCH_TYPES)
+        {
+            ERROR_PRINT("loadSensor: channel %u has an out of range cfg\n", a);
+            continue;
+        }
+        if (ca->mux == SENSE_ZERO_REF_MUX && ca->muxInput == SENSE_ZERO_REF_INPUT)
+        {
+            ERROR_PRINT("loadSensor: channel %u is on the zero reference input\n", a);
+        }
+
+        for (uint8_t b = a + 1; b < NUM_PDU_CHANNELS; b++)
+        {
+            const LoadChannelCfg_t *cb = &CHANNEL_CFG[b];
+            if (ca->mux != cb->mux || ca->muxInput != cb->muxInput)
+            {
+                continue;
+            }
+            // same mux input is only fine if the two are told apart by DSEL
+            if (ca->dsel == cb->dsel || ca->dsel == DSEL_DONT_CARE || cb->dsel == DSEL_DONT_CARE)
+            {
+                ERROR_PRINT("loadSensor: channels %u and %u cannot be told apart on the same mux input\n", a, b);
+            }
+        }
+    }
+}
+
+// reads every channel that is on the given DSEL level. DSEL_DONT_CARE channels (HC) are read in the DSEL_LOW pass.
+void readChannelsOnDsel(DselLevel_t dsel)
+{
+    const bool passHigh = (dsel == DSEL_HIGH);
+
+    HAL_GPIO_WritePin(DSEL_GPIO_Port, DSEL_Pin, passHigh ? GPIO_PIN_SET : GPIO_PIN_RESET);
     delay_us(SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US);
 
     for (uint8_t channel = 0; channel < NUM_PDU_CHANNELS; channel++)
@@ -204,7 +222,7 @@ void readChannelsOnDsel(uint8_t dsel)
         const LoadChannelCfg_t *cfg = &CHANNEL_CFG[channel];
 
         // we could change the code to read the channels with no dsel on both passes if we want
-        if (cfg->dsel != dsel)
+        if ((cfg->dsel == DSEL_HIGH) != passHigh)
         {
             continue;
         }
@@ -337,21 +355,22 @@ void loadSensorTask(void *pvParameters)
     // TickType_t xLastWakeTime = xTaskGetTickCount();
 
     disableSenseMuxes();
+    validateChannelCfg();
+
+    // Enable Current Diagnosis (DEN is shared by every switch). Kept high for good: a high to low DEN transition
+    // clears the protection latch/counter of any channel with IN low, which would hide faults.
+    HAL_GPIO_WritePin(DEN_GPIO_Port, DEN_Pin, GPIO_PIN_SET);
 
     while (1)
     {
-        // Enable Current Diagnosis (DEN is shared by every switch)
-        HAL_GPIO_WritePin(DEN_GPIO_Port, DEN_Pin, GPIO_PIN_SET);
-
         // Single channel switches + OUT0 of every dual switch
-        readChannelsOnDsel(DSEL_OUT0);
+        readChannelsOnDsel(DSEL_LOW);
 
         // OUT1 of every dual switch
-        readChannelsOnDsel(DSEL_OUT1);
+        readChannelsOnDsel(DSEL_HIGH);
 
         disableSenseMuxes();
         HAL_GPIO_WritePin(DSEL_GPIO_Port, DSEL_Pin, GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(DEN_GPIO_Port, DEN_Pin, GPIO_PIN_RESET);
 
         canPublishCurrents();
 
