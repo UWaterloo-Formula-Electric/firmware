@@ -13,20 +13,22 @@
 typedef enum PDU_ADC1_Channels_t {
     I_Main_Channel,             // ADC Channel 4
     V_Main_Channel,             // ADC Channel 5
-    V_Lipo_Channel,             // ADC Channel 6
+    IMON_DCDC_Channel,          // ADC Channel 6 (PA6), was V_LIPO on the old board
     I_DCDC_Channel,             // ADC Channel 7
     V_DCDC_Channel,             // ADC Channel 14
     Lipo_Therm_Channel,         // ADC Channel 15
-    NUM_ADC1_CHANNELS           // Total = 6
+    V_Lipo_Channel,             // ADC Channel 2 (PA2), rank 7
+    NUM_ADC1_CHANNELS           // Total = 7
 } PDU_ADC1_Channels_t;
 
 typedef struct {
     float I_Main_Channel_A;
     float V_Main_Channel_V;
-    float V_Lipo_Channel_V;
+    float IMON_DCDC_Channel_A;
     float I_DCDC_Channel_A;
     float V_DCDC_Channel_V;
     float Lipo_Therm_Channel_C;
+    float V_Lipo_Channel_V;
 } busMeas_t;
 
 // This union allows us to print out the data easily

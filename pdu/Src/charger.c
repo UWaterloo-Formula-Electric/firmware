@@ -165,6 +165,10 @@ static bool chargerTempWatch(uint32_t lipoThermReading){
     return (lipoThermReading <= CHARGER_LOWER_TEMP_LIM && lipoThermReading >= CHARGER_UPPER_TEMP_LIM);
 }
 
+static bool chargerVoltageWatch(uint32_t vBatReading){
+    return (vBatReading <= CHARGER_V_LIM);
+}
+
 void chargerTask(void const *argument){
     // verify once at startup: if the chip is missing or wrong, never poll it and never enable CE
     uint8_t chargerPartData = 0;
@@ -196,6 +200,7 @@ void chargerTask(void const *argument){
     can't be told apart) only an alert while driving is meaningful */
     bool pgGood = false;
     bool tempOk = true; //gets updated every change, if it changes to false, we'll know
+    uint8_t vBatOverCount = 0; // readings in a row above CHARGER_V_LIM, latches at CHARGER_STAT_DEBOUNCE_COUNT
     TickType_t pgGoodSinceTick = 0; // tick when PG last went good, CE waits CHARGER_PG_GRACE_MS from here
     uint8_t pgChangeCount = 0;
     uint8_t pollCount = 0;
@@ -204,12 +209,26 @@ void chargerTask(void const *argument){
 
     while (1){
         uint32_t lipoThermReading = ADC1_Buffer[Lipo_Therm_Channel];
+        uint32_t vBatReading = ADC1_Buffer[V_Lipo_Channel];
         bool tempSample = chargerTempWatch(lipoThermReading);
+        bool vBatStatus = chargerVoltageWatch(vBatReading);
         if (tempSample != tempOk){
             tempOk = tempSample;
             if (!tempOk){
                 ERROR_PRINT("Charger temperature out of range, charging disabled\n");
             }
+        }
+
+        // battery overvoltage latches: once charging stops the voltage relaxes on its own, so
+        // self-clearing would loop charge/stop on a failed charger. 3 readings in a row so one
+        // noise spike can't latch it until power cycle
+        if (vBatStatus){
+            vBatOverCount = 0;
+        }
+        else if (!faultLatched && ++vBatOverCount >= CHARGER_STAT_DEBOUNCE_COUNT){
+            faultLatched = true;
+            ERROR_PRINT("LiPo overvoltage (reading %lu > %d), charging latched off until power cycle\n",
+                        vBatReading, CHARGER_V_LIM);
         }
         // check on the lockout: main control (higher priority) could
         // lock between the check and the pin write. No I2C, only a GPIO write

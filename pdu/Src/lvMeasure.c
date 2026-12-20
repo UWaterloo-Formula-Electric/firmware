@@ -39,10 +39,11 @@ uint8_t timerInitialized = 0;
 const char *diagnosticChannelNames[] = {  
                                 "Bus Current [A]",
                                 "Bus Voltage [V]",
-                                "Lipo Voltage [V]",
+                                "DCDC Current Monitor [raw]",
                                 "DCDC Current [A]",
                                 "DCDC Voltage [V]",
-                                "Lipo Thermistor [C]" };
+                                "Lipo Thermistor [C]",
+                                "Lipo Voltage [V]" };
 
 /*********************************************************************************************************************/
 /*-----------------------------------------------------Helpers-------------------------------------------------------*/

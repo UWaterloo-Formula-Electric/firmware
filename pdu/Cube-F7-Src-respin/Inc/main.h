@@ -85,14 +85,16 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define V_LIPO_Pin GPIO_PIN_2
+#define V_LIPO_GPIO_Port GPIOA
 #define CURR_MUX_OUT_Pin GPIO_PIN_3
 #define CURR_MUX_OUT_GPIO_Port GPIOA
 #define I_MAIN_Pin GPIO_PIN_4
 #define I_MAIN_GPIO_Port GPIOA
 #define V_MAIN_Pin GPIO_PIN_5
 #define V_MAIN_GPIO_Port GPIOA
-#define V_LIPO_Pin GPIO_PIN_6
-#define V_LIPO_GPIO_Port GPIOA
+#define IMON_DCDC_Pin GPIO_PIN_6
+#define IMON_DCDC_GPIO_Port GPIOA
 #define I_DCDC_Pin GPIO_PIN_7
 #define I_DCDC_GPIO_Port GPIOA
 #define V_DCDC_Pin GPIO_PIN_4

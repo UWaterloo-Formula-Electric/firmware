@@ -19,9 +19,8 @@
 #define CHARGER_ITERM_MA            250             // TODO: datasheet minimum, must be below ICHG
 #define CHARGER_VRECHG_SETTING      (0x3 << 6)      // TODO: 97.6% (Li-ion recommendation); LiFePO4 uses 0x0
 #define CHARGER_UPPER_TEMP_LIM      1245            // resistance ratio r/r25 = 0.4369 at 45°C, V after divide = 1.00 V, count = 4095 x 1.00 / 3.3 
-#define CHARGER_LOWER_TEMP_LIM      3135            // r/r25 = 3.265 at 0°C, V after divide = 2.5 V, count = 4095 x 2.5 /3.3  
-
-// register encodings (datasheet 6.5.1, 6.5.2, 6.5.8)
+#define CHARGER_LOWER_TEMP_LIM      3135            // R/R25 = 3.265 at 0°C, V after divide = 2.5 V, count = 4095 x 2.5 /3.3  
+#define CHARGER_V_LIM               1271            // 12.6 V max, so 4.2 V per cell. Resistors have a 0.1 tolerances. Ref is 3V3 power supply so can be off 0.2V
 #define BQ_VFB_MV_TO_REG(mv)        ((uint16_t)(((mv) - 1504) / 2))
 #define BQ_CURRENT_MA_TO_REG(ma)    ((uint16_t)(((ma) / 50) << 2))   // ICHG_REG and ITERM: bits [..:2]
 
