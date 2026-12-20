@@ -14,6 +14,7 @@
 /*********************************************************************************************************************/
 #include "stm32f7xx_hal.h"
 #include <stdbool.h>
+#include "ntc.h"
 
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
@@ -28,6 +29,23 @@
 
 #define TEMP_SENSOR_WARNING_HIGH_C              80.0f
 #define TEMP_SENSOR_WARNING_CLEAR_C             75.0f
+
+// Set to 0 for a thermistor that isn't mounted, it is then skipped entirely (no DTCs, logs or CAN fault flags)
+#define NTC_FET_D_ENABLED                       1
+#define NTC_FET_B_ENABLED                       1
+#define NTC_CHARGER_ENABLED                     1
+#define NTC_PACK_ENABLED                        1
+
+#define NTC_HYSTERESIS_C                        3.0f
+#define NTC_FAULT_DEBOUNCE_CYCLES               5U
+#define NTC_CRITICAL_DTC_PERIOD_MS              1000U
+
+#define NTC_FET_WARN_C                          85.0f
+#define NTC_FET_CRITICAL_C                      105.0f
+#define NTC_CHARGER_WARN_C                      85.0f
+#define NTC_CHARGER_CRITICAL_C                  105.0f
+#define NTC_PACK_WARN_C                         50.0f
+#define NTC_PACK_CRITICAL_C                     60.0f
 
 /* P3T1755DP/Q900Z I2C definitions (A2=0, A1=0, A0=0 -> 7-bit address 0x48) */
 #define P3T1755_I2C_ADDR_7BIT                   0x48U
@@ -64,5 +82,25 @@ typedef struct {
 } TempSensorDebug_t;
 
 void tempSensorGetDebug(TempSensorDebug_t *out);
+
+typedef enum {
+    BoardNtc_FET_D,
+    BoardNtc_FET_B,
+    BoardNtc_Charger,
+    BoardNtc_Pack,
+    NUM_BOARD_NTCS
+} BoardNtc_t;
+
+typedef struct {
+    const char *label;
+    uint16_t raw;               // ADC counts
+    float ohms;                 // only meaningful when status is NTC_OK
+    float tempC;                // filtered, only meaningful when valid
+    NtcStatus_t status;         // status of the latest sample
+    bool valid;                 // filtered temperature is usable
+    bool enabled;               // false if the thermistor is not mounted
+} NtcReading_t;
+
+bool tempSensorGetNtc(BoardNtc_t ntc, NtcReading_t *out);
 
 #endif /* TEMP_SENSOR_H_ */

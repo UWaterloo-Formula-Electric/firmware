@@ -19,6 +19,7 @@
 #include "pdu_can.h"
 #include "pdu_dtc.h"
 #include "watchdog.h"
+#include "lvMeasure.h"
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Prototypes------------------------------------------------*/
@@ -26,6 +27,7 @@
 static void setReadingState(float tempC, bool valid);
 static void tempSensorRecoverI2C(void);
 static void handleOverTempWarning(float tempC, TickType_t now);
+static void processNtcs(TickType_t now);
 
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
@@ -45,6 +47,35 @@ static volatile bool haveRaw = false;
 static volatile bool haveReadStatus = false;
 static volatile HAL_StatusTypeDef lastReadStatus = HAL_OK;
 static volatile TickType_t lastRawTick = 0U;
+
+typedef struct {
+    const char *label;
+    PDU_ADC1_Channels_t adcChannel;
+    NtcCfg_t cfg;
+    float warnC;
+    float criticalC;
+    bool enabled;
+} BoardNtcCfg_t;
+
+typedef struct {
+    NtcFilter_t filter;
+    NtcReading_t reading;
+    bool warnActive;
+    bool criticalActive;
+    bool faultActive;
+    uint8_t faultCycles;
+    TickType_t lastCriticalTick;
+} BoardNtcState_t;
+
+// TODO: pack thermistor R0 and B are placeholders until the pack is chosen
+static const BoardNtcCfg_t BOARD_NTC_CFG[NUM_BOARD_NTCS] = {
+    [BoardNtc_FET_D]   = {"fet_d",   NTC_FET_D_Channel,   {10000.0f, 10000.0f, 3434.0f}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_D_ENABLED},
+    [BoardNtc_FET_B]   = {"fet_b",   NTC_FET_B_Channel,   {10000.0f, 10000.0f, 3434.0f}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_B_ENABLED},
+    [BoardNtc_Charger] = {"charger", NTC_Charger_Channel, {10000.0f, 10000.0f, 3434.0f}, NTC_CHARGER_WARN_C, NTC_CHARGER_CRITICAL_C, NTC_CHARGER_ENABLED},
+    [BoardNtc_Pack]    = {"pack",    Lipo_Therm_Channel,  {10000.0f, 10000.0f, 3435.0f}, NTC_PACK_WARN_C,    NTC_PACK_CRITICAL_C, NTC_PACK_ENABLED},
+};
+
+static BoardNtcState_t ntcState[NUM_BOARD_NTCS];
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Definition------------------------------------------------*/
@@ -267,6 +298,181 @@ static void handleOverTempWarning(float tempC, TickType_t now)
     }
 }
 
+static void sendNtcWarnDtc(BoardNtc_t ntc)
+{
+    switch (ntc)
+    {
+        case BoardNtc_FET_D:
+        case BoardNtc_FET_B:    sendDTC_WARNING_PDU_FET_Temp_High(); break;
+        case BoardNtc_Charger:  sendDTC_WARNING_PDU_Charger_Temp_High(); break;
+        case BoardNtc_Pack:     sendDTC_WARNING_PDU_Pack_Temp_High(); break;
+        default: break;
+    }
+}
+
+static void sendNtcCriticalDtc(BoardNtc_t ntc)
+{
+    switch (ntc)
+    {
+        case BoardNtc_FET_D:
+        case BoardNtc_FET_B:    sendDTC_CRITICAL_PDU_FET_Temp_Critical(); break;
+        case BoardNtc_Charger:  sendDTC_CRITICAL_PDU_Charger_Temp_Critical(); break;
+        case BoardNtc_Pack:     sendDTC_CRITICAL_PDU_Pack_Temp_Critical(); break;
+        default: break;
+    }
+}
+
+// Warn once per excursion, critical on a rate limit while above the limit (same idea as the BMU cell temps)
+static void checkNtcLimits(BoardNtc_t ntc, float tempC, TickType_t now)
+{
+    BoardNtcState_t *state = &ntcState[ntc];
+    const BoardNtcCfg_t *cfg = &BOARD_NTC_CFG[ntc];
+
+    if (tempC >= cfg->warnC)
+    {
+        if (!state->warnActive)
+        {
+            ERROR_PRINT("%s temperature warning: %.2f C\n", cfg->label, tempC);
+            sendNtcWarnDtc(ntc);
+            state->warnActive = true;
+        }
+    }
+    else if (tempC < (cfg->warnC - NTC_HYSTERESIS_C))
+    {
+        state->warnActive = false;
+    }
+
+    if (tempC >= cfg->criticalC)
+    {
+        if (!state->criticalActive || ((now - state->lastCriticalTick) >= pdMS_TO_TICKS(NTC_CRITICAL_DTC_PERIOD_MS)))
+        {
+            ERROR_PRINT("%s temperature critical: %.2f C\n", cfg->label, tempC);
+            sendNtcCriticalDtc(ntc);
+            state->lastCriticalTick = now;
+        }
+        state->criticalActive = true;
+    }
+    else if (tempC < (cfg->criticalC - NTC_HYSTERESIS_C))
+    {
+        state->criticalActive = false;
+    }
+}
+
+static void processNtcs(TickType_t now)
+{
+    for (uint8_t i = 0U; i < NUM_BOARD_NTCS; i++)
+    {
+        BoardNtcState_t *state = &ntcState[i];
+        const BoardNtcCfg_t *cfg = &BOARD_NTC_CFG[i];
+
+        if (!cfg->enabled)
+        {
+            state->reading.label = cfg->label;
+            state->reading.enabled = false;
+            continue;
+        }
+        state->reading.enabled = true;
+
+        uint16_t raw = lvGetAdcRaw(cfg->adcChannel);
+        float ohms = 0.0f;
+        float tempC = 0.0f;
+        NtcStatus_t status = ntcCountsToOhms(&cfg->cfg, raw, &ohms);
+        if (status == NTC_OK)
+        {
+            status = ntcCountsToTemp(&cfg->cfg, raw, &tempC);
+        }
+
+        if (status == NTC_OK)
+        {
+            float filteredC = ntcFilterUpdate(&state->filter, tempC);
+            state->faultCycles = 0U;
+            state->faultActive = false;
+            checkNtcLimits((BoardNtc_t)i, filteredC, now);
+
+            taskENTER_CRITICAL();
+            state->reading.tempC = filteredC;
+            state->reading.valid = true;
+            taskEXIT_CRITICAL();
+        }
+        else
+        {
+            if (state->faultCycles < NTC_FAULT_DEBOUNCE_CYCLES)
+            {
+                state->faultCycles++;
+            }
+            if ((state->faultCycles >= NTC_FAULT_DEBOUNCE_CYCLES) && !state->faultActive)
+            {
+                ERROR_PRINT("%s NTC %s\n", cfg->label, (status == NTC_OPEN) ? "open" : "short");
+                sendDTC_WARNING_PDU_NTC_Sensor_Fault();
+                state->faultActive = true;
+                ntcFilterReset(&state->filter);
+                state->warnActive = false;
+                state->criticalActive = false;
+
+                taskENTER_CRITICAL();
+                state->reading.valid = false;
+                taskEXIT_CRITICAL();
+            }
+        }
+
+        taskENTER_CRITICAL();
+        state->reading.label = cfg->label;
+        state->reading.raw = raw;
+        state->reading.ohms = ohms;
+        state->reading.status = status;
+        taskEXIT_CRITICAL();
+    }
+}
+
+bool tempSensorGetNtc(BoardNtc_t ntc, NtcReading_t *out)
+{
+    if ((ntc >= NUM_BOARD_NTCS) || (out == NULL))
+    {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    *out = ntcState[ntc].reading;
+    taskEXIT_CRITICAL();
+    return out->valid;
+}
+
+static void publishNtcTemps(void)
+{
+    NtcReading_t reading;
+    uint16_t faultFlags = 0U;
+    float temps[BoardNtc_Pack] = {0.0f};
+
+    for (uint8_t i = 0U; i < BoardNtc_Pack; i++)
+    {
+        if (tempSensorGetNtc((BoardNtc_t)i, &reading))
+        {
+            temps[i] = reading.tempC;
+        }
+        else
+        {
+            temps[i] = -100.0f;
+            if (reading.enabled)
+            {
+                faultFlags |= (uint16_t)(1U << i);
+            }
+        }
+    }
+    if (!tempSensorGetNtc(BoardNtc_Pack, &reading) && reading.enabled)
+    {
+        faultFlags |= (uint16_t)(1U << BoardNtc_Pack);
+    }
+
+    Temp_NTC_FET_D = temps[BoardNtc_FET_D];
+    Temp_NTC_FET_B = temps[BoardNtc_FET_B];
+    Temp_NTC_Charger = temps[BoardNtc_Charger];
+    Temp_NTC_Fault_Flags = faultFlags;
+    if (sendCAN_PDU_Board_Temps() != HAL_OK)
+    {
+        ERROR_PRINT("Publish PDU board temps failed!\n");
+    }
+}
+
 /*********************************************************************************************************************/
 /*-------------------------------------------------------Task--------------------------------------------------------*/
 /*********************************************************************************************************************/
@@ -344,6 +550,8 @@ void tempSensorTask(void *pvParameters)
             }
         }
 
+        processNtcs(now);
+
         // Publish immediately on the first valid sample, then every 5000 ms to match PDU diagnostic publish cadence
         float publishTempC = 0.0f;
         if (tempSensorGetReading(&publishTempC) &&
@@ -356,6 +564,7 @@ void tempSensorTask(void *pvParameters)
             }
             hasPublished = true;
             lastPublishTick = now;
+            publishNtcTemps();
         }
 
         watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);

@@ -192,7 +192,7 @@ BaseType_t setBusVoltage(char *writeBuffer, size_t writeBufferLength,
     sscanf(voltageParam, "%f", &voltage);
     COMMAND_OUTPUT("Bus voltage = %f V\n", voltage);
 
-    ADC1_Buffer[V_Main_Channel] = voltage * ADC1_TO_VOLTS_DIVIDER;
+    ADC1_Buffer[V_Bus_Channel] = voltage * ADC1_TO_VOLTS_DIVIDER;
     return pdFALSE;
 }
 static const CLI_Command_Definition_t setBusVoltageCommandDefinition =
@@ -726,6 +726,45 @@ static const CLI_Command_Definition_t getPduTempCommandDefinition =
     0 /* Number of parameters */
 };
 
+BaseType_t getTemps(char *writeBuffer, size_t writeBufferLength, const char *commandString)
+{
+    (void)commandString;
+    static uint8_t index = 0U;
+
+    NtcReading_t reading;
+    bool valid = tempSensorGetNtc((BoardNtc_t)index, &reading);
+    const char *statusStr = (reading.status == NTC_OK) ? "OK" : (reading.status == NTC_OPEN) ? "OPEN" : "SHORT";
+
+    if (!reading.enabled)
+    {
+        COMMAND_OUTPUT("%s: disabled\r\n", reading.label ? reading.label : "none");
+    }
+    else if (valid)
+    {
+        COMMAND_OUTPUT("%s: raw=%u R=%.0f T=%.2fC %s\r\n", reading.label, (unsigned)reading.raw, reading.ohms, reading.tempC, statusStr);
+    }
+    else
+    {
+        COMMAND_OUTPUT("%s: raw=%u R=%.0f T=invalid %s\r\n", reading.label ? reading.label : "none", (unsigned)reading.raw, reading.ohms, statusStr);
+    }
+
+    index++;
+    if (index >= NUM_BOARD_NTCS)
+    {
+        index = 0U;
+        return pdFALSE;
+    }
+    return pdTRUE;
+}
+
+static const CLI_Command_Definition_t getTempsCommandDefinition =
+{
+    "temps",
+    "temps:\r\n Print raw, resistance, temp and fault state of each board NTC\r\n",
+    getTemps,
+    0 /* Number of parameters */
+};
+
 HAL_StatusTypeDef mockStateMachineInit()
 {
     if (FreeRTOS_CLIRegisterCommand(&debugUartOverCanCommandDefinition) != pdPASS) {
@@ -786,6 +825,9 @@ HAL_StatusTypeDef mockStateMachineInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&getPduTempCommandDefinition) != pdPASS){
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&getTempsCommandDefinition) != pdPASS){
         return HAL_ERROR;
     }
 
