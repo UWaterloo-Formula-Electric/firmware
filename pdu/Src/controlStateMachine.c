@@ -1,6 +1,5 @@
 #include "controlStateMachine.h"
 #include "stm32f7xx_hal.h"
-#include "controlStateMachine_mock.h"
 #include "stdbool.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -10,15 +9,44 @@
 #include "pdu_dtc.h"
 #include "pdu_can.h"
 #include "loadSensor.h"
+#include "loadChannels.h"
+#include "canReceive.h"
 #include "bsp.h"
 #include "watchdog.h"
 
 #define HV_CRITICAL_MAIN_DELAY_TIME_MS 1000
-#define LV_SHUTDOWN_DELAY_TIME_MS 1000
-#define COOLING_DELAY_TIME_MS 1000
+
+/*
+ * The state machine task has to answer the watchdog within MAIN_CONTROL_WATCHDOG_TIMEOUT_MS, and it cannot while it
+ * is inside a transition function. So nothing in this file may block for long: no vTaskDelay(), and short timeouts
+ * on anything that can wait (a missed answer is handled as a critical failure of the whole car).
+ */
+#define MAIN_CONTROL_WATCHDOG_TIMEOUT_MS    50
+#define TIMER_COMMAND_TIMEOUT_MS            10
+
+/*
+ * Inverter fault reset (the 2024 competition work-around, see cycleMC).
+ *
+ * INVERTER_CYCLE_OFF_TIME_MS       how long the inverter supply is switched off for (unchanged)
+ * INVERTER_CYCLE_MIN_SPACING_MS    at most one fault report and one power cycle in this time, so a fault that does
+ *                                  not clear cannot flood the bus with DTCs or hammer the inverter supply
+ */
+#define INVERTER_CYCLE_OFF_TIME_MS      50U
+#define INVERTER_CYCLE_MIN_SPACING_MS   1000U
+
+_Static_assert(INVERTER_CYCLE_MIN_SPACING_MS > INVERTER_CYCLE_OFF_TIME_MS, "the spacing includes the off time");
+
+typedef enum {
+    INV_CYCLE_IDLE = 0,
+    INV_CYCLE_POWER_OFF,    // inverter supply is being held off
+    INV_CYCLE_SETTLING,     // inverter supply is back (or was never off): waiting before the next fault is acted on
+} InverterCyclePhase_t;
 
 FSM_Handle_Struct mainFsmHandle;
 TimerHandle_t criticalDelayTimer;
+
+static TimerHandle_t inverterCycleTimer;
+static volatile InverterCyclePhase_t inverterCyclePhase = INV_CYCLE_IDLE;
 
 uint32_t runSelfTests(uint32_t event);
 uint32_t motorsOff(uint32_t event);
@@ -29,58 +57,132 @@ uint32_t MainDefaultTransition(uint32_t event);
 uint32_t mainDoNothing(uint32_t event);
 uint32_t cycleMC(uint32_t event);
 void hvCriticalDelayCallback(TimerHandle_t timer);
+static void inverterCycleTimerCallback(TimerHandle_t timer);
 HAL_StatusTypeDef startControl();
 
+// The first row that matches is used, so the order matters
 Transition_t mainTransitions[] = {
     { STATE_Boards_Off, EV_Init, &runSelfTests },
-    { STATE_Boards_On, EV_EM_Enable, &motorsOn }, 
+    { STATE_Boards_On, EV_EM_Enable, &motorsOn },
     { STATE_Motors_On, EV_EM_Disable, &motorsOff },
     { STATE_Boards_On, EV_EM_Disable, &mainDoNothing },
     { STATE_Motors_On, EV_EM_Enable, &mainDoNothing },
     { STATE_Boards_On,  EV_HV_CriticalFailure, &criticalFailureWarning },
     { STATE_Motors_On, EV_HV_CriticalFailure, &criticalFailureWarning },
     { STATE_Warning_Critical, EV_CriticalDelayElapsed, &criticalFailure },
-    { STATE_Critical_Failure, EV_ANY, &mainDoNothing },
+    // Above the catch-all rows: every EV_Cycle_MC has to reach cycleMC, which is what lets the next one through
     { STATE_ANY, EV_Cycle_MC, &cycleMC },
+    { STATE_Critical_Failure, EV_ANY, &mainDoNothing },
     { STATE_Warning_Critical, EV_ANY, &mainDoNothing },
     { STATE_ANY, EV_ANY, &MainDefaultTransition}
 };
 
-/* 
- * This is a temporary fix from the 2024 competition where the inverter would occassionally experience HW
- * overcurrent fault. We power cycle the inverter to eliminate the fault. 
- * TODO: once this fault is permanently fixed, this should be removed
- */
+const char *mainStateName(uint32_t state)
+{
+    static const char *const names[STATE_ANY] = {
+        [STATE_Boards_Off]       = "Boards Off",
+        [STATE_Boards_On]        = "Boards On",
+        [STATE_Motors_On]        = "Motors On",
+        [STATE_Warning_Critical] = "Warning Critical",
+        [STATE_Critical_Failure] = "Critical Failure",
+    };
 
+    return (state < STATE_ANY) ? names[state] : "Unknown";
+}
+
+/*********************************************************************************************************************/
+/*-----------------------------------------------Inverter fault reset------------------------------------------------*/
+/*********************************************************************************************************************/
+// The fault has been dealt with: give the inverter its supply back and let the CAN interrupt report the next one
+static void finishInverterCycle(void)
+{
+    loadChannelSetInhibit(INV_Channel, LOAD_INHIBIT_CYCLING, false);
+    // In this order: the next EV_Cycle_MC can arrive as soon as the interrupt is re-armed, and cycleMC ignores it
+    // (for good) if the last one does not look finished
+    inverterCyclePhase = INV_CYCLE_IDLE;
+    inverterFaultRearm();
+}
+
+// Timer task
+static void inverterCycleTimerCallback(TimerHandle_t timer)
+{
+    if (inverterCyclePhase == INV_CYCLE_POWER_OFF)
+    {
+        // Off time is over. The switch comes back on unless something else is holding it off (see loadChannels.c)
+        loadChannelSetInhibit(INV_Channel, LOAD_INHIBIT_CYCLING, false);
+        inverterCyclePhase = INV_CYCLE_SETTLING;
+
+        // Block time has to be 0 inside a timer callback
+        if (xTimerChangePeriod(timer, pdMS_TO_TICKS(INVERTER_CYCLE_MIN_SPACING_MS - INVERTER_CYCLE_OFF_TIME_MS), 0)
+            == pdPASS)
+        {
+            return;
+        }
+    }
+
+    finishInverterCycle();
+}
+
+/*
+ * This is a temporary fix from the 2024 competition where the inverter would occassionally experience HW
+ * overcurrent fault. We power cycle the inverter to eliminate the fault.
+ * TODO: once this fault is permanently fixed, this should be removed
+ *
+ * The CAN receive interrupt sends EV_Cycle_MC once when the inverter reports a fault, then waits for
+ * inverterFaultRearm(). Here the fault is reported and, with the motors on, the inverter supply is switched off for
+ * INVERTER_CYCLE_OFF_TIME_MS. The waiting is done by a timer, not in this task, so the state machine keeps answering
+ * the watchdog and keeps taking events (an EM disable or a critical failure is acted on at once, even mid cycle).
+ *
+ * The power cycle does not show on CAN: PDU_ChannelStatus keeps reporting the inverter as on (LOAD_INHIBIT_CYCLING),
+ * as it always has, because the VCU reads any PDU_ChannelStatus it gets while driving as "motor controllers off".
+ */
 // TODO: Rename cycleMC to readMCFault
 uint32_t cycleMC(uint32_t event)
 {
-    extern uint8_t resetting;
-    extern uint64_t inverterFaultCode;
+    uint32_t current_state = fsmGetState(&mainFsmHandle);
 
+    if (inverterCyclePhase != INV_CYCLE_IDLE) {
+        // The interrupt does not send another one until the last has finished. Nothing to do if it ever does.
+        return current_state;
+    }
+
+    uint64_t inverterFaultCode = inverterFaultCodeGet();
     uint32_t invRunFault = (uint32_t)(inverterFaultCode & 0xFFFFFFFF);
     uint32_t invPostFault = (uint32_t)(inverterFaultCode >> 32);
 
     DEBUG_PRINT("inverter fault. Post: %lu. Run: %lu\r\n", invPostFault, invRunFault);
-    
+
     if (invPostFault) {
         sendDTC_WARNING_PDU_Inverter_Post_Fault(invPostFault);
     } else if (invRunFault) {
         sendDTC_WARNING_PDU_Inverter_Run_Fault(invRunFault);
     }
 
+    TickType_t waitTicks;
+
     // TODO: remove this temporary fix below
-    uint32_t current_state = fsmGetState(&mainFsmHandle);
     if (current_state == STATE_Motors_On) {
-        INVERTER_DISABLE;
-        vTaskDelay(pdMS_TO_TICKS(50));
-        INVERTER_EN;
-        resetting = 0U;
-        return STATE_Motors_On;
+        inverterCyclePhase = INV_CYCLE_POWER_OFF;
+        loadChannelSetInhibit(INV_Channel, LOAD_INHIBIT_CYCLING, true);
+        waitTicks = pdMS_TO_TICKS(INVERTER_CYCLE_OFF_TIME_MS);
+    } else {
+        // Reported, nothing to power cycle. The interrupt used to stay locked out for good after this.
+        inverterCyclePhase = INV_CYCLE_SETTLING;
+        waitTicks = pdMS_TO_TICKS(INVERTER_CYCLE_MIN_SPACING_MS);
     }
+
+    // Starts the (one shot) timer with this period
+    if (xTimerChangePeriod(inverterCycleTimer, waitTicks, pdMS_TO_TICKS(TIMER_COMMAND_TIMEOUT_MS)) != pdPASS) {
+        ERROR_PRINT("Failed to start inverter cycle timer\n");
+        finishInverterCycle();
+    }
+
     return current_state;
 }
 
+/*********************************************************************************************************************/
+/*---------------------------------------------------State machine---------------------------------------------------*/
+/*********************************************************************************************************************/
 HAL_StatusTypeDef mainControlInit()
 {
     FSM_Init_Struct init;
@@ -91,7 +193,13 @@ HAL_StatusTypeDef mainControlInit()
                                        0,
                                        hvCriticalDelayCallback);
 
-    if (criticalDelayTimer == NULL) {
+    inverterCycleTimer = xTimerCreate("INV_CYCLE",
+                                       pdMS_TO_TICKS(INVERTER_CYCLE_OFF_TIME_MS),
+                                       pdFALSE /* Auto Reload */,
+                                       0,
+                                       inverterCycleTimerCallback);
+
+    if ((criticalDelayTimer == NULL) || (inverterCycleTimer == NULL)) {
         ERROR_PRINT("Failed to create software timer\n");
         return HAL_ERROR;
     }
@@ -108,7 +216,7 @@ HAL_StatusTypeDef mainControlInit()
         return HAL_ERROR;
     }
 
-    if (registerTaskToWatch(MAIN_CONTROL_TASK_ID, 50, true, &mainFsmHandle) != HAL_OK) {
+    if (registerTaskToWatch(MAIN_CONTROL_TASK_ID, MAIN_CONTROL_WATCHDOG_TIMEOUT_MS, true, &mainFsmHandle) != HAL_OK) {
         return HAL_ERROR;
     }
 
@@ -118,6 +226,15 @@ HAL_StatusTypeDef mainControlInit()
 
 void mainControlTask(void *pvParameters)
 {
+    /*
+     * Ask for the boards before anything else. They used to be switched on by the EV_Init transition, but an urgent
+     * event that gets in first (a fatal error in another task while this one is still starting up) takes the state
+     * machine to the critical states, where EV_Init does nothing, and the car then sat there with every board off
+     * and nothing on CAN to say why. These are only requests: the loads come on when the power supervisor releases
+     * the start-up hold (lvMeasure.c), a few hundred milliseconds from now.
+     */
+    turnBoardsOn();
+
     // Pre send EV_INIT to kick off self tests
     startControl();
 
@@ -139,7 +256,7 @@ HAL_StatusTypeDef startControl()
 
 uint32_t startCriticalFailureDelay()
 {
-    if (xTimerStart(criticalDelayTimer, 100) != pdPASS) {
+    if (xTimerStart(criticalDelayTimer, pdMS_TO_TICKS(TIMER_COMMAND_TIMEOUT_MS)) != pdPASS) {
         ERROR_PRINT("Failed to start critical delay timer\n");
         return criticalFailure(EV_CriticalDelayElapsed);
     }
@@ -157,8 +274,9 @@ uint32_t criticalFailureWarning(uint32_t event)
 uint32_t criticalFailure(uint32_t event)
 {
     DEBUG_PRINT("Critical Failure %lu: Boards will remain on\n", event);
-    // Cooling unaffected
     // Motor controller needs to be disabled
+    // Cooling is NOT kept running: cooling.c only runs the pumps and fans in STATE_Motors_On and switches them off
+    // within one cooling period of leaving it (for a critical failure as well)
     return motorsOff(event);
 }
 
@@ -167,7 +285,7 @@ uint32_t runSelfTests(uint32_t event)
     // TODO: Future task for new members
     DEBUG_PRINT("Running self tests\n");
 
-    turnBoardsOn();
+    // The boards were already asked for in mainControlTask()
     return STATE_Boards_On;
 }
 
@@ -178,147 +296,62 @@ uint32_t MainDefaultTransition(uint32_t event)
     return startCriticalFailureDelay();
 }
 
+/*
+ * Everything that is on whenever the car is on. PDU_ChannelStatus is not sent from here: loadChannelsService() sends
+ * it when a load really changes state (within 20 ms), which for the boards is when the start-up hold is released.
+ */
 HAL_StatusTypeDef turnBoardsOn()
 {
     DEBUG_PRINT("Turning boards on\n");
 
     VCU_EN;
     BMU_EN;
-    TRANSPONDER_EN;   // TODO: might be for the transponder (needs to be specced)
+    TRANSPONDER_EN;
     MOTEC_EN;
     DCDC_FANS_EN;
-
-    StatusPowerVCU = StatusPowerVCU_CHANNEL_ON;
-    StatusPowerBMU = StatusPowerBMU_CHANNEL_ON;
-    StatusPowerTransponder = StatusPowerTransponder_CHANNEL_ON;
-    StatusPowerMotec = StatusPowerMotec_CHANNEL_ON;
-
-    if (sendCAN_PDU_ChannelStatus() != HAL_OK) {
-        ERROR_PRINT("Failed to send pdu channel status CAN message\n");
-    }
+    // The lap beacon (LC3) and the radio board (LC4) were not switched on by anything but the CLI. They are wired to
+    // these channels on the 2027 car, so they come on with the boards. Delete these two lines if that is not wanted.
+    LAP_BEACON_EN;
+    RADIO_EN;
 
     return HAL_OK;
 }
 
+// CLI only ("board ALL off"). The car never switches its boards off by itself, apart from the battery cut-off.
 HAL_StatusTypeDef turnBoardsOff()
 {
     DEBUG_PRINT("Turning boards off\n");
+
     VCU_DISABLE;
     BMU_DISABLE;
+    TRANSPONDER_DISABLE;
+    MOTEC_DISABLE;
     DCDC_FANS_DISABLE;
-    StatusPowerVCU = StatusPowerVCU_CHANNEL_OFF;
-    StatusPowerBMU = StatusPowerBMU_CHANNEL_OFF;
+    LAP_BEACON_DISABLE;
+    RADIO_DISABLE;
 
-    if (sendCAN_PDU_ChannelStatus() != HAL_OK) {
-        ERROR_PRINT("Failed to send pdu channel status CAN message\n");
-    }
     return HAL_OK;
-}
-
-// Switch input pin of every load channel (the *_CH aliases are in bsp.h). Indexed by PDU_Channels_t.
-typedef struct {
-    GPIO_TypeDef *port;
-    uint16_t pin;
-} LoadChannelPin_t;
-
-#define LOAD_PIN_OF(ch)     { ch##_GPIO_Port, ch##_Pin }
-#define LOAD_PIN(ch)        LOAD_PIN_OF(ch)     // expands the *_CH alias to its MCU_IN_* name before pasting
-
-static const LoadChannelPin_t LOAD_CHANNEL_PINS[NUM_PDU_CHANNELS] = {
-    [Pump_1_Channel]      = LOAD_PIN(PUMP_1_CH),
-    [Pump_2_Channel]      = LOAD_PIN(PUMP_2_CH),
-    [Radiator_Channel_1]  = LOAD_PIN(RADIATOR_1_CH),
-    [Radiator_Channel_2]  = LOAD_PIN(RADIATOR_2_CH),
-    [DCDC_Fans_Channel]   = LOAD_PIN(DCDC_FANS_CH),
-    [ACC_Fans_Channel_1]  = LOAD_PIN(ACC_FANS_1_CH),
-    [ACC_Fans_Channel_2]  = LOAD_PIN(ACC_FANS_2_CH),
-
-    [VCU_Channel]         = LOAD_PIN(VCU_CH),
-    [BMU_Channel]         = LOAD_PIN(BMU_CH),
-    [INV_Channel]         = LOAD_PIN(INVERTER_CH),
-    [Motec_Channel]       = LOAD_PIN(MOTEC_CH),
-    [ACC_Fans_Channel_3]  = LOAD_PIN(ACC_FANS_3_CH),
-    [Spare_MC6_Channel]   = LOAD_PIN(SPARE_MC6_CH),
-    [Spare_MC7_Channel]   = LOAD_PIN(SPARE_MC7_CH),
-    [Spare_MC8_Channel]   = LOAD_PIN(SPARE_MC8_CH),
-
-    [Brake_Light_Channel] = LOAD_PIN(BRAKE_LIGHT_CH),
-    [Transponder_Channel] = LOAD_PIN(TRANSPONDER_CH),
-    [Lap_Beacon_Channel]  = LOAD_PIN(LAP_BEACON_CH),
-    [Radio_Channel]       = LOAD_PIN(RADIO_CH),
-    [Spare_LC5_Channel]   = LOAD_PIN(SPARE_LC5_CH),
-    [Spare_LC6_Channel]   = LOAD_PIN(SPARE_LC6_CH),
-    [Spare_LC7_Channel]   = LOAD_PIN(SPARE_LC7_CH),
-    [Spare_LC8_Channel]   = LOAD_PIN(SPARE_LC8_CH),
-};
-
-// Update the PDU_ChannelStatus CAN signal of a channel. Returns false if the channel has no status signal
-// (the DBC only has signals for 14 of the 23 channels, the rest are not published yet).
-static bool setChannelStatusSignal(uint8_t channel, uint8_t On)
-{
-    switch (channel)
-    {
-        case Pump_1_Channel:      StatusPowerCoolingPump1 = On ? StatusPowerCoolingPump1_CHANNEL_ON : StatusPowerCoolingPump1_CHANNEL_OFF; return true;
-        case Pump_2_Channel:      StatusPowerCoolingPump2 = On ? StatusPowerCoolingPump2_CHANNEL_ON : StatusPowerCoolingPump2_CHANNEL_OFF; return true;
-        case Radiator_Channel_1:  StatusPowerRadiator1 = On ? StatusPowerRadiator1_CHANNEL_ON : StatusPowerRadiator1_CHANNEL_OFF; return true;
-        case Radiator_Channel_2:  StatusPowerRadiator2 = On ? StatusPowerRadiator2_CHANNEL_ON : StatusPowerRadiator2_CHANNEL_OFF; return true;
-        case ACC_Fans_Channel_1:  StatusPowerAccFan1 = On ? StatusPowerAccFan1_CHANNEL_ON : StatusPowerAccFan1_CHANNEL_OFF; return true;
-        case ACC_Fans_Channel_2:  StatusPowerAccFan2 = On ? StatusPowerAccFan2_CHANNEL_ON : StatusPowerAccFan2_CHANNEL_OFF; return true;
-        case ACC_Fans_Channel_3:  StatusPowerAccFan3 = On ? StatusPowerAccFan3_CHANNEL_ON : StatusPowerAccFan3_CHANNEL_OFF; return true;
-        case VCU_Channel:         StatusPowerVCU = On ? StatusPowerVCU_CHANNEL_ON : StatusPowerVCU_CHANNEL_OFF; return true;
-        case BMU_Channel:         StatusPowerBMU = On ? StatusPowerBMU_CHANNEL_ON : StatusPowerBMU_CHANNEL_OFF; return true;
-        case INV_Channel:         StatusPowerInverter = On ? StatusPowerInverter_CHANNEL_ON : StatusPowerInverter_CHANNEL_OFF; return true;
-        case Motec_Channel:       StatusPowerMotec = On ? StatusPowerMotec_CHANNEL_ON : StatusPowerMotec_CHANNEL_OFF; return true;
-        case Brake_Light_Channel: StatusPowerBrakeLight = On ? StatusPowerBrakeLight_CHANNEL_ON : StatusPowerBrakeLight_CHANNEL_OFF; return true;
-        case Transponder_Channel: StatusPowerTransponder = On ? StatusPowerTransponder_CHANNEL_ON : StatusPowerTransponder_CHANNEL_OFF; return true;
-        case Lap_Beacon_Channel:  StatusPowerLapBeacon = On ? StatusPowerLapBeacon_CHANNEL_ON : StatusPowerLapBeacon_CHANNEL_OFF; return true;
-        default:                  return false;   // DCDC fans, radio and the spares have no CAN status signal yet
-    }
-}
-
-// True if the channel's switch input pin is currently driven high (channel commanded on)
-bool isChannelOn(uint8_t channel)
-{
-    if (channel >= NUM_PDU_CHANNELS)
-    {
-        return false;
-    }
-    return HAL_GPIO_ReadPin(LOAD_CHANNEL_PINS[channel].port, LOAD_CHANNEL_PINS[channel].pin) == GPIO_PIN_SET;
-}
-
-// Turn a load channel on/off by PDU_Channels_t, update its CAN status signal and log which load it was.
-void toggleChannel(uint8_t channel, uint8_t On)
-{
-    if (channel >= NUM_PDU_CHANNELS)
-    {
-        ERROR_PRINT("Error: toggleChannel called with invalid channel %u\r\n", channel);
-        return;
-    }
-
-    HAL_GPIO_WritePin(LOAD_CHANNEL_PINS[channel].port, LOAD_CHANNEL_PINS[channel].pin, On ? GPIO_PIN_SET : GPIO_PIN_RESET);
-
-    bool hasStatusSignal = setChannelStatusSignal(channel, On);
-    if (hasStatusSignal && (sendCAN_PDU_ChannelStatus() != HAL_OK))
-    {
-        ERROR_PRINT("Failed to send pdu channel status CAN message\n");
-    }
-
-    // Report what the IN pin actually reads back, not just what was requested
-    bool pinHigh = isChannelOn(channel);
-    DEBUG_PRINT("%s [%s]: %s (IN pin %s)%s\r\n", channelNames[channel], channelLabels[channel],
-                On ? "ON" : "OFF", pinHigh ? "high" : "low", hasStatusSignal ? "" : ", no CAN status");
 }
 
 uint32_t motorsOn(uint32_t event)
 {
     DEBUG_PRINT("Turning motors on\n");
-    if (fsmGetState(&mainFsmHandle) == STATE_Boards_On) {
-        INVERTER_EN;
+
+    INVERTER_EN;
+
+    // The VCU is waiting for this one message (PDU_ChannelStatus with the inverter on)
+    bool statusSent = loadChannelsPublishStatus();
+
+    if (!loadChannelReportsOn(INV_Channel)) {
+        // Battery cut-off, start-up hold, or a trip that has not been cleared yet. Nothing was sent that says the
+        // inverter is on, so the VCU times out. Switching it off again re-arms it for the next try.
+        ERROR_PRINT("Inverter is being held off (inhibits 0x%02X, cut-off %u)\n",
+                    loadChannelGetInhibits(INV_Channel), loadChannelsGetCutoff() ? 1U : 0U);
+        INVERTER_DISABLE;
+        return STATE_Boards_On;
     }
 
-    StatusPowerInverter = StatusPowerInverter_CHANNEL_ON;
-
-    if (sendCAN_PDU_ChannelStatus() != HAL_OK) {
+    if (!statusSent) {
         ERROR_PRINT("Failed to send pdu channel status CAN message\n");
         return motorsOff(EV_EM_Disable);
     }
@@ -331,9 +364,8 @@ uint32_t motorsOff(uint32_t event)
 
     INVERTER_DISABLE;
 
-    StatusPowerInverter = StatusPowerInverter_CHANNEL_OFF;
-
-    if (sendCAN_PDU_ChannelStatus() != HAL_OK) {
+    if (!loadChannelsPublishStatus()) {
+        // Not lost: loadChannelsService() keeps trying until it has gone out
         ERROR_PRINT("Failed to send pdu channel status CAN message\n");
     }
 
