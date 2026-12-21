@@ -59,7 +59,6 @@ void MX_UART4_Init(void)
   /* USER CODE END UART4_Init 2 */
 
 }
-
 /* USART1 init function */
 
 void MX_USART1_UART_Init(void)

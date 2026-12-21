@@ -89,7 +89,8 @@ Drivers/STM32F7xx_HAL_Driver/Src/stm32f7xx_hal_i2c_ex.c \
 Middlewares/Third_Party/FreeRTOS/Source/tasks.c \
 Src/usart.c \
 Src/tim.c \
-Src/iwdg.c
+Src/iwdg.c \
+Src/i2c.c
 
 LIB_C_SOURCES := $(addprefix $(THIS_MAKEFILE_PATH), $(LIB_C_SOURCES))
 

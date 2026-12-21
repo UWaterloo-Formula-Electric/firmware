@@ -32,11 +32,8 @@ extern "C" {
 /* USER CODE END Includes */
 
 extern TIM_HandleTypeDef htim1;
-
 extern TIM_HandleTypeDef htim3;
-
 extern TIM_HandleTypeDef htim6;
-
 extern TIM_HandleTypeDef htim7;
 
 /* USER CODE BEGIN Private defines */

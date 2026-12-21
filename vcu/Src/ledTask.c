@@ -89,14 +89,14 @@ void ledTask(void *pvParameters)
 
 void selfTestLEDs(void)
 {
-    flashLED(MOT_FAULT_LED_GPIO_Port, MOT_FAULT_LED_Pin);
+    // 2027 VCU: MC/MOT fault LEDs removed from the board
     flashLED(IMD_FAULT_LED_GPIO_Port, IMD_FAULT_LED_Pin);
     flashLED(TC_LED_GPIO_Port, TC_LED_Pin);
     flashLED(HV_LED_GPIO_Port, HV_LED_Pin);
     flashLED(EM_LED_GPIO_Port, EM_LED_Pin);
     flashLED(ENDURANCE_LED_GPIO_Port, ENDURANCE_LED_Pin);
+    flashLED(REGEN_LED_GPIO_Port, REGEN_LED_Pin);
     flashLED(AMS_FAULT_LED_GPIO_Port, AMS_FAULT_LED_Pin);
-    flashLED(MC_FAULT_LED_GPIO_Port, MC_FAULT_LED_Pin);
 }
 
 void flashLED(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin)

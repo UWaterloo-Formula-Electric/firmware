@@ -78,7 +78,7 @@ void HAL_CAN_MspInit(CAN_HandleTypeDef* canHandle)
     PB3     ------> CAN3_RX
     PB4     ------> CAN3_TX
     */
-    GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4;
+    GPIO_InitStruct.Pin = CAN_RX_Pin|CAN_TX_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -117,7 +117,7 @@ void HAL_CAN_MspDeInit(CAN_HandleTypeDef* canHandle)
     PB3     ------> CAN3_RX
     PB4     ------> CAN3_TX
     */
-    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_3|GPIO_PIN_4);
+    HAL_GPIO_DeInit(GPIOB, CAN_RX_Pin|CAN_TX_Pin);
 
     /* CAN3 interrupt Deinit */
     HAL_NVIC_DisableIRQ(CAN3_TX_IRQn);
