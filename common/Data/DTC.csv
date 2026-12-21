@@ -72,3 +72,10 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 71, BMU_Close_To_Edge, BMU, 1, "PDU,DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"BMU close to edge, going hv down"
 72,Brake_Position_FAIL,VCU_F7,1,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,Brake position sensor detected a failure
 73,PDU_Board_Overheat,PDU,4,VCU_BEAGLEBONE,NA,"PDU: Board Temp >= 80C"
+74,PDU_FET_Temp_High,PDU,4,VCU_BEAGLEBONE,NA,"PDU: Load switch FET Temp High"
+75,PDU_FET_Temp_Critical,PDU,2,"VCU_F7,VCU_BEAGLEBONE,DCU",NA,"PDU: Load switch FET Temp Critical"
+76,PDU_Charger_Temp_High,PDU,4,VCU_BEAGLEBONE,NA,"PDU: Charger FET Temp High"
+77,PDU_Charger_Temp_Critical,PDU,2,"VCU_F7,VCU_BEAGLEBONE,DCU",NA,"PDU: Charger FET Temp Critical"
+78,PDU_Pack_Temp_High,PDU,4,VCU_BEAGLEBONE,NA,"PDU: LV pack Temp High"
+79,PDU_Pack_Temp_Critical,PDU,2,"VCU_F7,VCU_BEAGLEBONE,DCU",NA,"PDU: LV pack Temp Critical"
+80,PDU_NTC_Sensor_Fault,PDU,4,VCU_BEAGLEBONE,NA,"PDU: NTC open or short"

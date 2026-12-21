@@ -88,6 +88,12 @@ BO_ 2285112323 PDU_Lipo_Info: 6 PDU
 BO_ 2287930371 PDU_Temperature: 2 PDU
  SG_ PDU_Temp : 0|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
 
+BO_ 2287995907 PDU_Board_Temps: 8 PDU
+ SG_ Temp_NTC_FET_D : 0|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
+ SG_ Temp_NTC_FET_B : 16|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
+ SG_ Temp_NTC_Charger : 32|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
+ SG_ Temp_NTC_Fault_Flags : 48|16@1+ (1,0) [0|65535] "" Vector__XXX
+
 BO_ 2566849012 IMD_Info_General: 7 Vector__XXX
  SG_ IMD_Device_activity : 48|8@1- (1,0) [0|0] ""  BMU
  SG_ IMD_Faults : 32|16@1+ (1,0) [0|0] ""  BMU

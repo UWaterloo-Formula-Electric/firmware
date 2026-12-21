@@ -1,31 +1,41 @@
 #ifndef LV_MEASURE_H
 #define LV_MEASURE_H
 
+#include <stdint.h>
+
 /*
  * !!IMPORTANT!!
  * These are numbered to match which ADC channel they are connected to, don't
  * change the order or add channels unless you know what you're doing!!
  */
 
-/* This is enum is for all the PDU output channels */
-
-/* This enum is for the sense lines on ADC1 */
+/* This enum is for the sense lines on ADC1, in the order of the ADC1 scan ranks */
 typedef enum PDU_ADC1_Channels_t {
-    I_Main_Channel,             // ADC Channel 4
-    V_Main_Channel,             // ADC Channel 5
-    V_Lipo_Channel,             // ADC Channel 6
-    I_DCDC_Channel,             // ADC Channel 7
-    V_DCDC_Channel,             // ADC Channel 14
+    V_Bus_Channel,              // ADC Channel 0
+    V_DCDC_Channel,             // ADC Channel 1
+    V_Lipo_Channel,             // ADC Channel 2
+    I_DCDC_Channel,             // ADC Channel 4
+    I_Lipo_Channel,             // ADC Channel 5
+    IMon_DCDC_Channel,          // ADC Channel 6
+    IMon_Lipo_Channel,          // ADC Channel 7
+    NTC_FET_D_Channel,          // ADC Channel 11
+    NTC_FET_B_Channel,          // ADC Channel 12
+    NTC_Charger_Channel,        // ADC Channel 13
     Lipo_Therm_Channel,         // ADC Channel 15
-    NUM_ADC1_CHANNELS           // Total = 6
+    NUM_ADC1_CHANNELS           // Total = 11
 } PDU_ADC1_Channels_t;
 
 typedef struct {
-    float I_Main_Channel_A;
-    float V_Main_Channel_V;
+    float V_Bus_Channel_V;
+    float V_DCDC_Channel_V;
     float V_Lipo_Channel_V;
     float I_DCDC_Channel_A;
-    float V_DCDC_Channel_V;
+    float I_Lipo_Channel_A;
+    float IMon_DCDC_Channel_A;
+    float IMon_Lipo_Channel_A;
+    float NTC_FET_D_Channel_C;
+    float NTC_FET_B_Channel_C;
+    float NTC_Charger_Channel_C;
     float Lipo_Therm_Channel_C;
 } busMeas_t;
 
@@ -65,6 +75,7 @@ extern const char *diagnosticChannelNames[NUM_ADC1_CHANNELS];
 
 float readCurrent(PDU_ADC1_Channels_t channel);
 float readVoltage(PDU_ADC1_Channels_t channel);
+uint16_t lvGetAdcRaw(PDU_ADC1_Channels_t channel);
 
 void printRawADCVals(void);
 

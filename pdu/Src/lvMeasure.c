@@ -3,7 +3,7 @@
  * @file    lvMeasure.c
  * @author	Jacky Lim
  * @date    Oct 2024
- * @brief   Cycles through all 6 channels on ADC_1, process and report those values
+ * @brief   Cycles through all 11 channels on ADC_1, process and report those values
  *
  ******************************************************************************
  */
@@ -21,6 +21,7 @@
 #include "pdu_can.h"
 #include "pdu_dtc.h"
 #include "watchdog.h"
+#include "tempSensor.h"
 
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
@@ -35,12 +36,17 @@ volatile uint32_t ADC1_Buffer[NUM_ADC1_CHANNELS];
 busMeas_u busResults;
 uint8_t timerInitialized = 0;
 
-const char *diagnosticChannelNames[] = {  
-                                "Bus Current [A]",
+const char *diagnosticChannelNames[] = {
                                 "Bus Voltage [V]",
+                                "DCDC Voltage [V]",
                                 "Lipo Voltage [V]",
                                 "DCDC Current [A]",
-                                "DCDC Voltage [V]",
+                                "Lipo Current [A]",
+                                "DCDC IMON [A]",
+                                "Lipo IMON [A]",
+                                "FET D NTC [C]",
+                                "FET B NTC [C]",
+                                "Charger NTC [C]",
                                 "Lipo Thermistor [C]" };
 
 /*********************************************************************************************************************/
@@ -87,10 +93,15 @@ float readCurrent(PDU_ADC1_Channels_t channel)
     // return (((float)ADC1_Buffer[channel]) / ADC1_TO_AMPS_DIVIDER);
 }
 
-/* For V_Main_Channel, V_Lipo_Channel, V_DCDC_Channel */
+/* For V_Bus_Channel, V_Lipo_Channel, V_DCDC_Channel */
 float readVoltage(PDU_ADC1_Channels_t channel)
 {
     return (ADC1_Buffer[channel] / ADC1_TO_VOLTS_DIVIDER); 
+}
+
+uint16_t lvGetAdcRaw(PDU_ADC1_Channels_t channel)
+{
+    return (uint16_t)ADC1_Buffer[channel];
 }
 
 /* This is primarily used to check whether a channel is blown. Should only be called for channels
@@ -124,20 +135,20 @@ void lvMeasureTask(void *pvParameters)
     while (1)
     {
         /* Read voltage and current in the LV bus */
-        busResults.meas_s.I_Main_Channel_A = readCurrent(I_Main_Channel);
-        CurrentBusLV = busResults.meas_s.I_Main_Channel_A;
+        busResults.meas_s.I_Lipo_Channel_A = readCurrent(I_Lipo_Channel);
+        CurrentBusLV = busResults.meas_s.I_Lipo_Channel_A;
 
-        busResults.meas_s.V_Main_Channel_V = readVoltage(V_Main_Channel);
-        VoltageBusLV = busResults.meas_s.V_Main_Channel_V;
+        busResults.meas_s.V_Bus_Channel_V = readVoltage(V_Bus_Channel);
+        VoltageBusLV = busResults.meas_s.V_Bus_Channel_V;
 
-        PowerBusLV = (uint64_t)(busResults.meas_s.I_Main_Channel_A * busResults.meas_s.V_Main_Channel_V); // Watt
+        PowerBusLV = (uint64_t)(busResults.meas_s.I_Lipo_Channel_A * busResults.meas_s.V_Bus_Channel_V); // Watt
 
         if (sendCAN_LV_Bus_Measurements() != HAL_OK)
         {
             ERROR_PRINT("Failed to send bus measurements on can!\n");
         }
 
-        if (readCurrent(I_Main_Channel) >= LV_MAX_CURRENT_AMPS) {
+        if (readCurrent(I_Lipo_Channel) >= LV_MAX_CURRENT_AMPS) {
             ERROR_PRINT("Error: LV bus current exceeded max value of 30A. Check Fuse!\n");
             // TODO: Should we do anything?
         }
@@ -180,9 +191,11 @@ void canPublishLipoInfo(void)
     /* The DCDC can charge the LIPO. Therefore, to accurately report the current, we need to know charging status.
        TODO: add logic to detect if the LIPO is being charged. For 2025, there is no DCDC so report bus current
     */
-    LIPO_Current = readCurrent(I_Main_Channel);
+    LIPO_Current = readCurrent(I_Lipo_Channel);
     LIPO_Voltage = readVoltage(V_Lipo_Channel);
-    LIPO_Temp = 69.42;       // TODO: should be replaced after knowing the thermistor
+
+    NtcReading_t packNtc;
+    LIPO_Temp = tempSensorGetNtc(BoardNtc_Pack, &packNtc) ? packNtc.tempC : -100.0f;     // -100 C means the sensor is invalid
 
     if (sendCAN_PDU_Lipo_Info() != HAL_OK) {
         ERROR_PRINT("Publish LIPO status failed!\n");
