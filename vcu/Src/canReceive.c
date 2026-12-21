@@ -93,14 +93,17 @@ extern osThreadId driveByWireHandle;
 void CAN_Msg_PDU_ChannelStatus_Callback()
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    
-    if (!motorControllersStatus && StatusPowerInverter == StatusPowerInverter_CHANNEL_ON) {
+    // Go by what the message says about the inverter, not by the fact that a message arrived: a PDU_ChannelStatus
+    // that repeats the same inverter state (another channel changed, or a repeat) must not be taken as "MCs off"
+    bool inverterOn = (StatusPowerInverter == StatusPowerInverter_CHANNEL_ON);
+
+    if (!motorControllersStatus && inverterOn) {
         xTaskNotifyFromISR( driveByWireHandle,
                             (1<<NTFY_MCs_ON),
                             eSetBits,
                             &xHigherPriorityTaskWoken );
         motorControllersStatus = true;
-    } else if (motorControllersStatus) {
+    } else if (motorControllersStatus && !inverterOn) {
         // Only send a notification if MCs turned off if MCs were already ON
         xTaskNotifyFromISR( driveByWireHandle,
                             (1<<NTFY_MCs_OFF),
