@@ -20,6 +20,8 @@
 /*------------------------------------------------------Macros-------------------------------------------------------*/
 /*********************************************************************************************************************/
 #define TEMP_SENSOR_TASK_INTERVAL_MS            100U
+// More than two periods: a pass can send several DTCs, and each one can block for 10 ms when the bus is down
+#define TEMP_SENSOR_WATCHDOG_TIMEOUT_MS         500U
 #define TEMP_SENSOR_CAN_PUBLISH_INTERVAL_MS     5000U
 #define TEMP_SENSOR_WARNING_DTC_PERIOD_MS       60000U
 #define TEMP_SENSOR_INIT_RETRY_INTERVAL_MS      5000U
@@ -35,9 +37,27 @@
 #define NTC_FET_B_ENABLED                       1
 #define NTC_CHARGER_ENABLED                     1
 #define NTC_PACK_ENABLED                        1
+// The pack thermistor plugs into J3 pins 19/20. What happens while it gives no reading (unplugged, open, shorted):
+//   1  the board runs on WITHOUT pack temperature protection and says so: PDU_NTC_Sensor_Fault DTC, the pack bit in
+//      Temp_NTC_Fault_Flags, LIPO_Temp = -100 and a line on the UART. A thermistor that has read open ever since
+//      boot is called "not detected" in the log and in the temps command, anything else "open" or "short".
+//   0  the thermistor is required: the pack is also taken off the bus, exactly as if it were too hot or too cold
+//      (powerSupervisor.c). On the LiPo alone that switches the car off, and it stays off until the thermistor
+//      reads again, so only use this once the thermistor has been proven on the car.
+#define NTC_PACK_OPTIONAL                       1
+
+// A pack reading below freezing is only believed if the board is not far warmer. The pack input is pulled up, so
+// an unplugged or broken thermistor reads as "very cold", and the leakage of the input clamp (D902, a Schottky pair,
+// worse when hot) can keep that reading under NTC_OPEN_COUNTS, where it would pass for a real temperature and trip
+// the low temperature limit. By estimate (the clamp leaks about 0.5 uA at 25 C, doubling every 10 C or so, through
+// R907 + R908 = 20 k) such a reading comes out some 90 C under the board, which a real pack never is. Worth one
+// bench check: unplug the thermistor on a hot board and look at what the temps command shows.
+#define NTC_PACK_COLD_CHECK_BELOW_C             0.0f
+#define NTC_PACK_MAX_BELOW_BOARD_C              50.0f
 
 #define NTC_HYSTERESIS_C                        3.0f
 #define NTC_FAULT_DEBOUNCE_CYCLES               5U
+#define NTC_ADC_INVALID_CYCLES                  10U     // no ADC data for this long: the readings are marked invalid
 #define NTC_CRITICAL_DTC_PERIOD_MS              1000U
 
 #define NTC_FET_WARN_C                          85.0f
@@ -45,7 +65,7 @@
 #define NTC_CHARGER_WARN_C                      85.0f
 #define NTC_CHARGER_CRITICAL_C                  105.0f
 #define NTC_PACK_WARN_C                         50.0f
-#define NTC_PACK_CRITICAL_C                     60.0f
+#define NTC_PACK_CRITICAL_C                     60.0f   // same as PS_PACK_OVERTEMP_C in powerSupervisor.h
 
 /* P3T1755DP/Q900Z I2C definitions (A2=0, A1=0, A0=0 -> 7-bit address 0x48) */
 #define P3T1755_I2C_ADDR_7BIT                   0x48U
@@ -99,6 +119,7 @@ typedef struct {
     NtcStatus_t status;         // status of the latest sample
     bool valid;                 // filtered temperature is usable
     bool enabled;               // false if the thermistor is not mounted
+    bool notFitted;             // optional thermistor that has read open ever since boot (most likely unplugged)
 } NtcReading_t;
 
 bool tempSensorGetNtc(BoardNtc_t ntc, NtcReading_t *out);
