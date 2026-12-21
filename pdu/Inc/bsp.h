@@ -77,51 +77,51 @@
 #define LOAD_ON(ch)                 LOAD_CH_WRITE(ch, GPIO_PIN_SET)
 #define LOAD_OFF(ch)                LOAD_CH_WRITE(ch, GPIO_PIN_RESET)
 
-#define PUMP_1_EN               LOAD_ON(PUMP_1_CH)
+#define PUMP_1_EN               LOAD_ON(PUMP_1_CH)         // enabled in cooling.c coolingOn()
 #define PUMP_1_DISABLE          LOAD_OFF(PUMP_1_CH)
-#define PUMP_2_EN               LOAD_ON(PUMP_2_CH)
+#define PUMP_2_EN               LOAD_ON(PUMP_2_CH)         // enabled in cooling.c coolingOn()
 #define PUMP_2_DISABLE          LOAD_OFF(PUMP_2_CH)
-#define RADIATOR_1_EN           LOAD_ON(RADIATOR_1_CH)
+#define RADIATOR_1_EN           LOAD_ON(RADIATOR_1_CH)     // enabled in cooling.c coolingOn()
 #define RADIATOR_1_DISABLE      LOAD_OFF(RADIATOR_1_CH)
-#define RADIATOR_2_EN           LOAD_ON(RADIATOR_2_CH)
+#define RADIATOR_2_EN           LOAD_ON(RADIATOR_2_CH)     // enabled in cooling.c coolingOn()
 #define RADIATOR_2_DISABLE      LOAD_OFF(RADIATOR_2_CH)
-#define DCDC_FANS_EN            LOAD_ON(DCDC_FANS_CH)
+#define DCDC_FANS_EN            LOAD_ON(DCDC_FANS_CH)      // TODO: not enabled by firmware, needs assigning
 #define DCDC_FANS_DISABLE       LOAD_OFF(DCDC_FANS_CH)
-#define ACC_FANS_1_EN           LOAD_ON(ACC_FANS_1_CH)
+#define ACC_FANS_1_EN           LOAD_ON(ACC_FANS_1_CH)     // enabled in cooling.c coolingOn()
 #define ACC_FANS_1_DISABLE      LOAD_OFF(ACC_FANS_1_CH)
-#define ACC_FANS_2_EN           LOAD_ON(ACC_FANS_2_CH)
+#define ACC_FANS_2_EN           LOAD_ON(ACC_FANS_2_CH)     // enabled in cooling.c coolingOn()
 #define ACC_FANS_2_DISABLE      LOAD_OFF(ACC_FANS_2_CH)
-#define ACC_FANS_3_EN           LOAD_ON(ACC_FANS_3_CH)
+#define ACC_FANS_3_EN           LOAD_ON(ACC_FANS_3_CH)     // enabled in cooling.c coolingOn()
 #define ACC_FANS_3_DISABLE      LOAD_OFF(ACC_FANS_3_CH)
-#define VCU_EN                  LOAD_ON(VCU_CH)
+#define VCU_EN                  LOAD_ON(VCU_CH)            // enabled in controlStateMachine.c turnBoardsOn()
 #define VCU_DISABLE             LOAD_OFF(VCU_CH)
-#define BMU_EN                  LOAD_ON(BMU_CH)
+#define BMU_EN                  LOAD_ON(BMU_CH)            // enabled in controlStateMachine.c turnBoardsOn()
 #define BMU_DISABLE             LOAD_OFF(BMU_CH)
-#define INVERTER_EN             LOAD_ON(INVERTER_CH)
+#define INVERTER_EN             LOAD_ON(INVERTER_CH)       // enabled in controlStateMachine.c motorsOn()
 #define INVERTER_DISABLE        LOAD_OFF(INVERTER_CH)
-#define MOTEC_EN                LOAD_ON(MOTEC_CH)
+#define MOTEC_EN                LOAD_ON(MOTEC_CH)          // enabled in controlStateMachine.c turnBoardsOn()
 #define MOTEC_DISABLE           LOAD_OFF(MOTEC_CH)
-#define BRAKE_LIGHT_ENABLE      LOAD_ON(BRAKE_LIGHT_CH)
+#define BRAKE_LIGHT_ENABLE      LOAD_ON(BRAKE_LIGHT_CH)    // enabled in brakeLight.c on brake pressure
 #define BRAKE_LIGHT_DISABLE     LOAD_OFF(BRAKE_LIGHT_CH)
-#define TRANSPONDER_EN          LOAD_ON(TRANSPONDER_CH)
+#define TRANSPONDER_EN          LOAD_ON(TRANSPONDER_CH)    // enabled in controlStateMachine.c turnBoardsOn()
 #define TRANSPONDER_DISABLE     LOAD_OFF(TRANSPONDER_CH)
-#define LAP_BEACON_EN           LOAD_ON(LAP_BEACON_CH)
+#define LAP_BEACON_EN           LOAD_ON(LAP_BEACON_CH)     // TODO: not enabled by firmware (CLI only), needs assigning
 #define LAP_BEACON_DISABLE      LOAD_OFF(LAP_BEACON_CH)
-#define RADIO_EN                LOAD_ON(RADIO_CH)
+#define RADIO_EN                LOAD_ON(RADIO_CH)          // TODO: not enabled by firmware, needs assigning
 #define RADIO_DISABLE           LOAD_OFF(RADIO_CH)
-#define SPARE_MC6_EN            LOAD_ON(SPARE_MC6_CH)
+#define SPARE_MC6_EN            LOAD_ON(SPARE_MC6_CH)      // spare, not used by firmware
 #define SPARE_MC6_DISABLE       LOAD_OFF(SPARE_MC6_CH)
-#define SPARE_MC7_EN            LOAD_ON(SPARE_MC7_CH)
+#define SPARE_MC7_EN            LOAD_ON(SPARE_MC7_CH)      // spare, not used by firmware
 #define SPARE_MC7_DISABLE       LOAD_OFF(SPARE_MC7_CH)
-#define SPARE_MC8_EN            LOAD_ON(SPARE_MC8_CH)
+#define SPARE_MC8_EN            LOAD_ON(SPARE_MC8_CH)      // spare, not used by firmware
 #define SPARE_MC8_DISABLE       LOAD_OFF(SPARE_MC8_CH)
-#define SPARE_LC5_EN            LOAD_ON(SPARE_LC5_CH)
+#define SPARE_LC5_EN            LOAD_ON(SPARE_LC5_CH)      // spare, not used by firmware
 #define SPARE_LC5_DISABLE       LOAD_OFF(SPARE_LC5_CH)
-#define SPARE_LC6_EN            LOAD_ON(SPARE_LC6_CH)
+#define SPARE_LC6_EN            LOAD_ON(SPARE_LC6_CH)      // spare, not used by firmware
 #define SPARE_LC6_DISABLE       LOAD_OFF(SPARE_LC6_CH)
-#define SPARE_LC7_EN            LOAD_ON(SPARE_LC7_CH)
+#define SPARE_LC7_EN            LOAD_ON(SPARE_LC7_CH)      // spare, not used by firmware
 #define SPARE_LC7_DISABLE       LOAD_OFF(SPARE_LC7_CH)
-#define SPARE_LC8_EN            LOAD_ON(SPARE_LC8_CH)
+#define SPARE_LC8_EN            LOAD_ON(SPARE_LC8_CH)      // spare, not used by firmware
 #define SPARE_LC8_DISABLE       LOAD_OFF(SPARE_LC8_CH)
 
 // charge stat (2), temp alert

@@ -88,9 +88,7 @@ void printRawADCVals(void) {
 /* For I_MAIN and I_DCDC */
 float readCurrent(PDU_ADC1_Channels_t channel)
 {
-    // TODO: the circuit is being replaced for rev 2. Fix till when rev 2 is done.
-    return (((float)ADC1_Buffer[channel] - 2242.0) / ADC1_TO_AMPS_DIVIDER);
-    // return (((float)ADC1_Buffer[channel]) / ADC1_TO_AMPS_DIVIDER);
+    return (((float)ADC1_Buffer[channel] - ADC1_CURRENT_ZERO_COUNTS) / ADC1_TO_AMPS_DIVIDER);
 }
 
 /* For V_Bus_Channel, V_Lipo_Channel, V_DCDC_Channel */
@@ -102,14 +100,6 @@ float readVoltage(PDU_ADC1_Channels_t channel)
 uint16_t lvGetAdcRaw(PDU_ADC1_Channels_t channel)
 {
     return (uint16_t)ADC1_Buffer[channel];
-}
-
-/* This is primarily used to check whether a channel is blown. Should only be called for channels
-   that are activated. Should be moved to loadSensor.c */
-bool checkBlownFuse(float channelCurrent)
-{
-    // TODO: verify behavior when the e-fuse is triggered
-    return channelCurrent <= FUSE_BLOWN_MIN_CURRENT_AMPS;
 }
 
 /*********************************************************************************************************************/
@@ -136,20 +126,22 @@ void lvMeasureTask(void *pvParameters)
     {
         /* Read voltage and current in the LV bus */
         busResults.meas_s.I_Lipo_Channel_A = readCurrent(I_Lipo_Channel);
-        CurrentBusLV = busResults.meas_s.I_Lipo_Channel_A;
+        busResults.meas_s.I_DCDC_Channel_A = readCurrent(I_DCDC_Channel);
+        busResults.meas_s.I_Main_A = busResults.meas_s.I_Lipo_Channel_A + busResults.meas_s.I_DCDC_Channel_A;
+        CurrentBusLV = busResults.meas_s.I_Main_A;
 
         busResults.meas_s.V_Bus_Channel_V = readVoltage(V_Bus_Channel);
         VoltageBusLV = busResults.meas_s.V_Bus_Channel_V;
 
-        PowerBusLV = (uint64_t)(busResults.meas_s.I_Lipo_Channel_A * busResults.meas_s.V_Bus_Channel_V); // Watt
+        PowerBusLV = (uint64_t)(busResults.meas_s.I_Main_A * busResults.meas_s.V_Bus_Channel_V); // Watt
 
         if (sendCAN_LV_Bus_Measurements() != HAL_OK)
         {
             ERROR_PRINT("Failed to send bus measurements on can!\n");
         }
 
-        if (readCurrent(I_Lipo_Channel) >= LV_MAX_CURRENT_AMPS) {
-            ERROR_PRINT("Error: LV bus current exceeded max value of 30A. Check Fuse!\n");
+        if (busResults.meas_s.I_Lipo_Channel_A >= LIPO_MAX_CURRENT_AMPS) {
+            ERROR_PRINT("Error: LiPo path current %.1fA is near the 10A fuse. Check Fuse!\n", busResults.meas_s.I_Lipo_Channel_A);
             // TODO: Should we do anything?
         }
 
@@ -188,9 +180,7 @@ void canPublishDCDCInfo(void)
 
 void canPublishLipoInfo(void)
 {
-    /* The DCDC can charge the LIPO. Therefore, to accurately report the current, we need to know charging status.
-       TODO: add logic to detect if the LIPO is being charged. For 2025, there is no DCDC so report bus current
-    */
+    /* Current through the LiPo power path only. TODO: add logic to detect if the LIPO is being charged */
     LIPO_Current = readCurrent(I_Lipo_Channel);
     LIPO_Voltage = readVoltage(V_Lipo_Channel);
 

@@ -186,6 +186,7 @@ HAL_StatusTypeDef turnBoardsOn()
     BMU_EN;
     TRANSPONDER_EN;   // TODO: might be for the transponder (needs to be specced)
     MOTEC_EN;
+    DCDC_FANS_EN;
 
     StatusPowerVCU = StatusPowerVCU_CHANNEL_ON;
     StatusPowerBMU = StatusPowerBMU_CHANNEL_ON;
@@ -204,7 +205,7 @@ HAL_StatusTypeDef turnBoardsOff()
     DEBUG_PRINT("Turning boards off\n");
     VCU_DISABLE;
     BMU_DISABLE;
-
+    DCDC_FANS_DISABLE;
     StatusPowerVCU = StatusPowerVCU_CHANNEL_OFF;
     StatusPowerBMU = StatusPowerBMU_CHANNEL_OFF;
 

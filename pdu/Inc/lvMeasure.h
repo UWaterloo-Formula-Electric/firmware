@@ -37,6 +37,7 @@ typedef struct {
     float NTC_FET_B_Channel_C;
     float NTC_Charger_Channel_C;
     float Lipo_Therm_Channel_C;
+    float I_Main_A;             // total LV bus current, sum of both power paths
 } busMeas_t;
 
 // This union allows us to print out the data easily
@@ -56,20 +57,18 @@ extern const char *diagnosticChannelNames[NUM_ADC1_CHANNELS];
 #define PDU_PUBLISH_PERIOD_MS 1000
 
 // Low voltage Cuttoff
-#define LOW_VOLTAGE_LIMIT_VOLTS 10.0f
+#define LOW_VOLTAGE_LIMIT_VOLTS //Not sure if needed tbh
 
-// Max LV Bus current
-#define LV_MAX_CURRENT_AMPS 30.0f           // Fuse is set 30A
-
-// TODO: We should verify that no channels draw less this when it is on
-#define FUSE_BLOWN_MIN_CURRENT_AMPS 0.02
+// LiPo path current warning, F401 on LIPO_IN is 10A, so at 8A, we are at 80% of the max current, can probably warn.
+#define LIPO_MAX_CURRENT_AMPS 8.0f
 
 // TODO: verify this. What's the current draw at LV?
 #define MIN_BUS_CURRENT 1.0f
 
 // Todo: verify these values from the schematic
-#define ADC1_TO_VOLTS_DIVIDER   257.1084024         // 1 / ((3.3/4096.0) / (0.207143))
-#define ADC1_TO_AMPS_DIVIDER    49.64848485         // 1 / ((3.3/4096.0)/ (0.0002 * 200)) // TODO: will be changed in REV2
+#define ADC1_TO_VOLTS_DIVIDER   100.9103             // 1 / ((3.3/4096.0) / (10/(113+10)))  2027 divider 113k/10k
+#define ADC1_TO_AMPS_DIVIDER    31.0303             // 1 / ((3.3/4096.0) / (0.0005 * 50))  2027 INA190A2 gain 50 on 500uOhm shunt
+#define ADC1_CURRENT_ZERO_COUNTS 0.0f               // INA190 REF is GND so zero current reads about 0. TODO: measure on the 2027 board
 
  // #define MOCK_ADC_READINGS
 
