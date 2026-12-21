@@ -27,7 +27,7 @@
 static void setReadingState(float tempC, bool valid);
 static void tempSensorRecoverI2C(void);
 static void handleOverTempWarning(float tempC, TickType_t now);
-static void processNtcs(TickType_t now);
+static bool processNtcs(TickType_t now);
 
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
@@ -55,6 +55,7 @@ typedef struct {
     float warnC;
     float criticalC;
     bool enabled;
+    bool optional;      // the board may run without it, see NTC_PACK_OPTIONAL
 } BoardNtcCfg_t;
 
 typedef struct {
@@ -63,16 +64,20 @@ typedef struct {
     bool warnActive;
     bool criticalActive;
     bool faultActive;
+    bool everValid;         // has given a valid reading since boot
     uint8_t faultCycles;
     TickType_t lastCriticalTick;
 } BoardNtcState_t;
 
-// TODO: pack thermistor R0 and B are placeholders until the pack is chosen
+// On the board: Murata NCU18XH103F60RB (10 k, B25/85 3434 K), 10 k pull-ups to VREF+.
+// Pack thermistor (J3 pins 19/20, R907 10 k 0.1 % pull-up): TDK B57861S0103F040 (10 k 1 %, R/T curve 8016, B25/100
+// 3988 K), converted with TDK's R/T table. The pack temperature protection in powerSupervisor.c uses this reading, so
+// a different thermistor on the pack needs its own values here.
 static const BoardNtcCfg_t BOARD_NTC_CFG[NUM_BOARD_NTCS] = {
-    [BoardNtc_FET_D]   = {"fet_d",   NTC_FET_D_Channel,   {10000.0f, 10000.0f, 3434.0f}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_D_ENABLED},
-    [BoardNtc_FET_B]   = {"fet_b",   NTC_FET_B_Channel,   {10000.0f, 10000.0f, 3434.0f}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_B_ENABLED},
-    [BoardNtc_Charger] = {"charger", NTC_Charger_Channel, {10000.0f, 10000.0f, 3434.0f}, NTC_CHARGER_WARN_C, NTC_CHARGER_CRITICAL_C, NTC_CHARGER_ENABLED},
-    [BoardNtc_Pack]    = {"pack",    Lipo_Therm_Channel,  {10000.0f, 10000.0f, 3435.0f}, NTC_PACK_WARN_C,    NTC_PACK_CRITICAL_C, NTC_PACK_ENABLED},
+    [BoardNtc_FET_D]   = {"fet_d",   NTC_FET_D_Channel,   {10000.0f, 10000.0f, 3434.0f, NULL}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_D_ENABLED, false},
+    [BoardNtc_FET_B]   = {"fet_b",   NTC_FET_B_Channel,   {10000.0f, 10000.0f, 3434.0f, NULL}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_B_ENABLED, false},
+    [BoardNtc_Charger] = {"charger", NTC_Charger_Channel, {10000.0f, 10000.0f, 3434.0f, NULL}, NTC_CHARGER_WARN_C, NTC_CHARGER_CRITICAL_C, NTC_CHARGER_ENABLED, false},
+    [BoardNtc_Pack]    = {"pack",    Lipo_Therm_Channel,  {10000.0f, 10000.0f, 3988.0f, &NTC_RT_TDK_8016}, NTC_PACK_WARN_C, NTC_PACK_CRITICAL_C, NTC_PACK_ENABLED, NTC_PACK_OPTIONAL},
 };
 
 static BoardNtcState_t ntcState[NUM_BOARD_NTCS];
@@ -115,9 +120,16 @@ static void setReadingState(float tempC, bool valid)
 
 static void tempSensorRecoverI2C(void)
 {
-    // Reset STM32 I2C1 peripheral to clear HAL_BUSY / bus-lockup states and force re-init
-    HAL_I2C_DeInit(&hi2c1);
-    MX_I2C1_Init();
+    // Reset STM32 I2C1 peripheral to clear HAL_BUSY / bus-lockup states and force re-init.
+    // Same steps as MX_I2C1_Init() (hi2c1.Init still holds its settings), but without its Error_Handler() calls:
+    // a temperature sensor must never be able to put the PDU into its critical failure state.
+    (void)HAL_I2C_DeInit(&hi2c1);
+    if ((HAL_I2C_Init(&hi2c1) != HAL_OK) ||
+        (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK) ||
+        (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK))
+    {
+        ERROR_PRINT("I2C1 re-init failed\n");   // tried again with the next recovery
+    }
     sensorInitialized = false;
     setReadingState(0.0f, false);
 }
@@ -317,7 +329,7 @@ static void sendNtcCriticalDtc(BoardNtc_t ntc)
         case BoardNtc_FET_D:
         case BoardNtc_FET_B:    sendDTC_CRITICAL_PDU_FET_Temp_Critical(); break;
         case BoardNtc_Charger:  sendDTC_CRITICAL_PDU_Charger_Temp_Critical(); break;
-        case BoardNtc_Pack:     sendDTC_CRITICAL_PDU_Pack_Temp_Critical(); break;
+        case BoardNtc_Pack:     sendDTC_CRITICAL_PDU_Pack_Temp_Critical(PS_PACK_TEMP_HOT); break;
         default: break;
     }
 }
@@ -358,8 +370,62 @@ static void checkNtcLimits(BoardNtc_t ntc, float tempC, TickType_t now)
     }
 }
 
-static void processNtcs(TickType_t now)
+/*
+ * Is a pack reading of tempC believable? Only readings below freezing are questioned, see NTC_PACK_COLD_CHECK_BELOW_C.
+ * The reference is the coldest valid sensor on the board: the three board thermistors (already updated in this pass,
+ * the pack is the last entry) and the P3T1755. With no reference at all a cold reading cannot be confirmed.
+ */
+static bool packReadingPlausible(float tempC)
 {
+    bool haveBoard = false;
+    float boardMinC = 0.0f;
+    for (uint8_t i = 0U; i < BoardNtc_Pack; i++)
+    {
+        const NtcReading_t *reading = &ntcState[i].reading;
+        if (reading->enabled && reading->valid && (!haveBoard || (reading->tempC < boardMinC)))
+        {
+            boardMinC = reading->tempC;
+            haveBoard = true;
+        }
+    }
+
+    float boardC = 0.0f;
+    if (tempSensorGetReading(&boardC) && (!haveBoard || (boardC < boardMinC)))
+    {
+        boardMinC = boardC;
+        haveBoard = true;
+    }
+
+    return ntcColdReadingPlausible(tempC, NTC_PACK_COLD_CHECK_BELOW_C, haveBoard, boardMinC, NTC_PACK_MAX_BELOW_BOARD_C);
+}
+
+// Returns false while there is no ADC data to work with (the readings are then left alone, or marked invalid)
+static bool processNtcs(TickType_t now)
+{
+    static uint8_t adcInvalidCycles = 0U;
+
+    // ADC1 is run by lvMeasure.c. While it has no fresh data (start-up, or it is being restarted) the counts are
+    // old: no decisions on them, and after a second the temperatures are no longer offered as valid.
+    if (!lvAdcDataValid())
+    {
+        if (adcInvalidCycles < NTC_ADC_INVALID_CYCLES)
+        {
+            adcInvalidCycles++;
+        }
+        else
+        {
+            for (uint8_t i = 0U; i < NUM_BOARD_NTCS; i++)
+            {
+                taskENTER_CRITICAL();
+                ntcState[i].reading.valid = false;
+                taskEXIT_CRITICAL();
+                ntcFilterReset(&ntcState[i].filter);
+            }
+        }
+        return false;
+    }
+    adcInvalidCycles = 0U;
+
     for (uint8_t i = 0U; i < NUM_BOARD_NTCS; i++)
     {
         BoardNtcState_t *state = &ntcState[i];
@@ -381,28 +447,45 @@ static void processNtcs(TickType_t now)
         {
             status = ntcCountsToTemp(&cfg->cfg, raw, &tempC);
         }
+        if ((status == NTC_OK) && (i == (uint8_t)BoardNtc_Pack) && !packReadingPlausible(tempC))
+        {
+            status = NTC_OPEN;      // an open input with some leakage on it, not a pack that cold
+        }
 
         if (status == NTC_OK)
         {
             float filteredC = ntcFilterUpdate(&state->filter, tempC);
             state->faultCycles = 0U;
             state->faultActive = false;
+            state->everValid = true;
             checkNtcLimits((BoardNtc_t)i, filteredC, now);
 
             taskENTER_CRITICAL();
             state->reading.tempC = filteredC;
             state->reading.valid = true;
+            state->reading.notFitted = false;
             taskEXIT_CRITICAL();
         }
         else
         {
+            // An optional thermistor that has never given a reading is most likely not plugged in. It is reported
+            // like any other sensor fault (its protection is missing), only the wording says what to look for.
+            bool notFitted = cfg->optional && (status == NTC_OPEN) && !state->everValid;
+
             if (state->faultCycles < NTC_FAULT_DEBOUNCE_CYCLES)
             {
                 state->faultCycles++;
             }
             if ((state->faultCycles >= NTC_FAULT_DEBOUNCE_CYCLES) && !state->faultActive)
             {
-                ERROR_PRINT("%s NTC %s\n", cfg->label, (status == NTC_OPEN) ? "open" : "short");
+                if (notFitted)
+                {
+                    ERROR_PRINT("%s thermistor not detected (open since boot): its limits are NOT checked\n", cfg->label);
+                }
+                else
+                {
+                    ERROR_PRINT("%s NTC %s\n", cfg->label, (status == NTC_OPEN) ? "open" : "short");
+                }
                 sendDTC_WARNING_PDU_NTC_Sensor_Fault();
                 state->faultActive = true;
                 ntcFilterReset(&state->filter);
@@ -413,6 +496,10 @@ static void processNtcs(TickType_t now)
                 state->reading.valid = false;
                 taskEXIT_CRITICAL();
             }
+
+            taskENTER_CRITICAL();
+            state->reading.notFitted = notFitted;
+            taskEXIT_CRITICAL();
         }
 
         taskENTER_CRITICAL();
@@ -422,6 +509,7 @@ static void processNtcs(TickType_t now)
         state->reading.status = status;
         taskEXIT_CRITICAL();
     }
+    return true;
 }
 
 bool tempSensorGetNtc(BoardNtc_t ntc, NtcReading_t *out)
@@ -458,6 +546,7 @@ static void publishNtcTemps(void)
             }
         }
     }
+    // The pack temperature itself goes out in PDU_Lipo_Info (LIPO_Temp, lvMeasure.c)
     if (!tempSensorGetNtc(BoardNtc_Pack, &reading) && reading.enabled)
     {
         faultFlags |= (uint16_t)(1U << BoardNtc_Pack);
@@ -481,8 +570,7 @@ void tempSensorTask(void *pvParameters)
 {
     (void)pvParameters;
 
-    // Watchdog requires a check-in within 2x the task period (200 ms); short I2C timeouts keep us well under this limit
-    if (registerTaskToWatch(TEMP_SENSOR_TASK_ID, 2U * pdMS_TO_TICKS(TEMP_SENSOR_TASK_INTERVAL_MS), false, NULL) != HAL_OK)
+    if (registerTaskToWatch(TEMP_SENSOR_TASK_ID, pdMS_TO_TICKS(TEMP_SENSOR_WATCHDOG_TIMEOUT_MS), false, NULL) != HAL_OK)
     {
         ERROR_PRINT("Failed to register temp sensor task with watchdog!\n");
         Error_Handler();
@@ -492,9 +580,11 @@ void tempSensorTask(void *pvParameters)
     // Back-dated by one retry interval so the first init attempt happens on the first loop pass
     TickType_t lastInitRetryTick = xLastWakeTime - pdMS_TO_TICKS(TEMP_SENSOR_INIT_RETRY_INTERVAL_MS);
     TickType_t lastPublishTick = xLastWakeTime;
+    TickType_t lastNtcPublishTick = xLastWakeTime;
     TickType_t lastI2cErrorLogTick = xLastWakeTime;
     bool hasLoggedI2cError = false;
     bool hasPublished = false;
+    bool hasPublishedNtcs = false;
     uint8_t consecutiveReadErrors = 0U;
 
     while (1)
@@ -550,7 +640,7 @@ void tempSensorTask(void *pvParameters)
             }
         }
 
-        processNtcs(now);
+        bool ntcsProcessed = processNtcs(now);
 
         // Publish immediately on the first valid sample, then every 5000 ms to match PDU diagnostic publish cadence
         float publishTempC = 0.0f;
@@ -564,6 +654,14 @@ void tempSensorTask(void *pvParameters)
             }
             hasPublished = true;
             lastPublishTick = now;
+        }
+
+        // The thermistors do not depend on the I2C sensor: same cadence, on their own timer
+        if ((!hasPublishedNtcs && ntcsProcessed) ||
+            ((now - lastNtcPublishTick) >= pdMS_TO_TICKS(TEMP_SENSOR_CAN_PUBLISH_INTERVAL_MS)))
+        {
+            hasPublishedNtcs = true;
+            lastNtcPublishTick = now;
             publishNtcTemps();
         }
 
