@@ -177,41 +177,8 @@ static float lowPass(float previous, float sample)
 /*********************************************************************************************************************/
 /*-------------------------------------------------------ADC1--------------------------------------------------------*/
 /*********************************************************************************************************************/
-static HAL_StatusTypeDef adc1Configure(void)
+static void readVrefintCal(void)
 {
-    // Same order as PDU_ADC1_Channels_t, VREFINT last
-    static const uint32_t SCAN_CHANNELS[ADC1_NUM_CONVERSIONS] = {
-        ADC_CHANNEL_0, ADC_CHANNEL_1, ADC_CHANNEL_2, ADC_CHANNEL_4, ADC_CHANNEL_5, ADC_CHANNEL_6, ADC_CHANNEL_7,
-        ADC_CHANNEL_11, ADC_CHANNEL_12, ADC_CHANNEL_13, ADC_CHANNEL_15, ADC_CHANNEL_VREFINT
-    };
-
-    // HAL_ADC_Init() on a handle that is already initialised only rewrites the mode bits and the scan length
-    ADC1_HANDLE.Init.ScanConvMode = ADC_SCAN_ENABLE;
-    ADC1_HANDLE.Init.ContinuousConvMode = ENABLE;
-    ADC1_HANDLE.Init.DiscontinuousConvMode = DISABLE;
-    ADC1_HANDLE.Init.ExternalTrigConv = ADC_SOFTWARE_START;
-    ADC1_HANDLE.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-    ADC1_HANDLE.Init.NbrOfConversion = ADC1_NUM_CONVERSIONS;
-    ADC1_HANDLE.Init.DMAContinuousRequests = ENABLE;
-    ADC1_HANDLE.Init.EOCSelection = ADC_EOC_SEQ_CONV;
-    if (HAL_ADC_Init(&ADC1_HANDLE) != HAL_OK)
-    {
-        return HAL_ERROR;
-    }
-
-    for (uint32_t i = 0U; i < ADC1_NUM_CONVERSIONS; i++)
-    {
-        ADC_ChannelConfTypeDef channelConfig = {0};
-
-        channelConfig.Channel = SCAN_CHANNELS[i];
-        channelConfig.Rank = i + 1U;
-        channelConfig.SamplingTime = ADC_SAMPLETIME_480CYCLES;
-        if (HAL_ADC_ConfigChannel(&ADC1_HANDLE, &channelConfig) != HAL_OK)     // also switches VREFINT on
-        {
-            return HAL_ERROR;
-        }
-    }
-
     // Factory measurement of VREFINT at VREF+ = 3.3 V
     uint16_t cal = *VREFINT_CAL_ADDR_CMSIS;
     if ((cal >= VREFINT_CAL_MIN) && (cal <= VREFINT_CAL_MAX))
@@ -223,7 +190,6 @@ static HAL_StatusTypeDef adc1Configure(void)
         ERROR_PRINT("VREFINT calibration value %u is not plausible, using %u\n", cal, VREFINT_CAL_TYPICAL);
         vrefintCal = VREFINT_CAL_TYPICAL;
     }
-    return HAL_OK;
 }
 
 /* Restarts ADC1 if it has overrun or stopped. Returns true when the buffer holds fresh data. */
@@ -412,7 +378,7 @@ void lvStartupBackupRelease(void)
     for (uint32_t i = 0U; i < NUM_PDU_CHANNELS; i++)
     {
         loadChannelsService();
-        vTaskDelay(pdMS_TO_TICKS(LOAD_TURN_ON_SPACING_MS + 1U));
+        vTaskDelay(pdMS_TO_TICKS(LV_MEASURE_PERIOD_MS));
     }
 }
 
@@ -663,12 +629,10 @@ void lvMeasureTask(void *pvParameters)
     psInit(&psState);
     memset(&filt, 0, sizeof(filt));
 
-    // Not fatal if either fails: the loop below keeps trying to start the ADC, and without measurements the
+    readVrefintCal();
+
+    // Not fatal if it fails: the loop below keeps trying to start the ADC, and without measurements the
     // supervisor releases the start-up hold by itself after PS_STARTUP_NO_ADC_MS
-    if (adc1Configure() != HAL_OK)
-    {
-        ERROR_PRINT("Failed to configure ADC1\n");
-    }
     if (!adcStreamStart(&adc1Stream))
     {
         ERROR_PRINT("Failed to start ADC1 conversions\n");

@@ -3,7 +3,7 @@
  *
  * Loads are switched through the load channel manager like everywhere else (bsp.h macros / loadChannelSet), so a
  * command is a REQUEST: a load that is shed, tripped or held off by the battery protection stays off, and the list
- * commands say why. PDU_ChannelStatus is worked out and sent by loadChannelsPublishStatus(), never from here.
+ * commands say why. PDU_ChannelStatus is worked out and sent by loadChannelsService(), never from here.
  *
  * A command may write ONE line with COMMAND_OUTPUT per call. Commands with more lines return pdTRUE to be called
  * again for the next line, and every call has to write something (the CLI task prints the buffer after each call).
@@ -116,21 +116,21 @@ static const char *channelStateName(PDU_Channels_t channel)
     {
         return "held off";      // start-up hold, battery cut-off or watchdog reset hold: see the power command
     }
-    if (loadChannelIsShed(channel))
+    if (!loadChannelIsAllowed(channel))
     {
-        return "shed";
+        return "shed";          // everything else that can hold it off was checked above
     }
     if ((inhibits & LOAD_INHIBIT_CYCLING) != 0U)
     {
         return "power cycling";
     }
-    return "starting";          // waiting its turn, loads are switched on 10 ms apart
+    return "starting";          // waiting its turn, loads are switched on one per 20 ms
 }
 
 // Give a load that was just asked for the time to be switched on, so what is reported next is where it ended up
 static void waitForTurnOn(PDU_Channels_t channel)
 {
-    if (loadChannelIsWaiting(channel))
+    if (loadChannelIsAllowed(channel) && !loadChannelIsDriven(channel))
     {
         vTaskDelay(pdMS_TO_TICKS(CLI_TURN_ON_WAIT_MS));
     }
@@ -554,8 +554,6 @@ BaseType_t boardEnableCommand(char *writeBuffer, size_t writeBufferLength,
         return pdFALSE;
     }
 
-    (void)loadChannelsPublishStatus();
-
     return pdFALSE;
 }
 
@@ -593,7 +591,6 @@ BaseType_t channelEnableCommand(char *writeBuffer, size_t writeBufferLength,
     if (onOff) {
         waitForTurnOn(channel);
     }
-    (void)loadChannelsPublishStatus();
 
     // What it was asked for and where it actually ended up
     COMMAND_OUTPUT("%s [%s]: asked for %s, now %s\r\n", channelNames[channelIdx], channelLabels[channelIdx],
@@ -843,8 +840,6 @@ BaseType_t controlFans(char *writeBuffer, size_t writeBufferLength,
             break;
     }
 
-    (void)loadChannelsPublishStatus();
-
     return pdFALSE;
 }
 static const CLI_Command_Definition_t controlFansCommandDefinition =
@@ -885,8 +880,6 @@ BaseType_t controlPumps(char *writeBuffer, size_t writeBufferLength,
         PUMP_2_DISABLE;
     }
 
-    (void)loadChannelsPublishStatus();
-
     COMMAND_OUTPUT("Pump 1 %s, pump 2 %s\r\n", (selection & 0x1) ? "on" : "off", (selection & 0x2) ? "on" : "off");
     return pdFALSE;
 }
@@ -920,9 +913,6 @@ BaseType_t invEnable(char *writeBuffer, size_t writeBufferLength,
     {
         INVERTER_DISABLE;
     }
-
-    // The VCU takes this message as "motor controllers on / off", whatever the state machine is doing
-    (void)loadChannelsPublishStatus();
 
     COMMAND_OUTPUT("Inverter: asked for %s, now %s\r\n", on ? "on" : "off", channelStateName(INV_Channel));
     return pdFALSE;
@@ -1001,7 +991,6 @@ BaseType_t auxEnable(char *writeBuffer, size_t writeBufferLength,
     if (power) {
         waitForTurnOn(channel);
     }
-    (void)loadChannelsPublishStatus();
 
     COMMAND_OUTPUT("%s: asked for %s, now %s\r\n", channelNames[channel], power ? "on" : "off",
                    channelStateName(channel));

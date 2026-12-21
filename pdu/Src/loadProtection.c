@@ -1,13 +1,9 @@
-/**
- *******************************************************************************
- * @file    loadProtection.c
- * @date    Dec 2026
- * @brief   Per channel protection logic of the load switches. See loadProtection.h and loadSensor.h.
- *******************************************************************************
+/*
+ * Protects each load's wiring and switch. loadSensor.c calls lpStep() with every new current reading, and it says whether to
+ * turn the load off or let it back on. A load trips if its switch reports a fault or its wire has been over its limit too long.
+ * It is retried after a cooldown, and after too many trips it stays off until it is commanded off then on.
  */
-
 #include "loadProtection.h"
-
 #include <string.h>
 
 void lpInit(LpChannel_t *channel)
@@ -20,156 +16,119 @@ void lpInit(LpChannel_t *channel)
 static void trip(LpChannel_t *channel, const LpInputs_t *in, LpOutputs_t *out, LoadFault_t fault)
 {
     channel->lastFault = fault;
-    channel->tripMs = in->nowMs;
-    channel->faultScans = 0U;
-    channel->healthyScans = 0U;
-    channel->openLoadScans = 0U;
+    channel->tripMs = in->nowMs;    // the off time is counted from here
+    channel->trips++;
+    channel->faultScans = 0;
+    channel->healthyScans = 0;
+    channel->openLoadScans = 0;
     channel->openLoad = false;
-    if (channel->trips < UINT8_MAX)
-    {
-        channel->trips++;
-    }
 
     out->hold = true;
     out->fault = fault;
-    if (channel->trips > LOAD_TRIP_MAX_RETRIES)
-    {
-        channel->state = LOAD_PROT_LOCKED_OUT;
-        out->lockedOut = true;
+    out->lockedOut = (channel->trips > LOAD_TRIP_MAX_RETRIES);
+    channel->state = out->lockedOut ? LOAD_PROT_LOCKED_OUT : LOAD_PROT_COOLDOWN;
+}
+
+// Wire heating estimate: settles at (amps / limit)^2, so 1.0 is the wire running at its limit
+static void updateWireHeat(LpChannel_t *channel, const LpInputs_t *in, bool switchFaulted)
+{
+    if ((in->dtS <= 0.0f) || (in->limitAmps <= 0.0f)) {
+        return;
     }
-    else
-    {
-        channel->state = LOAD_PROT_COOLDOWN;
+
+    float alpha = in->dtS / (LOAD_I2T_TAU_S + in->dtS);     // how far to move towards the target this scan
+    if (!in->driven) {
+        channel->heat -= alpha * channel->heat;             // off: cools towards 0
+    } else if (in->trusted && !switchFaulted) {             // otherwise the current isn't known, leave the heat as is
+        float ratio = in->amps / in->limitAmps;
+        if (!(ratio >= 0.0f)) {                             // negative or NaN
+            ratio = 0.0f;
+        }
+        channel->heat += alpha * ((ratio * ratio) - channel->heat);
+    }
+}
+
+// These are only reported, they never turn a load off
+static void updateDiagnostics(LpChannel_t *channel, const LpInputs_t *in, bool switchFaulted)
+{
+    bool drawsNothing = in->driven && !switchFaulted && (in->amps < in->openLoadAmps);
+
+    if (in->trusted) {
+        channel->offStateHigh = !in->driven && (in->raw >= LOAD_OFF_STATE_HIGH_COUNTS);
+    }
+
+    if (in->trusted && drawsNothing) {
+        if (channel->openLoadScans < LOAD_OPEN_LOAD_SCANS) {
+            channel->openLoadScans++;
+        }
+    } else if (in->trusted || !in->driven) {    // a bad reading of an "on" load keeps the count
+        channel->openLoadScans = 0;
+    }
+    channel->openLoad = (channel->openLoadScans >= LOAD_OPEN_LOAD_SCANS);
+}
+
+// The load is allowed on: look for a reason to trip it
+static void checkForFaults(LpChannel_t *channel, const LpInputs_t *in, LpOutputs_t *out, bool switchFaulted)
+{
+    if (!in->driven) {
+        channel->faultScans = 0;    // nothing to check while it is off
+        return;
+    }
+    if (!in->trusted) {
+        return;
+    }
+
+    if (switchFaulted) {
+        channel->healthyScans = 0;
+        channel->faultScans++;
+        if (channel->faultScans >= LOAD_TRIP_DEBOUNCE_SCANS) {      // long enough to rule out inrush
+            trip(channel, in, out, LOAD_FAULT_TRIPPED);
+        }
+        return;
+    }
+    channel->faultScans = 0;
+
+#if LOAD_WIRE_PROTECTION_ENABLED
+    if (channel->heat >= LOAD_I2T_TRIP_LEVEL) {
+        trip(channel, in, out, LOAD_FAULT_OVERCURRENT);
+        return;
+    }
+#endif
+
+    if (channel->trips > 0) {
+        channel->healthyScans++;
+        if (channel->healthyScans >= LOAD_TRIP_FORGET_SCANS) {      // ran fine for a while, forget the old trips
+            channel->trips = 0;
+            channel->healthyScans = 0;
+        }
     }
 }
 
 void lpStep(LpChannel_t *channel, const LpInputs_t *in, LpOutputs_t *out)
 {
-    memset(out, 0, sizeof(*out));
-    out->fault = LOAD_FAULT_NONE;
+    bool switchFaulted = (in->raw >= LOAD_SENSE_FAULT_COUNTS);      // a switch that shut itself off rails the ADC
+    memset(out, 0, sizeof(*out));                                   // default: change nothing
 
-    bool faultLevel = (in->raw >= LOAD_SENSE_FAULT_COUNTS);
-
-    /*
-     * Commanding a load off re-arms it (loadChannelSet() clears the inhibits when it does). The second condition
-     * catches a load that was commanded off just as it was being tripped: nothing else would clear that inhibit.
-     */
-    if ((channel->state != LOAD_PROT_OK) && (!in->heldByProtection || !in->requested))
-    {
+    // Commanded off since the trip: start fresh
+    if ((channel->state != LOAD_PROT_OK) && (!in->heldByProtection || !in->requested)) {
         channel->state = LOAD_PROT_OK;
-        channel->trips = 0U;
-        channel->faultScans = 0U;
-        channel->healthyScans = 0U;
-        out->release = in->heldByProtection;
+        channel->trips = 0;
+        channel->faultScans = 0;
+        channel->healthyScans = 0;
+        out->release = in->heldByProtection;    // commanded off just as it tripped, nothing else clears the hold
     }
 
-    /*
-     * Wire temperature model. Heats with the square of the current while the load is on, cools while it is off.
-     * While the switch is reporting a fault instead of a current, or the reading cannot be trusted, the current is
-     * not known and the model is left where it is.
-     */
-    if ((in->dtS > 0.0f) && (in->limitAmps > 0.0f))
-    {
-        float alpha = in->dtS / (LOAD_I2T_TAU_S + in->dtS);
+    updateWireHeat(channel, in, switchFaulted);
+    updateDiagnostics(channel, in, switchFaulted);
 
-        if (!in->driven)
-        {
-            channel->heat -= alpha * channel->heat;
-        }
-        else if (in->trusted && !faultLevel)
-        {
-            float ratio = in->amps / in->limitAmps;
-            if (!(ratio >= 0.0f))       // negative or not a number
-            {
-                ratio = 0.0f;
-            }
-            channel->heat += alpha * ((ratio * ratio) - channel->heat);
+    if (channel->state == LOAD_PROT_OK) {
+        checkForFaults(channel, in, out, switchFaulted);
+    } else if (channel->state == LOAD_PROT_COOLDOWN) {
+        bool offLongEnough = (in->nowMs - channel->tripMs) >= LOAD_TRIP_OFF_TIME_MS;    // clears the switch's latch
+        if (offLongEnough && (channel->heat < LOAD_I2T_RETRY_LEVEL)) {
+            channel->state = LOAD_PROT_OK;
+            out->release = true;    // try again
         }
     }
-
-    /* Diagnostics that switch nothing */
-    if (in->trusted)
-    {
-        channel->offStateHigh = !in->driven && (in->raw >= LOAD_OFF_STATE_HIGH_COUNTS);
-
-        if (in->driven && !faultLevel && (in->amps < in->openLoadAmps))
-        {
-            if (channel->openLoadScans < LOAD_OPEN_LOAD_SCANS)
-            {
-                channel->openLoadScans++;
-            }
-        }
-        else
-        {
-            channel->openLoadScans = 0U;
-        }
-    }
-    else if (!in->driven)
-    {
-        channel->openLoadScans = 0U;
-    }
-    channel->openLoad = (channel->openLoadScans >= LOAD_OPEN_LOAD_SCANS);
-
-    switch (channel->state)
-    {
-        case LOAD_PROT_OK:
-            if (!in->driven)
-            {
-                channel->faultScans = 0U;
-                break;
-            }
-            if (!in->trusted)
-            {
-                break;      // no decision on a reading that cannot be trusted
-            }
-
-            if (faultLevel)
-            {
-                channel->healthyScans = 0U;
-                channel->faultScans++;
-                if (channel->faultScans >= LOAD_TRIP_DEBOUNCE_SCANS)
-                {
-                    trip(channel, in, out, LOAD_FAULT_TRIPPED);
-                }
-                break;
-            }
-            channel->faultScans = 0U;
-
-#if LOAD_WIRE_PROTECTION_ENABLED
-            if (channel->heat >= LOAD_I2T_TRIP_LEVEL)
-            {
-                trip(channel, in, out, LOAD_FAULT_OVERCURRENT);
-                break;
-            }
-#endif
-
-            // Running without a fault: after a while the earlier trips are forgotten
-            if (channel->trips > 0U)
-            {
-                channel->healthyScans++;
-                if (channel->healthyScans >= LOAD_TRIP_FORGET_SCANS)
-                {
-                    channel->trips = 0U;
-                    channel->healthyScans = 0U;
-                }
-            }
-            break;
-
-        case LOAD_PROT_COOLDOWN:
-            // IN has to stay low for more than 100 ms to clear the latch of the switch, and the wire model has to
-            // have cooled, before the load is tried again
-            if (((uint32_t)(in->nowMs - channel->tripMs) >= LOAD_TRIP_OFF_TIME_MS) &&
-                (channel->heat < LOAD_I2T_RETRY_LEVEL))
-            {
-                channel->state = LOAD_PROT_OK;
-                channel->faultScans = 0U;
-                channel->healthyScans = 0U;
-                out->release = true;
-            }
-            break;
-
-        case LOAD_PROT_LOCKED_OUT:
-        default:
-            break;      // stays off until it is commanded off (handled at the top)
-    }
+    // LOAD_PROT_LOCKED_OUT: stays off until it is commanded off (handled at the top)
 }

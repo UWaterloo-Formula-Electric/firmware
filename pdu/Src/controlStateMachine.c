@@ -23,6 +23,7 @@
  */
 #define MAIN_CONTROL_WATCHDOG_TIMEOUT_MS    50
 #define TIMER_COMMAND_TIMEOUT_MS            10
+#define INVERTER_ON_SENT_TIMEOUT_MS         800     // shorter than the 1000 ms the VCU waits for "inverter on"
 
 /*
  * Inverter fault reset (the 2024 competition work-around, see cycleMC).
@@ -46,6 +47,7 @@ FSM_Handle_Struct mainFsmHandle;
 TimerHandle_t criticalDelayTimer;
 
 static TimerHandle_t inverterCycleTimer;
+static TimerHandle_t inverterOnSentTimer;
 static volatile InverterCyclePhase_t inverterCyclePhase = INV_CYCLE_IDLE;
 
 uint32_t runSelfTests(uint32_t event);
@@ -58,6 +60,7 @@ uint32_t mainDoNothing(uint32_t event);
 uint32_t cycleMC(uint32_t event);
 void hvCriticalDelayCallback(TimerHandle_t timer);
 static void inverterCycleTimerCallback(TimerHandle_t timer);
+static void inverterOnSentCallback(TimerHandle_t timer);
 HAL_StatusTypeDef startControl();
 
 // The first row that matches is used, so the order matters
@@ -199,7 +202,13 @@ HAL_StatusTypeDef mainControlInit()
                                        0,
                                        inverterCycleTimerCallback);
 
-    if ((criticalDelayTimer == NULL) || (inverterCycleTimer == NULL)) {
+    inverterOnSentTimer = xTimerCreate("INV_ON_SENT",
+                                       pdMS_TO_TICKS(INVERTER_ON_SENT_TIMEOUT_MS),
+                                       pdFALSE /* Auto Reload */,
+                                       0,
+                                       inverterOnSentCallback);
+
+    if ((criticalDelayTimer == NULL) || (inverterCycleTimer == NULL) || (inverterOnSentTimer == NULL)) {
         ERROR_PRINT("Failed to create software timer\n");
         return HAL_ERROR;
     }
@@ -339,23 +348,37 @@ uint32_t motorsOn(uint32_t event)
 
     INVERTER_EN;
 
-    // The VCU is waiting for this one message (PDU_ChannelStatus with the inverter on)
-    bool statusSent = loadChannelsPublishStatus();
-
-    if (!loadChannelReportsOn(INV_Channel)) {
-        // Battery cut-off, start-up hold, or a trip that has not been cleared yet. Nothing was sent that says the
-        // inverter is on, so the VCU times out. Switching it off again re-arms it for the next try.
+    if (!loadChannelIsAllowed(INV_Channel)) {
+        // Battery cut-off, start-up hold, or a trip that has not been cleared yet. The VCU is never told the inverter
+        // is on, so it times out. Switching it off again re-arms it for the next try.
         ERROR_PRINT("Inverter is being held off (inhibits 0x%02X, cut-off %u)\n",
                     loadChannelGetInhibits(INV_Channel), loadChannelsGetCutoff() ? 1U : 0U);
         INVERTER_DISABLE;
         return STATE_Boards_On;
     }
 
-    if (!statusSent) {
-        ERROR_PRINT("Failed to send pdu channel status CAN message\n");
-        return motorsOff(EV_EM_Disable);
+    // Turns the inverter back off if the VCU could not be told that it is on
+    if (xTimerStart(inverterOnSentTimer, pdMS_TO_TICKS(TIMER_COMMAND_TIMEOUT_MS)) != pdPASS) {
+        ERROR_PRINT("Failed to start inverter on timer\n");
+        INVERTER_DISABLE;
+        return STATE_Boards_On;
     }
+
+    // loadChannelsService() turns the inverter on and sends PDU_ChannelStatus, which the VCU is waiting for
     return STATE_Motors_On;
+}
+
+static void inverterOnSentCallback(TimerHandle_t timer)
+{
+    if ((fsmGetState(&mainFsmHandle) != STATE_Motors_On) || loadChannelsInverterOnSent()) {
+        return;
+    }
+
+    ERROR_PRINT("Could not tell the VCU the inverter is on, turning it off\n");
+    INVERTER_DISABLE;
+    if (fsmSendEvent(&mainFsmHandle, EV_EM_Disable, 0 /* can't block in a timer callback */) != HAL_OK) {
+        xTimerStart(timer, 0);  // queue was full, try again so the state doesn't stay in Motors On
+    }
 }
 
 uint32_t motorsOff(uint32_t event)
@@ -363,11 +386,6 @@ uint32_t motorsOff(uint32_t event)
     DEBUG_PRINT("Turning motors off\n");
 
     INVERTER_DISABLE;
-
-    if (!loadChannelsPublishStatus()) {
-        // Not lost: loadChannelsService() keeps trying until it has gone out
-        ERROR_PRINT("Failed to send pdu channel status CAN message\n");
-    }
 
     if (event == EV_EM_Disable) {
         return STATE_Boards_On;

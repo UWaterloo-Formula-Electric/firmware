@@ -5,22 +5,16 @@
  *     gcc -std=c11 -Wall -Wextra -Werror -Ipdu/Test/stubs -Ipdu/Inc pdu/Test/loadChannelsTest.c \
  *         pdu/Src/loadChannels.c -o /tmp/lcTest && /tmp/lcTest
  *
- * loadChannels.c is compiled unchanged against the small stand-in headers in pdu/Test/stubs (GPIO, tick, mutex, CAN
- * signals). The test plays the part of the tasks that call it and checks the pins and what goes out on CAN.
+ * loadChannels.c is compiled unchanged against the small stand-in headers in pdu/Test/stubs (GPIO, CAN signals). The test plays the part of the tasks that call it and checks the pins and what goes out on CAN.
  *
- * The CAN part matters most. sendCAN_PDU_ChannelStatus() below runs the VCU's own receive logic
- * (CAN_Msg_PDU_ChannelStatus_Callback in vcu/Src/canReceive.c) on every message the PDU sends, so the test sees what
- * the VCU would conclude: it must be told "motor controllers on" once when the inverter goes on, "off" once when it
- * goes off, and nothing in between whatever else the PDU switches.
+ * sendCAN_PDU_ChannelStatus() below runs the VCU's own receive logic (CAN_Msg_PDU_ChannelStatus_Callback in
+ * vcu/Src/canReceive.c on 2027_VCU) on every message the PDU sends, so the test sees what the VCU would conclude.
  */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
 
 #include "bsp.h"
-#include "FreeRTOS.h"
-#include "task.h"
-#include "semphr.h"
 #include "pdu_can.h"
 #include "loadChannels.h"
 
@@ -62,44 +56,6 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
     }
 }
 
-uint32_t HAL_GetTick(void)
-{
-    return nowMs;
-}
-
-TickType_t xTaskGetTickCount(void)
-{
-    return nowMs;
-}
-
-static int mutexDummy;
-static bool mutexHeld;
-static bool mutexBlocked;       // pretend another task holds the mutex
-
-SemaphoreHandle_t xSemaphoreCreateMutex(void)
-{
-    return &mutexDummy;
-}
-
-BaseType_t xSemaphoreTake(SemaphoreHandle_t mutex, TickType_t ticksToWait)
-{
-    (void)mutex;
-    (void)ticksToWait;
-    if (mutexBlocked || mutexHeld)
-    {
-        return pdFALSE;
-    }
-    mutexHeld = true;
-    return pdTRUE;
-}
-
-BaseType_t xSemaphoreGive(SemaphoreHandle_t mutex)
-{
-    (void)mutex;
-    mutexHeld = false;
-    return pdTRUE;
-}
-
 /* The CAN bus, with the VCU on the other end */
 static bool canDown;            // the CAN queue refuses the message
 static int sendAttempts;
@@ -122,13 +78,14 @@ HAL_StatusTypeDef sendCAN_PDU_ChannelStatus(void)
     lastSentInverter = StatusPowerInverter;
     lastSentBrake = StatusPowerBrakeLight;
 
-    // vcu/Src/canReceive.c, CAN_Msg_PDU_ChannelStatus_Callback(), unchanged
-    if (!vcuMotorControllersStatus && (StatusPowerInverter == StatusPowerVCU_CHANNEL_ON))
+    // vcu/Src/canReceive.c on 2027_VCU, CAN_Msg_PDU_ChannelStatus_Callback()
+    bool inverterOn = (StatusPowerInverter == StatusPowerVCU_CHANNEL_ON);
+    if (!vcuMotorControllersStatus && inverterOn)
     {
         vcuNotifiedOn++;
         vcuMotorControllersStatus = true;
     }
-    else if (vcuMotorControllersStatus)
+    else if (vcuMotorControllersStatus && !inverterOn)
     {
         vcuNotifiedOff++;
         vcuMotorControllersStatus = false;
@@ -163,8 +120,6 @@ static void begin(const char *name, uint32_t startMs)
     testPortHc.ODR = 0xFFFFFFFFUL;      // garbage, loadChannelsInit() has to clear it
     testPortMc.ODR = 0xFFFFFFFFUL;
     testPortLc.ODR = 0xFFFFFFFFUL;
-    mutexHeld = false;
-    mutexBlocked = false;
     canDown = false;
     loadChannelsInit();
 
@@ -219,12 +174,12 @@ int main(void)
     runService(1000U);
     CHECK(loadChannelsDrivenMask() == 0U);
     CHECK(loadChannelIsRequested(VCU_Channel) && !loadChannelIsDriven(VCU_Channel));
-    CHECK(!loadChannelIsWaiting(VCU_Channel) && !loadChannelReportsOn(VCU_Channel));
+    CHECK(!loadChannelIsAllowed(VCU_Channel));
     CHECK(StatusPowerVCU == StatusPowerVCU_CHANNEL_OFF && StatusPowerBrakeLight == StatusPowerVCU_CHANNEL_OFF);
     CHECK(messagesSent == 1);       // the first status after boot, nothing since
 
     /*---------------------------------------------------------------------------------------------------------*/
-    begin("2. Hold released with seven loads asked for: one at once, the rest one per service, 20 ms apart", 100U);
+    begin("2. Hold released with seven loads asked for: they come on one per service call", 100U);
     loadChannelSet(VCU_Channel, true);
     loadChannelSet(BMU_Channel, true);
     loadChannelSet(Transponder_Channel, true);
@@ -234,9 +189,9 @@ int main(void)
     loadChannelSet(Radio_Channel, true);
     CHECK(countDriven() == 0);
     loadChannelsSetCutoff(false);
-    CHECK(countDriven() == 1);                                  // the first one does not wait
-    CHECK(loadChannelReportsOn(VCU_Channel) && loadChannelReportsOn(BMU_Channel));  // "on" as far as the car goes
-    for (int expected = 2; expected <= 7; expected++)
+    CHECK(countDriven() == 0);                                  // nothing comes on outside the service
+    CHECK(loadChannelIsAllowed(VCU_Channel) && loadChannelIsAllowed(BMU_Channel));
+    for (int expected = 1; expected <= 7; expected++)
     {
         nowMs += 20U;
         loadChannelsService();
@@ -249,60 +204,27 @@ int main(void)
                                        BIT(Radio_Channel)));
     CHECK(StatusPowerVCU == StatusPowerVCU_CHANNEL_ON && StatusPowerBMU == StatusPowerVCU_CHANNEL_ON);
 
-    begin("2b. Service called faster than the spacing (two tasks call it): still never two loads within 10 ms", 0U);
-    loadChannelSet(Pump_1_Channel, true);
-    loadChannelSet(Pump_2_Channel, true);
-    loadChannelSet(Radiator_Channel_1, true);
-    loadChannelsSetCutoff(false);
-    CHECK(countDriven() == 1);
-    for (uint32_t t = 0U; t < (LOAD_TURN_ON_SPACING_MS - 1U); t++)
-    {
-        nowMs += 1U;
-        loadChannelsService();
-        CHECK(countDriven() == 1);
-    }
-    nowMs += 1U;
-    loadChannelsService();
-    CHECK(countDriven() == 2);
-    loadChannelsService();
-    loadChannelsService();
-    CHECK(countDriven() == 2);                                  // same millisecond: the third one still waits
-    nowMs += LOAD_TURN_ON_SPACING_MS;
-    loadChannelsService();
-    CHECK(countDriven() == 3);
-
     /*---------------------------------------------------------------------------------------------------------*/
-    begin("3. A load asked for right after another one waits for the spacing, off is never delayed", 5000U);
+    begin("3. On waits for the service, off is immediate", 5000U);
     releaseHold();
     loadChannelSet(Pump_1_Channel, true);
-    CHECK(loadChannelIsDriven(Pump_1_Channel));
-    nowMs += 3U;
     loadChannelSet(Pump_2_Channel, true);
-    CHECK(!loadChannelIsDriven(Pump_2_Channel) && loadChannelIsWaiting(Pump_2_Channel));
-    CHECK(loadChannelReportsOn(Pump_2_Channel));
-    nowMs += 3U;
-    loadChannelsService();                                      // 6 ms after pump 1: too early
-    CHECK(!loadChannelIsDriven(Pump_2_Channel));
-    nowMs += 4U;
-    loadChannelsService();                                      // 10 ms: now
-    CHECK(loadChannelIsDriven(Pump_2_Channel) && !loadChannelIsWaiting(Pump_2_Channel));
+    CHECK(countDriven() == 0 && loadChannelIsAllowed(Pump_1_Channel));
+    runService(20U);
+    CHECK(loadChannelIsDriven(Pump_1_Channel) && !loadChannelIsDriven(Pump_2_Channel));
+    runService(20U);
+    CHECK(loadChannelIsDriven(Pump_2_Channel));
     loadChannelSet(Pump_1_Channel, false);
     loadChannelSet(Pump_2_Channel, false);
-    CHECK(!loadChannelIsDriven(Pump_1_Channel) && !loadChannelIsDriven(Pump_2_Channel));
-    nowMs += 20U;
-    loadChannelSet(Pump_1_Channel, true);                       // long enough after the last one: at once
-    CHECK(loadChannelIsDriven(Pump_1_Channel));
+    CHECK(countDriven() == 0);
 
-    begin("3b. The brake light never waits, and it does not make other loads wait", 0U);
+    begin("3b. The brake light never waits", 0U);
     releaseHold();
     loadChannelSet(Pump_1_Channel, true);
-    loadChannelSet(Brake_Light_Channel, true);                  // same millisecond as the pump
-    CHECK(loadChannelIsDriven(Pump_1_Channel) && loadChannelIsDriven(Brake_Light_Channel));
-    loadChannelSet(Brake_Light_Channel, false);
-    nowMs += 20U;
     loadChannelSet(Brake_Light_Channel, true);
-    loadChannelSet(Pump_2_Channel, true);                       // the brake light did not use up the spacing
-    CHECK(loadChannelIsDriven(Brake_Light_Channel) && loadChannelIsDriven(Pump_2_Channel));
+    CHECK(!loadChannelIsDriven(Pump_1_Channel) && loadChannelIsDriven(Brake_Light_Channel));
+    loadChannelSet(Brake_Light_Channel, false);
+    CHECK(!loadChannelIsDriven(Brake_Light_Channel));
 
     /*---------------------------------------------------------------------------------------------------------*/
     begin("4. Tripped load: held off and reported as tripped, commanding it off re-arms it", 0U);
@@ -312,7 +234,7 @@ int main(void)
     CHECK(loadChannelIsDriven(Radiator_Channel_1) && StatusPowerRadiator1 == StatusPowerVCU_CHANNEL_ON);
     loadChannelSetInhibit(Radiator_Channel_1, LOAD_INHIBIT_TRIPPED, true);
     CHECK(!loadChannelIsDriven(Radiator_Channel_1) && loadChannelIsRequested(Radiator_Channel_1));
-    CHECK(!loadChannelIsWaiting(Radiator_Channel_1) && !loadChannelReportsOn(Radiator_Channel_1));
+    CHECK(!loadChannelIsAllowed(Radiator_Channel_1));
     runService(40U);
     CHECK(StatusPowerRadiator1 == StatusPowerVCU_CHANNEL_OFF_FUSE_BLOWN);
     loadChannelSet(Radiator_Channel_1, true);                   // asking again does not override the protection
@@ -365,7 +287,7 @@ int main(void)
 
         CHECK((stage1 | stage2 | stage3 | never) == all);       // every load is in exactly one group
         CHECK(loadChannelsDrivenMask() == (all & ~stage1));     // off at once, no spacing for switching off
-        CHECK(loadChannelIsShed(ACC_Fans_Channel_1) && !loadChannelIsShed(Pump_1_Channel));
+        CHECK(!loadChannelIsAllowed(ACC_Fans_Channel_1) && loadChannelIsAllowed(Pump_1_Channel));
         loadChannelsSetShedLevel(2U);
         CHECK(loadChannelsDrivenMask() == (all & ~(stage1 | stage2)));
         loadChannelsSetShedLevel(3U);
@@ -375,7 +297,8 @@ int main(void)
         runService(40U);
         CHECK(StatusPowerCoolingPump1 == StatusPowerVCU_CHANNEL_OFF && StatusPowerVCU == StatusPowerVCU_CHANNEL_ON);
 
-        loadChannelsSetShedLevel(2U);                           // pumps come back, 10 ms apart
+        loadChannelsSetShedLevel(2U);                           // pumps come back, one per service
+        runService(20U);
         CHECK(loadChannelsDrivenMask() == (never | BIT(Pump_1_Channel)));
         runService(20U);
         CHECK(loadChannelsDrivenMask() == (never | stage3));
@@ -405,7 +328,7 @@ int main(void)
     CHECK(countDriven() == 4);
 
     /*---------------------------------------------------------------------------------------------------------*/
-    begin("7. Inverter on: ONE message. Then fans, pumps and brake light switch: none. Inverter off: ONE", 0U);
+    begin("7. Status goes out on every change with the inverter on, and the VCU only reacts to the inverter", 0U);
     releaseHold();
     loadChannelSet(VCU_Channel, true);
     loadChannelSet(BMU_Channel, true);
@@ -414,11 +337,12 @@ int main(void)
         int before = messagesSent;
 
         loadChannelSet(INV_Channel, true);
-        CHECK(loadChannelsPublishStatus());                     // what motorsOn() does
+        runService(20U);
+        CHECK(loadChannelIsDriven(INV_Channel));
         CHECK(messagesSent == before + 1 && lastSentInverter == StatusPowerVCU_CHANNEL_ON);
         CHECK(vcuMotorControllersStatus && vcuNotifiedOn == 1 && vcuNotifiedOff == 0);
 
-        // A lap's worth of everything else changing, with the 20 ms service running
+        // A lap's worth of everything else changing
         for (int lap = 0; lap < 50; lap++)
         {
             loadChannelSet(Brake_Light_Channel, (lap % 2) == 0);
@@ -426,26 +350,25 @@ int main(void)
             loadChannelSet(Radiator_Channel_1, (lap % 5) == 0);
             loadChannelsSetShedLevel((uint8_t)(lap % 4));
             loadChannelSetInhibit(Pump_2_Channel, LOAD_INHIBIT_TRIPPED, (lap % 7) == 0);
-            (void)loadChannelsPublishStatus();
             runService(100U);
         }
-        loadChannelsSetShedLevel(0U);
-        runService(10000U);
-        CHECK(messagesSent == before + 1);                      // not one more message
+        CHECK(messagesSent >= before + 50);
         CHECK(vcuMotorControllersStatus && vcuNotifiedOn == 1 && vcuNotifiedOff == 0);
 
-        loadChannelSet(Brake_Light_Channel, true);              // pending change, to see it carried by the next one
-        loadChannelSet(INV_Channel, false);
-        CHECK(loadChannelsPublishStatus());                     // what motorsOff() does
-        CHECK(messagesSent == before + 2 && lastSentInverter == StatusPowerVCU_CHANNEL_OFF);
-        CHECK(lastSentBrake == StatusPowerVCU_CHANNEL_ON);
-        CHECK(!vcuMotorControllersStatus && vcuNotifiedOn == 1 && vcuNotifiedOff == 1);
-
+        loadChannelsSetShedLevel(0U);
+        runService(100U);
+        before = messagesSent;
         runService(10000U);
-        CHECK(messagesSent == before + 2);                      // and nothing left over afterwards
+        CHECK(messagesSent == before);                          // on change only, never periodic
+
+        loadChannelSet(INV_Channel, false);
+        CHECK(!loadChannelIsDriven(INV_Channel));
+        runService(20U);
+        CHECK(messagesSent == before + 1 && lastSentInverter == StatusPowerVCU_CHANNEL_OFF);
+        CHECK(!vcuMotorControllersStatus && vcuNotifiedOn == 1 && vcuNotifiedOff == 1);
     }
 
-    begin("7b. With the inverter off every change is sent (the VCU ignores those)", 0U);
+    begin("7b. With the inverter off every change is sent as well", 0U);
     releaseHold();
     {
         int before = messagesSent;
@@ -465,13 +388,12 @@ int main(void)
     begin("8. Inverter fault reset (50 ms power cycle): pin really goes low, nothing is sent, still reported on", 0U);
     releaseHold();
     loadChannelSet(INV_Channel, true);
-    (void)loadChannelsPublishStatus();
     runService(100U);
     {
         int before = messagesSent;
 
         loadChannelSetInhibit(INV_Channel, LOAD_INHIBIT_CYCLING, true);
-        CHECK(!loadChannelIsDriven(INV_Channel) && loadChannelReportsOn(INV_Channel));
+        CHECK(!loadChannelIsDriven(INV_Channel) && loadChannelIsAllowed(INV_Channel));
         runService(60U);
         CHECK(!loadChannelIsDriven(INV_Channel) && StatusPowerInverter == StatusPowerVCU_CHANNEL_ON);
         loadChannelSetInhibit(INV_Channel, LOAD_INHIBIT_CYCLING, false);
@@ -483,7 +405,6 @@ int main(void)
     begin("8b. Inverter switch trips while driving: one 'off' message, one 'on' when the retry brings it back", 0U);
     releaseHold();
     loadChannelSet(INV_Channel, true);
-    (void)loadChannelsPublishStatus();
     runService(100U);
     {
         int before = messagesSent;
@@ -501,7 +422,6 @@ int main(void)
     begin("8c. Battery cut-off with the inverter on: one 'off' message", 0U);
     releaseHold();
     loadChannelSet(INV_Channel, true);
-    (void)loadChannelsPublishStatus();
     runService(100U);
     {
         int before = messagesSent;
@@ -513,21 +433,22 @@ int main(void)
     }
 
     /*---------------------------------------------------------------------------------------------------------*/
-    begin("9. CAN refuses the 'inverter on' message: reported as owed, sent once when the bus is back", 0U);
+    begin("9. CAN refuses the 'inverter on' message: retried every 120 ms, sent once when the bus is back", 0U);
     releaseHold();
     {
         int before = messagesSent;
 
         canDown = true;
         loadChannelSet(INV_Channel, true);
-        CHECK(!loadChannelsPublishStatus());                    // motorsOn() backs out on this
-        CHECK(messagesSent == before && !vcuMotorControllersStatus);
         sendAttempts = 0;
         runService(1000U);
-        CHECK(sendAttempts <= 10);                              // retried every 100 ms, not every 20 ms
+        CHECK(messagesSent == before && !vcuMotorControllersStatus);
+        CHECK(!loadChannelsInverterOnSent());                   // controlStateMachine.c turns the inverter off on this
+        CHECK(sendAttempts >= 5 && sendAttempts <= 10);
         canDown = false;
         runService(200U);
         CHECK(messagesSent == before + 1 && vcuMotorControllersStatus && vcuNotifiedOn == 1);
+        CHECK(loadChannelsInverterOnSent());
         runService(5000U);
         CHECK(messagesSent == before + 1);
     }
@@ -536,71 +457,38 @@ int main(void)
     releaseHold();
     canDown = true;
     loadChannelSet(INV_Channel, true);
-    CHECK(!loadChannelsPublishStatus());
+    runService(100U);
     loadChannelSet(INV_Channel, false);
     canDown = false;
-    (void)loadChannelsPublishStatus();
     runService(1000U);
     CHECK(!vcuMotorControllersStatus && vcuNotifiedOn == 0 && vcuNotifiedOff == 0);
+    CHECK(!loadChannelsInverterOnSent());
 
     begin("9c. 'Inverter off' refused: it is retried until it is out, however long that takes", 0U);
     releaseHold();
     loadChannelSet(INV_Channel, true);
-    CHECK(loadChannelsPublishStatus());
+    runService(100U);
     canDown = true;
     loadChannelSet(INV_Channel, false);
-    CHECK(!loadChannelsPublishStatus());
     runService(30000U);
     CHECK(vcuMotorControllersStatus);                           // still waiting to be told
+    CHECK(!loadChannelsInverterOnSent());                       // cleared by turning it off, not by the message
     canDown = false;
     runService(200U);
     CHECK(!vcuMotorControllersStatus && vcuNotifiedOn == 1 && vcuNotifiedOff == 1);
 
-    begin("9d. Another task holds the status mutex: nothing is sent or lost, the next call sends it", 0U);
-    releaseHold();
-    {
-        int before = messagesSent;
-
-        mutexBlocked = true;
-        loadChannelSet(INV_Channel, true);
-        CHECK(!loadChannelsPublishStatus());
-        CHECK(messagesSent == before);
-        mutexBlocked = false;
-        runService(20U);
-        CHECK(messagesSent == before + 1 && vcuMotorControllersStatus);
-    }
-
     /*---------------------------------------------------------------------------------------------------------*/
-    begin("10. Millisecond counter wraps between two turn-ons: the spacing still works", 0xFFFFFFFAU);
-    loadChannelSet(Pump_1_Channel, true);
-    loadChannelSet(Pump_2_Channel, true);
-    loadChannelSet(Radiator_Channel_1, true);
-    loadChannelsSetCutoff(false);
-    CHECK(countDriven() == 1);
-    nowMs += 4U;                                                // 0xFFFFFFFE
-    loadChannelsService();
-    CHECK(countDriven() == 1);
-    nowMs += 6U;                                                // wrapped to 4
-    loadChannelsService();
-    CHECK(countDriven() == 2);
-    nowMs += 9U;
-    loadChannelsService();
-    CHECK(countDriven() == 2);
-    nowMs += 1U;
-    loadChannelsService();
-    CHECK(countDriven() == 3);
-
-    begin("11. Channel numbers that do not exist are ignored", 0U);
+    begin("10. Channel numbers that do not exist are ignored", 0U);
     releaseHold();
     pinWrites = 0;
     loadChannelSet(NUM_PDU_CHANNELS, true);
     loadChannelSet((PDU_Channels_t)-1, true);
     loadChannelSet((PDU_Channels_t)1000, true);
     loadChannelSetInhibit(NUM_PDU_CHANNELS, LOAD_INHIBIT_TRIPPED, true);
-    CHECK(pinWrites == 0 && loadChannelsDrivenMask() == 0U && loadChannelsRequestedMask() == 0U);
+    CHECK(pinWrites == 0 && loadChannelsDrivenMask() == 0U);
     CHECK(!loadChannelIsRequested(NUM_PDU_CHANNELS) && !loadChannelIsDriven(NUM_PDU_CHANNELS));
-    CHECK(!loadChannelIsWaiting(NUM_PDU_CHANNELS) && !loadChannelReportsOn(NUM_PDU_CHANNELS));
-    CHECK(loadChannelGetInhibits(NUM_PDU_CHANNELS) == 0U && loadChannelShedStage(NUM_PDU_CHANNELS) == 0U);
+    CHECK(!loadChannelIsAllowed(NUM_PDU_CHANNELS));
+    CHECK(loadChannelGetInhibits(NUM_PDU_CHANNELS) == 0U);
 
     printf("\n%d checks, %d failed\n", checks, failures);
     return (failures == 0) ? 0 : 1;

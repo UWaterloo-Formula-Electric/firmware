@@ -146,12 +146,9 @@ typedef struct {
 #define MUX_INPUTS_PER_MUX  8   // NX3L4051: Y0 - Y7
 
 #define LOAD_SENSOR_TASK_INTERVAL_MS 100
-// One scan is 24 readings of 2 ms. On top of that come the CAN messages, and each of those can block for 10 ms
-// when the bus is not taking messages, so the watchdog gets more room than two periods
+// A scan takes about 50 ms, plus up to 10 ms for a CAN message that can't be sent
 #define LOAD_SENSOR_WATCHDOG_TIMEOUT_MS 500
-// Wait after selecting a mux input (or changing DSEL) before the ADC reading is used.
-// It covers the sense settling time of the switch (datasheet: under 0.4 ms) and the RC filters on the way to the ADC
-// (6.9k source into 1 nF: 7 us), and it leaves the ADC time to fill its buffer with samples of the new input.
+// Covers the settling time of the switch (0.4 ms) and the RC filters, and refills the ADC buffer
 #define MUX_SETTLING_TIME_MS 2
 
 /*
@@ -179,31 +176,23 @@ typedef struct {
 #define ZERO_CURRENT_OFFSET_LC 0.0f
 
 /*
- * Protection (all of it runs in the load sensor task, once per scan).
+ * Protection, run once per scan on every channel (logic is in loadProtection.c)
  *
- * 1. Tripped switch. A switch that has shut its load off by itself (short circuit, overload, over temperature)
- *    drives its fault current into the sense line (at least 4.4 mA, datasheet), which rails the ADC. The HC switches
- *    latch off at once, the MC / LC switches try again five times by themselves (up to 100 ms apart) and then latch.
- *    A latched switch only comes back after its IN pin has been low for more than 100 ms.
- *    Firmware: sense line at the fault level for LOAD_TRIP_DEBOUNCE_SCANS scans in a row while the load is on ->
- *    load off for LOAD_TRIP_OFF_TIME_MS (that clears the latch), then on again. After LOAD_TRIP_MAX_RETRIES retries
- *    it is locked out until whoever owns the load commands it off and then on again.
- *
- * 2. Wire protection (I2t). The switches trip at several times the current the harness is good for, so a load that
- *    draws too much without being a short would not be stopped. A simple thermal model per channel:
- *        heat += dt / tau * ((I / limit)^2 - heat)
- *    trips at LOAD_I2T_TRIP_LEVEL. With the values below: 10 % over the limit trips after 24 s, 50 % over after 7 s,
- *    twice the limit after 3 s, three times after 1.3 s, and a current at the limit never does. After a trip the
- *    load comes back once the model has cooled to LOAD_I2T_RETRY_LEVEL (about 8 s), with the same retry count.
- *    Limits are from the 2027 PDU build spec. TODO(team): confirm per load, two acc fans share HC6 and two HC7.
+ * Tripped switch: a switch that shuts its load off drives its sense line to the top of the ADC range. The load is
+ *      turned off for LOAD_TRIP_OFF_TIME_MS, which clears the latch in the switch, then tried again.
+ * Wire protection (I2t): estimates the wire heating (current squared over time), because the switches only trip far
+ *      above what the harness can carry. The load comes back once the estimate has cooled down.
+ * After LOAD_TRIP_MAX_RETRIES retries a load is locked out until it is commanded off then on.
  */
-#define LOAD_SENSE_FAULT_COUNTS     3900.0f     // 3.14 V at the ADC: HC 60 A, MC 14.3 A, LC 4.7 A
-#define LOAD_TRIP_DEBOUNCE_SCANS    5U          // 0.5 s: longer than the five automatic restarts of an MC / LC switch
-#define LOAD_TRIP_OFF_TIME_MS       1000U
-#define LOAD_TRIP_MAX_RETRIES       3U
-#define LOAD_TRIP_FORGET_SCANS      300U        // on for 30 s without a fault: the retry count starts again
+#define LOAD_SENSE_FAULT_COUNTS     3900.0f     // HC 60 A, MC 14.3 A, LC 4.7 A
+#define LOAD_TRIP_DEBOUNCE_SCANS    5           // 0.5 s, longer than the automatic retries of an MC / LC switch
+#define LOAD_TRIP_OFF_TIME_MS       1000        // has to be over 100 ms to clear the latch
+#define LOAD_TRIP_MAX_RETRIES       3
+#define LOAD_TRIP_FORGET_SCANS      300         // 30 s without a fault resets the retry count
 
-#define LOAD_WIRE_PROTECTION_ENABLED 1          // 0 = no I2t trips (the model still runs and is shown on the CLI)
+// Trips after 24 s at 10% over the limit, 7 s at 50% over, 3 s at twice the limit
+// TODO(team): confirm the limits per load (from the build spec, HC6 and HC7 each carry two acc fans)
+#define LOAD_WIRE_PROTECTION_ENABLED 1          // 0 = never trips, the estimate is still shown on the CLI
 #define LOAD_WIRE_LIMIT_HC_A        15.0f
 #define LOAD_WIRE_LIMIT_MC_A        7.5f
 #define LOAD_WIRE_LIMIT_LC_A        3.5f
@@ -211,21 +200,18 @@ typedef struct {
 #define LOAD_I2T_TRIP_LEVEL         1.1f
 #define LOAD_I2T_RETRY_LEVEL        0.5f
 
-// A load that is on and reads less than this is counted as an open load (reported only, nothing is switched).
-// About 20 ADC counts on every switch type. TODO: check against the no-load readings on the bench
+// On but drawing less than this = open load, only reported. TODO: check against no-load readings on the bench
 #define LOAD_OPEN_LOAD_HC_A         0.30f
 #define LOAD_OPEN_LOAD_MC_A         0.08f
 #define LOAD_OPEN_LOAD_LC_A         0.03f
-#define LOAD_OPEN_LOAD_SCANS        3U
+#define LOAD_OPEN_LOAD_SCANS        3
 
-// A load that is off still reports about 1.9 - 3.5 mA on its sense line if something else is holding its output up
-// (harness shorted to battery, back feed from another supply, a motor that is still spinning). Reported only.
+// Off but the sense line reads high = something else is powering the output, only reported
 #define LOAD_OFF_STATE_HIGH_COUNTS  2000.0f
 
-// The grounded mux input has to read close to zero. If it does not, a mux select line or the ADC path is broken and
-// no reading can be trusted: trip detection and wire protection are paused (the switches still protect themselves)
+// The grounded mux input has to read below this, otherwise the readings aren't trusted and the protection is paused
 #define SENSE_ZERO_MAX_COUNTS       60.0f       // 48 mV
-#define SENSE_ZERO_FAULT_SCANS      10U
+#define SENSE_ZERO_FAULT_SCANS      10
 
 typedef enum {
     LOAD_PROT_OK,           // nothing wrong
@@ -257,9 +243,7 @@ typedef struct {
 // Look up a channel by its CLI label (case insensitive, len = length of the label string). Returns -1 if unknown.
 int channelFromLabel(const char *label, size_t len);
 
-// Force a channel to report a given current (for testing / HIL) instead of the measured one. While the load is on,
-// the protection sees the forced current too, so this is also how the trip and wire protection logic is tested on
-// the bench without a real fault. Returns false for an invalid channel.
+// Force a channel to report a given current (testing / HIL). If the load is on, the protection sees it too
 bool loadSensorSetCurrentOverride(PDU_Channels_t channel, float amps);
 void loadSensorClearCurrentOverride(PDU_Channels_t channel);
 bool loadSensorIsCurrentOverridden(PDU_Channels_t channel);
