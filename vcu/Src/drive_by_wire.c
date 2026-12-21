@@ -56,6 +56,7 @@ extern osThreadId throttlePollingHandle;
 
 // TODO: can definitely be optimized later
 static uint32_t sendHvToggle(uint32_t event);
+static uint32_t sendHvOffAfterFault(uint32_t event);
 static uint32_t sendEmToggle(uint32_t event);
 static uint32_t processHvState(uint32_t event);
 // static uint32_t processEmState(uint32_t event);
@@ -98,6 +99,7 @@ Transition_t transitions[] = {
     { STATE_ANY, EV_CAN_Receive_HV, &processHvState},       // From DCU. Check HV toggle response from the BMU
     // { STATE_ANY, EV_CAN_Receive_EM, &processEmState},       // From DCU. Happens locally now so remove it
     { STATE_ANY, EV_BTN_HV_Toggle, &sendHvToggle},          // From DCU
+    { STATE_ANY, EV_Inv_Fault_HV_Off, &sendHvOffAfterFault}, // From InvCommandTask
     { STATE_ANY, EV_BTN_EM_Toggle, &sendEmToggle},          // From DCU
     { STATE_EM_Enable, EV_BTN_TC_Toggle, &toggleTC},        // From DCU
     // { STATE_EM_Enable, EV_BTN_Endurance_Mode_Toggle, &toggleEnduranceMode},     // From DCU
@@ -527,6 +529,31 @@ static uint32_t sendHvToggle(uint32_t event)
     }
 
     return new_state;
+}
+
+/*
+ * HV off request from InvCommandTask after a throttle or torque request fault (see latchInvCommandFault).
+ * There's no dedicated HV off message, so this sends the HV toggle (same as the dash button), and only while HV is
+ * still on: checked here, when it is forwarded, because a toggle reaching a BMU that has already discharged would
+ * start a precharge
+ */
+static uint32_t sendHvOffAfterFault(uint32_t event)
+{
+    const VCU_States_t current_state = fsmGetState(&VCUFsmHandle);
+
+    if ((current_state != STATE_EM_Enable && current_state != STATE_HV_Enable) || !getHvEnableState()) {
+        DEBUG_PRINT("Fault HV off: HV already off, not sending HV toggle\n");
+        return current_state;
+    }
+
+    DEBUG_PRINT("Fault HV off: sending HV Toggle button event\n");
+    if (sendHVToggleMsg() != HAL_OK)
+    {
+        ERROR_PRINT("Failed to send HV Toggle button event!\n");
+        Error_Handler();
+    }
+
+    return current_state;
 }
 
 void setPendingHvResponse(void)

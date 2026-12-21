@@ -124,6 +124,18 @@
 #define SPARE_LC8_EN            LOAD_ON(SPARE_LC8_CH)      // spare, not used by firmware
 #define SPARE_LC8_DISABLE       LOAD_OFF(SPARE_LC8_CH)
 
+// Set to 0 to keep the accumulator fans off: automatic cooling, CLI and CAN channel commands can't turn them on.
+// Radiators and pumps are unaffected
+#define ACC_FANS_ALLOWED (1)
+#if !ACC_FANS_ALLOWED
+#undef ACC_FANS_1_EN
+#undef ACC_FANS_2_EN
+#undef ACC_FANS_3_EN
+#define ACC_FANS_1_EN ACC_FANS_1_DISABLE
+#define ACC_FANS_2_EN ACC_FANS_2_DISABLE
+#define ACC_FANS_3_EN ACC_FANS_3_DISABLE
+#endif
+
 // charge stat (2), temp alert
 /* See Table 2 in BQ24650RVAT's datasheet for logic */
 #define READ_CHARGE_STAT_1 (HAL_GPIO_ReadPin(CHG_STAT1_GPIO_Port, CHG_STAT1_Pin))

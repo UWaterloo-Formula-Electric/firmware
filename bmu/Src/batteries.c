@@ -25,6 +25,7 @@
 #include "controlStateMachine.h"
 #include "debug.h"
 #include "math.h"
+#include <stdlib.h>
 #include "bmu_can.h"
 #include "bmu_dtc.h"
 #include "boardTypes.h"
@@ -67,9 +68,10 @@ float maxChargeCurrent = CHARGE_DEFAULT_MAX_CURRENT;
 float adjustedCellIR = ADJUSTED_CELL_IR_DEFAULT;
 
 /**
- * Charging voltage limit to be sent to charger. Charging is actually stopped based on min cell SoC as specified by @ref CHARGE_STOP_SOC
+ * Charging voltage limit to be sent to charger. Charging is actually stopped based on cell SoC as specified by
+ * @ref CHARGE_STOP_SOC, or when any cell reaches @ref CHARGE_MAX_CELL_VOLTAGE
  */
-float maxChargeVoltage = DEFAULT_LIMIT_OVERVOLTAGE * NUM_VOLTAGE_CELLS;
+float maxChargeVoltage = CHARGE_MAX_CELL_VOLTAGE * NUM_VOLTAGE_CELLS;
 
 // Limits for Under/Over Voltage - Can be overwritten from the CLI
 volatile float limit_overvoltage = DEFAULT_LIMIT_OVERVOLTAGE;
@@ -619,6 +621,47 @@ bool boundedContinueRedCar()
     }
 }
 
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+/**
+ * @brief Restores any AMS chip that reset, and reports each reset over CAN without faulting: a warning DTC naming the
+ * chip, and the count since boot in BMU_BatteryChecks. A failed read here shows up in the reads that follow
+ */
+static void recoverResetAmsChips(void)
+{
+    static uint32_t totalResets = 0;
+    chip_reset_t resets[NUM_DEVICES];
+    (void)batt_recover_reset_chips(resets);
+
+    bool anyReset = false;
+    for (int dev = 0; dev < NUM_DEVICES; dev++) {
+        if (resets[dev] == CHIP_THERMAL_SHUTDOWN) {
+            sendDTC_WARNING_AMS_Chip_Thermal_Shutdown(dev);
+        } else if (resets[dev] == CHIP_RESET) {
+            sendDTC_WARNING_AMS_Chip_Reset(dev);
+        } else {
+            continue;
+        }
+        totalResets++;
+        anyReset = true;
+    }
+    if (anyReset) {
+        AmsChipResetCount = (totalResets > UINT8_MAX) ? UINT8_MAX : totalResets;
+        sendCAN_BMU_BatteryChecks();
+    }
+}
+#endif
+
+/**
+ * @brief Called when the AMS boards couldn't be read. Faults the AMS like @ref boundedContinueRedCar, or only takes HV
+ * down like @ref boundedContinue when AMS_READ_FAIL_HV_DOWN_ONLY_ENABLED is 1
+ *
+ * @return true if the battery task should retry, false otherwise
+ */
+static bool boundedContinueAmsReadFail()
+{
+    return AMS_READ_FAIL_HV_DOWN_ONLY_ENABLED ? boundedContinue() : boundedContinueRedCar();
+}
+
 /**
  * @brief Call on a succesful run through main loop.
  * Decrements error counter on succesful run through main loop
@@ -629,6 +672,15 @@ void ERROR_COUNTER_RED_SUCCESS()
   {
     errorCounterRed--;
   }
+}
+
+/**
+ * @brief Current battery task error counters, for the status CLI command
+ */
+void getBatteryErrorCounts(uint32_t *errors, uint32_t *redErrors)
+{
+  *errors = errorCounter;
+  *redErrors = errorCounterRed;
 }
 
 
@@ -675,8 +727,21 @@ void filterCellVoltages(float *cellVoltages, float *cellVoltagesFiltered)
     }
 }
 
-// Dead thermistors that report fake temps, ignored when DEAD_THERMISTOR_SKIP_ENABLED is 1
-static const uint16_t DEAD_THERMISTOR_CHANNELS[] = {23, 28, 29, 90, 92, 115};
+// Dead thermistors that report fake temps (about 88 C or -17 C), ignored when DEAD_THERMISTOR_SKIP_ENABLED is 1.
+// 0-based channel numbers, so battInfo's temp index minus 1
+static const uint16_t DEAD_THERMISTOR_CHANNELS[] = {2, 3, 15, 17, 20, 23, 24, 28, 29, 49, 51, 59, 90, 92, 93, 112, 116, 124};
+
+// The voltage to temp conversion bottoms out at -17 C when the thermistor input is at 0 V (thermistor open or
+// shorted to ground), so a reading this low is never a real temperature. Those channels are skipped like dead ones
+// when THERMISTOR_AT_0V_SKIP_ENABLED is 1
+#define THERMISTOR_INPUT_AT_0V_TEMP_C (-16.0F)
+
+/// Set once a warning was printed for a channel at 0 V that isn't in DEAD_THERMISTOR_CHANNELS
+static bool warnedThermistorAt0V[NUM_TEMP_CELLS];
+
+static bool isThermistorAt0V(int channel) {
+   return THERMISTOR_AT_0V_SKIP_ENABLED && TempChannel[channel] <= THERMISTOR_INPUT_AT_0V_TEMP_C;
+}
 
 static bool isDeadThermistorChannel(int channel) {
    if (!DEAD_THERMISTOR_SKIP_ENABLED) {
@@ -691,7 +756,7 @@ static bool isDeadThermistorChannel(int channel) {
 }
 
 /**
- * @brief Average temp over all thermistor channels, excluding dead ones
+ * @brief Average temp over all thermistor channels, excluding dead ones and ones at 0 V
  *
  * @return Average temp in deg C, or 0 if every channel is dead
  */
@@ -700,7 +765,7 @@ float getAvgValidTemp(void)
    float sum = 0.0f;
    int count = 0;
    for (int i = 0; i < NUM_TEMP_CELLS; i++) {
-      if (isDeadThermistorChannel(i)) {
+      if (isDeadThermistorChannel(i) || isThermistorAt0V(i)) {
          continue;
       }
       sum += TempChannel[i];
@@ -708,6 +773,75 @@ float getAvgValidTemp(void)
    }
    return (count > 0) ? (sum / count) : 0.0f;
 }
+
+#if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
+/*
+ * Each chip picks its thermistor with a MUX on GPIO1-4 (batt_set_temp_config). A stuck or bridged select line makes
+ * the channels whose addresses differ only in that line read the same thermistor, so their raw ADC codes come out
+ * identical. Different thermistors at the same temperature match now and then, so a line is only suspect when
+ * THERMISTOR_MUX_MIN_MATCHING_PAIRS or more of its channel pairs match in one sweep, and only reported once that held
+ * for THERMISTOR_MUX_SUSPECT_SWEEPS sweeps in a row. A warning only, never a fault
+ */
+#define THERMISTORS_PER_CHIP SEGMENT_THERMISTORS_AMS1
+#define THERMISTOR_MUX_SELECT_LINES 4
+/// Raw codes (150 uV each, about 0.005 C) that count as the same reading. A bridged S0/S1 gave identical codes
+#define THERMISTOR_MUX_MATCH_TOLERANCE_CODES 1
+#define THERMISTOR_MUX_MIN_MATCHING_PAIRS 3
+#define THERMISTOR_MUX_SUSPECT_SWEEPS 10
+/// An open thermistor input sits at the pull-up and converts to about 89 C. Like inputs at 0 V, those all read alike
+#define THERMISTOR_INPUT_AT_PULLUP_TEMP_C (85.0F)
+
+/// Sweeps in a row each chip's select line has looked stuck or bridged, up to THERMISTOR_MUX_SUSPECT_SWEEPS
+static uint8_t thermistorMuxSuspectSweeps[NUM_DEVICES][THERMISTOR_MUX_SELECT_LINES];
+
+static bool isThermistorUsableForMuxCheck(int channel) {
+   const float temp = TempChannel[channel];
+   return !isDeadThermistorChannel(channel) && temp > THERMISTOR_INPUT_AT_0V_TEMP_C
+          && temp < THERMISTOR_INPUT_AT_PULLUP_TEMP_C;
+}
+
+static void checkThermistorMuxSelectLines(void)
+{
+   for (int dev = 0; dev < NUM_DEVICES; dev++) {
+      const int firstChannel = dev * THERMISTORS_PER_CHIP;
+      for (int line = 0; line < THERMISTOR_MUX_SELECT_LINES; line++) {
+         const int lineBit = 1 << line;
+         int matchingPairs = 0;
+         for (int ch = 0; ch < THERMISTORS_PER_CHIP; ch++) {
+            const int partner = ch | lineBit;
+            if ((ch & lineBit) || partner >= THERMISTORS_PER_CHIP) {
+               continue;
+            }
+            const int a = firstChannel + ch;
+            const int b = firstChannel + partner;
+            if (isThermistorUsableForMuxCheck(a) && isThermistorUsableForMuxCheck(b)
+                && abs(batt_get_thermistor_code(a) - batt_get_thermistor_code(b))
+                   <= THERMISTOR_MUX_MATCH_TOLERANCE_CODES) {
+               matchingPairs++;
+            }
+         }
+
+         uint8_t *suspectSweeps = &thermistorMuxSuspectSweeps[dev][line];
+         if (matchingPairs >= THERMISTOR_MUX_MIN_MATCHING_PAIRS) {
+            if (*suspectSweeps < THERMISTOR_MUX_SUSPECT_SWEEPS) {
+               (*suspectSweeps)++;
+               if (*suspectSweeps == THERMISTOR_MUX_SUSPECT_SWEEPS) {
+                  ERROR_PRINT("WARN: AMS board %d chip %d: temp MUX line GPIO%d stuck/bridged? %d pairs match\n",
+                              dev / NUM_LTC_CHIPS_PER_BOARD, dev % NUM_LTC_CHIPS_PER_BOARD, line + 1,
+                              matchingPairs);
+               }
+            }
+         } else {
+            if (*suspectSweeps >= THERMISTOR_MUX_SUSPECT_SWEEPS) {
+               ERROR_PRINT("AMS board %d chip %d: temp MUX line GPIO%d readings differ again\n",
+                           dev / NUM_LTC_CHIPS_PER_BOARD, dev % NUM_LTC_CHIPS_PER_BOARD, line + 1);
+            }
+            *suspectSweeps = 0;
+         }
+      }
+   }
+}
+#endif
 
 // Battery task passes needed to read every thermistor mux channel once. Each pass reads the
 // same channels on every chip at once, so this does not scale with NUM_LTC_CHIPS_PER_BOARD.
@@ -729,10 +863,12 @@ float getAvgValidTemp(void)
  * @param[out] minTemp The cell temperature of the cell with the min temperature
  * @param[out] packVoltage The sum of all the cell voltages, which should be
  * the output voltage of the pack
+ * @param[out] cellVoltageOutOfLimits Set if any cell is under or overvoltage
  *
- * @return HAL_StatusTypeDef
+ * @return HAL_ERROR if any cell is overtemp, or under or overvoltage unless CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED
+ * is 1 (an AMS fault), HAL_OK otherwise
  */
-HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage, float *maxTemp, float *minTemp, float *packVoltage, float* adjustedPackVoltage)
+HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage, float *maxTemp, float *minTemp, float *packVoltage, float* adjustedPackVoltage, bool *cellVoltageOutOfLimits)
 {
    HAL_StatusTypeDef rc = HAL_OK;
    float measure;
@@ -745,6 +881,7 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
    *minTemp = CELL_OVERTEMP;
    *packVoltage = 0;
    *adjustedPackVoltage = 0;
+   *cellVoltageOutOfLimits = false;
 
    // Unfortunately the thermistors may run slower than the cell voltage measurements
    static uint8_t thermistor_lag_counter = 0;
@@ -763,11 +900,11 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
       if (measure_high < limit_undervoltage) {
          ERROR_PRINT("Cell %d is undervoltage at %f Volts\n", i, measure_high);
          sendDTC_CRITICAL_CELL_VOLTAGE_LOW(i);
-         rc = HAL_ERROR;
+         *cellVoltageOutOfLimits = true;
       } else if (measure_low > limit_overvoltage) {
          ERROR_PRINT("Cell %d is overvoltage at %f Volts\n", i, measure_low);
          sendDTC_CRITICAL_CELL_VOLTAGE_HIGH(i);
-         rc = HAL_ERROR;
+         *cellVoltageOutOfLimits = true;
       } else if (!warning_dtc_sent && measure_high < LIMIT_LOWVOLTAGE_WARNING) {
          ERROR_PRINT("WARN: Cell %d is low voltage at %f Volts\n", i, measure_high);
          sendDTC_WARNING_CELL_VOLTAGE_LOW(i);
@@ -783,6 +920,10 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
       (*packVoltage) += measure_low;
    }
 
+   if (*cellVoltageOutOfLimits && !CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED) {
+      rc = HAL_ERROR;
+   }
+
    if(thermistor_lag_counter >= THERMISTOR_LAG_PASSES)
    {
        thermistorSweepComplete = true;
@@ -792,6 +933,17 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
             if (isDeadThermistorChannel(i)) {
                 continue;
             }
+
+            // A thermistor that newly reads 0 V: warn once and skip it, instead of counting -17 C as a real temp
+            if (isThermistorAt0V(i)) {
+                if (!warnedThermistorAt0V[i]) {
+                    ERROR_PRINT("WARN: Temp ch %d (battInfo #%d) reads %.1f C, input at 0 V, ignoring it\n",
+                                i, i + 1, TempChannel[i]);
+                    warnedThermistorAt0V[i] = true;
+                }
+                continue;
+            }
+            warnedThermistorAt0V[i] = false;
 
             measure = TempChannel[i];
                 
@@ -826,6 +978,11 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
             }
             if (measure < (*minTemp)) {(*minTemp) = measure;}
         }
+
+#if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
+        // NUM_THERMISTOR_MEASUREMENTS_PER_CYCLE reads every channel each pass, so each pass is one sweep
+        checkThermistorMuxSelectLines();
+#endif
    }
    else
    {
@@ -977,51 +1134,137 @@ HAL_StatusTypeDef setMaxChargeCurrent(float maxCurrent)
   return HAL_OK;
 }
 
-/**
- * @brief Sends the maximum charge current and voltage to the charger and waits
- * for the charger to start charging
- *
- * @return HAL_StatusTypeDef
- */
-HAL_StatusTypeDef startCharging()
-{
-    DEBUG_PRINT("Starting charge\n");
-#if IS_BOARD_F7 && defined(ENABLE_CHARGER)
-    return startChargerCommunication(maxChargeVoltage,
-                                     maxChargeCurrent, BATTERY_TASK_ID);
+/// Time the charger gets after its first start command to report that it sees the battery (StartingState 0) with no
+/// faults. On the charge cart it took about 4 s, and 3 s wasn't enough
+#define CHARGER_START_TIMEOUT_MS 10000
+/// The charger sends ChargeStatus about every second, so a status older than this means it has stopped sending
+#define CHARGER_STATUS_MAX_AGE_MS 3000
+/// How often the charger's status is printed, while waiting for it to start and while charging
+#define CHARGER_PRINT_PERIOD_MS 1000
+/// How often balanceCharge prints every AMS chip's die temperature
+#define DIE_TEMP_PRINT_PERIOD_MS 10000
+/// Added to maxChargeCurrent in every start command, as the old continueCharging always did
+#define CHARGER_CURRENT_COMMAND_OFFSET_A 0.2f
 
+/// One charging session's charger state, see serviceCharger
+typedef struct {
+    TickType_t startTick;     ///< When the session's first start command was sent
+    TickType_t lastPrintTick; ///< When the charger's status was last printed
+    bool ready;               ///< Has reported that it sees the battery with no faults since startTick
+} ChargerSession_t;
+
+typedef enum {
+    CHARGER_STARTING,        ///< Not ready yet, and still inside CHARGER_START_TIMEOUT_MS
+    CHARGER_RUNNING,         ///< Ready, and its latest status is recent with no faults
+    CHARGER_FAILED,          ///< Was ready, but now reports a fault or has stopped sending status
+    CHARGER_START_TIMED_OUT, ///< Never got ready within CHARGER_START_TIMEOUT_MS
+} ChargerServiceResult_t;
+
+/**
+ * @brief Sends the charger a start command with the charge limits. It needs one at least every second to keep
+ * charging, so balanceCharge sends one twice a pass
+ */
+static void sendChargerStartCommand(void)
+{
+#if IS_BOARD_F7 && defined(ENABLE_CHARGER)
+    sendChargerCommand(maxChargeVoltage, maxChargeCurrent + CHARGER_CURRENT_COMMAND_OFFSET_A,
+                       true /* start charging */);
 #endif
-    return HAL_OK;
 }
 
 /**
- * @brief Sends messages to the charger. The charger expects a message every
- * second so this needs to be repeatedly called during charging
- *
- * @return HAL_StatusTypeDef
+ * @brief Starts a charging session: sends the first start command and starts the charger's start timeout. Doesn't
+ * wait for the charger, so the cells keep being read while it starts up
  */
-HAL_StatusTypeDef continueCharging()
+static void startChargerSession(ChargerSession_t *session)
+{
+    DEBUG_PRINT("Starting charge, the charger has %lu s to start\n", (unsigned long)(CHARGER_START_TIMEOUT_MS / 1000));
+    session->startTick = xTaskGetTickCount();
+    session->lastPrintTick = session->startTick;
+    session->ready = false;
+    sendChargerStartCommand();
+}
+
+#if IS_BOARD_F7 && defined(ENABLE_CHARGER)
+/**
+ * @brief Prints the charger's latest status in two lines, the first starting with what
+ */
+static void printChargerSessionStatus(const char *what, const ChargerStatus *status, bool statusSinceStart,
+                                      uint32_t statusAgeMs, uint32_t sessionMs)
+{
+    const unsigned long seconds = sessionMs / 1000;
+    const unsigned long tenths = (sessionMs % 1000) / 100;
+    if (!statusSinceStart) {
+        DEBUG_PRINT("%s, %lu.%lu s in: no status from the charger since the first command\n", what, seconds, tenths);
+        return;
+    }
+    DEBUG_PRINT("%s, %lu.%lu s in: %.1f V, %.1f A (status %lu ms old)\n", what, seconds, tenths, status->voltage,
+                status->current, (unsigned long)statusAgeMs);
+    DEBUG_PRINT("  StartingState %u, CommunicationState %u, HWFail %u, OverTemp %u, InputVoltage %u\n",
+                (unsigned)status->StartingStatus, (unsigned)status->CommunicationState, (unsigned)status->HWFail,
+                (unsigned)status->OverTemp, (unsigned)status->InputVoltageStatus);
+}
+#endif
+
+/**
+ * @brief Sends the charger its start command and checks its latest status. Until the charger first reports that it
+ * sees the battery with no faults, a bad status only means it's still starting, for up to CHARGER_START_TIMEOUT_MS
+ *
+ * @return @ref ChargerServiceResult_t
+ */
+static ChargerServiceResult_t serviceCharger(ChargerSession_t *session)
 {
 #if IS_BOARD_F7 && defined(ENABLE_CHARGER)
-   ChargerStatus status;
+    sendChargerStartCommand();
 
-   sendChargerCommand(maxChargeVoltage, maxChargeCurrent + 0.2, true /* start charing */);
+    ChargerStatus status;
+    checkChargerStatus(&status);
+    const uint32_t statusAgeMs = chargerStatusAgeMs(); // UINT32_MAX if none has ever arrived
+    // After the status age, so a status that arrived since startTick is never older than the session
+    const TickType_t now = xTaskGetTickCount();
+    const uint32_t sessionMs = (now - session->startTick) * portTICK_PERIOD_MS;
+    // Only a status that arrived since the first command counts. The status starts out zeroed, which reads as OK, and
+    // one left over from before says nothing about the charger now
+    const bool statusSinceStart = statusAgeMs <= sessionMs;
+    const bool ok = statusSinceStart && statusAgeMs <= CHARGER_STATUS_MAX_AGE_MS && status.OverallState == CHARGER_OK;
+    const bool printDue = (now - session->lastPrintTick) >= pdMS_TO_TICKS(CHARGER_PRINT_PERIOD_MS);
 
-   if (checkChargerStatus(&status) != HAL_OK) {
-      ERROR_PRINT("Failed to get charger status\n");
-      return HAL_ERROR;
-   }
+    if (!session->ready) {
+        if (ok) {
+            session->ready = true;
+            session->lastPrintTick = now;
+            printChargerSessionStatus("Charger ready", &status, statusSinceStart, statusAgeMs, sessionMs);
+            return CHARGER_RUNNING;
+        }
+        if (sessionMs >= CHARGER_START_TIMEOUT_MS) {
+            ERROR_PRINT("Charger didn't start within %lu s\n", (unsigned long)(CHARGER_START_TIMEOUT_MS / 1000));
+            printChargerSessionStatus("Charger", &status, statusSinceStart, statusAgeMs, sessionMs);
+            if (statusSinceStart && status.StartingStatus) {
+                ERROR_PRINT("  StartingState 1: the charger doesn't see the battery at its output\n");
+            }
+            return CHARGER_START_TIMED_OUT;
+        }
+        if (printDue) {
+            session->lastPrintTick = now;
+            printChargerSessionStatus("Waiting for charger", &status, statusSinceStart, statusAgeMs, sessionMs);
+        }
+        return CHARGER_STARTING;
+    }
 
-   if (status.OverallState != CHARGER_OK) {
-      ERROR_PRINT("Charger Fail\n");
-      sendDTC_FATAL_BMU_Charger_ERROR();
-      return HAL_ERROR;
-   }
-
-   DEBUG_PRINT("Charge Current: %f\n", status.current);
-   DEBUG_PRINT("Charge Voltage: %f\n", status.voltage);
+    if (!ok) {
+        ERROR_PRINT("Charger failed while charging\n");
+        printChargerSessionStatus("Charger", &status, statusSinceStart, statusAgeMs, sessionMs);
+        return CHARGER_FAILED;
+    }
+    if (printDue) {
+        session->lastPrintTick = now;
+        printChargerSessionStatus("Charging", &status, statusSinceStart, statusAgeMs, sessionMs);
+    }
+    return CHARGER_RUNNING;
+#else
+    (void)session;
+    return CHARGER_RUNNING;
 #endif
-   return HAL_OK;
 }
 
 /**
@@ -1050,7 +1293,7 @@ HAL_StatusTypeDef stopBalance()
 #endif
     
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && defined(ENABLE_BALANCE)
-    if (batt_spi_wakeup(true) != HAL_OK) {
+    if (batt_spi_wakeup(false) != HAL_OK) {
         ERROR_PRINT("Failed to wake up boards\n");
         return HAL_ERROR;
     }
@@ -1064,6 +1307,17 @@ HAL_StatusTypeDef stopBalance()
 
 /// Array to store if a cell is balancing
 bool isCellBalancing[NUM_VOLTAGE_CELLS] = {0};
+
+/**
+ * Set by the balanceNow CLI command. Only used in balancing sessions without the charger: balances
+ * right away and ends the session once no cell needs balancing
+ */
+static volatile bool balanceNowRequested = false;
+
+void setBalanceNow(bool enable)
+{
+    balanceNowRequested = enable;
+}
 
 /**
  * @brief Stops all cells balancing, but stores which cells were balancing to
@@ -1107,7 +1361,7 @@ HAL_StatusTypeDef resumeBalance()
 #endif
 
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && defined(ENABLE_BALANCE)
-    if (batt_spi_wakeup(true) != HAL_OK) {
+    if (batt_spi_wakeup(false) != HAL_OK) {
         ERROR_PRINT("Failed to wake up boards\n");
         return HAL_ERROR;
     }
@@ -1138,7 +1392,7 @@ HAL_StatusTypeDef balance_cell(int cell, bool set)
   else batt_stop_balance_cell(cell);
 #endif
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && defined(ENABLE_BALANCE)
-    if (batt_spi_wakeup(true) != HAL_OK) {
+    if (batt_spi_wakeup(false) != HAL_OK) {
         ERROR_PRINT("Failed to wake up boards\n");
         return HAL_ERROR;
     }
@@ -1160,8 +1414,9 @@ HAL_StatusTypeDef balance_cell(int cell, bool set)
 float getSOCFromVoltage(float cellVoltage)
 {
     // mV per step 11.88
-    float VoltsPerLookup = (limit_overvoltage - limit_undervoltage) / (NUM_SOC_LOOKUP_VALS-1);
-    float lookupIndex = (cellVoltage - limit_undervoltage) / VoltsPerLookup;
+    // Use the fixed SOC range, not the fault limits, so changing a limit doesn't rescale SOC
+    float VoltsPerLookup = (LIMIT_HIGHVOLTAGE - LIMIT_LOWVOLTAGE) / (NUM_SOC_LOOKUP_VALS-1);
+    float lookupIndex = (cellVoltage - LIMIT_LOWVOLTAGE) / VoltsPerLookup;
     if (lookupIndex < 0) { lookupIndex = 0;}
     if (lookupIndex > (NUM_SOC_LOOKUP_VALS-1)) { lookupIndex = (NUM_SOC_LOOKUP_VALS-1);}
     int lookupIndexInt = (int)lookupIndex;
@@ -1180,6 +1435,36 @@ float getSOCFromVoltage(float cellVoltage)
     return soc;
 }
 
+/// The last BMU_ChargeEN_State sent, for the carCanStatus CLI command
+static volatile bool chargeEnEverSent = false;
+static volatile bool chargeEnLastOn = false;
+static volatile bool chargeEnLastQueued = false;
+static volatile TickType_t chargeEnLastTick = 0;
+
+/**
+ * @brief Sends BMU_ChargeEN_State, which tells the charge cart whether the BMU is charging, and records what was sent
+ */
+static void sendChargeEnState(bool on)
+{
+    ChargeEN_State = on ? ChargeEN_State_On : ChargeEN_State_Off;
+    const bool queued = (sendCAN_BMU_ChargeEN_State() == HAL_OK);
+    chargeEnLastOn = on;
+    chargeEnLastQueued = queued;
+    chargeEnLastTick = xTaskGetTickCount();
+    chargeEnEverSent = true;
+}
+
+bool getLastChargeEnSend(bool *on, bool *queued, uint32_t *ageMs)
+{
+    if (!chargeEnEverSent) {
+        return false;
+    }
+    *on = chargeEnLastOn;
+    *queued = chargeEnLastQueued;
+    *ageMs = (xTaskGetTickCount() - chargeEnLastTick) * portTICK_PERIOD_MS;
+    return true;
+}
+
 /**
  * @brief Performs balance charging.
  *
@@ -1187,26 +1472,40 @@ float getSOCFromVoltage(float cellVoltage)
  */
 ChargeReturn balanceCharge(Balance_Type_t using_charger)
 {
-    // Start charge
-    if (using_charger && startCharging() != HAL_OK) {
-        return CHARGE_ERROR;
+    // Start charge. The charger gets its start window while this loop keeps reading the cells
+    ChargerSession_t charger = {0};
+    if (using_charger) {
+        startChargerSession(&charger);
     }
 
     bool balancingCells = false; // Are we balancing any cell currently?
     uint32_t lastBalanceCheck = 0;
-    bool waitingForBalanceDone = false; // Set to true when receive stop but still balancing
+    bool balanceNowActive = false; // balanceNow override is being applied this loop
     uint32_t dbwTaskNotifications;
     float packVoltage;
     float adjustedPackVoltage;
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+    TickType_t lastDieTempPrintTick = xTaskGetTickCount() - pdMS_TO_TICKS(DIE_TEMP_PRINT_PERIOD_MS); // Print on pass 1
+#endif
 
     while (1) {
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+       // Let go of the AMS if the last loop left early with it locked, and let a waiting CLI command have it
+       batt_ams_unlock_and_yield();
+#endif
        /*
-        * Need to send msg to charger every second to continue charging
+        * The charger needs a start command at least every second to keep charging. One is sent here and one at the
+        * end of the pass, so the gaps are the end of pass delay, or the cell relaxation plus the AMS reads, not both
         */
-       if (using_charger && !waitingForBalanceDone) {
-              DEBUG_PRINT("Still Charging\n");
-          if (continueCharging() != HAL_OK) {
-             ERROR_PRINT("Failed to send charge continue message\n");
+       if (using_charger) {
+          const ChargerServiceResult_t chargerResult = serviceCharger(&charger);
+          if (chargerResult == CHARGER_START_TIMED_OUT) {
+             stopCharging();
+             stopBalance();
+             return CHARGE_ERROR;
+          }
+          if (chargerResult == CHARGER_FAILED) {
+             sendDTC_FATAL_BMU_Charger_ERROR();
              if (boundedContinue()) { continue; }
           }
        }
@@ -1220,32 +1519,69 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         DEBUG_PRINT("Max Cell Temp: %f\n", TempCellMax);
         DEBUG_PRINT("Avg Cell Temp: %f\n", avgTemp);
         DEBUG_PRINT("Min Cell Temp: %f\n", TempCellMin);
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        if (xTaskGetTickCount() - lastDieTempPrintTick >= pdMS_TO_TICKS(DIE_TEMP_PRINT_PERIOD_MS)) {
+            char dieTemps[72];
+            batt_format_die_temps(dieTemps, sizeof(dieTemps));
+            DEBUG_PRINT("Die temps C (* = no balancing): %s\n", dieTemps);
+            lastDieTempPrintTick = xTaskGetTickCount();
+        }
+#endif
         DEBUG_PRINT("__________________________________\n");
         /*
          * Perform cell reading, need to pause any ongoing balance in order to
          * get good voltage readings
          * After we have read, we can re-enable balancing on cells
          */
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_claim();
+#endif
         if (pauseBalance() != HAL_OK) {
             ERROR_PRINT("Failed to pause balance!\n");
             if (boundedContinue()) { continue; }
         }
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        // CLI commands can use the AMS while the cells relax
+        batt_ams_unlock();
+#endif
 
         // Check in before delay
         watchdogTaskCheckIn(BATTERY_TASK_ID);
         vTaskDelay(pdMS_TO_TICKS(CELL_RELAXATION_TIME_MS));
 
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_claim();
+#endif
+
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        // Restore any chip that reset, before this pass's conversions
+        recoverResetAmsChips();
+#endif
+
         if (readCellVoltagesAndTemps() != HAL_OK) {
             BatteryTaskFailure = READ_CELL_VOLTAGE_TEMPS_FAIL_BIT;
             sendCAN_BMU_BatteryChecks();
             ERROR_PRINT("Failed to read cell voltages and temperatures!\n");
-            if (boundedContinueRedCar()) { continue; }
+            if (boundedContinueAmsReadFail()) { continue; }
         }
 
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        bool diagnosticReadFailed;
+        if (batt_check_diagnostic_flags(&diagnosticReadFailed) != HAL_OK) {
+            BatteryTaskFailure = AMS_DIAGNOSTIC_FLAGS_FAIL_BIT;
+            sendCAN_BMU_BatteryChecks();
+            ERROR_PRINT("AMS diagnostic flags check failed!\n");
+            // A set flag only faults the AMS if its *_FAULT_ENABLED is 1 (ltc_chip.h)
+            if (diagnosticReadFailed ? boundedContinueAmsReadFail() : boundedContinueRedCar()) { continue; }
+        }
+#endif
+
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
-        if (checkForOpenCircuit() != HAL_OK) {
+        bool openWireReadFailed;
+        if (checkForOpenCircuit(&openWireReadFailed) != HAL_OK) {
             ERROR_PRINT("Open wire test failed!\n");
-            if (boundedContinueRedCar()) { continue; }
+            // A detected open wire always faults the AMS
+            if (openWireReadFailed ? boundedContinueAmsReadFail() : boundedContinueRedCar()) { continue; }
         }
 #endif
 
@@ -1258,11 +1594,17 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         /*
          * Safety checks for cells
          */
-        if (checkCellVoltagesAndTemps(
+        bool cellVoltageOutOfLimits;
+        HAL_StatusTypeDef cellCheckRc = checkCellVoltagesAndTemps(
                 ((float *)&VoltageCellMax), ((float *)&VoltageCellMin),
                 ((float *)&TempCellMax), ((float *)&TempCellMin),
-                &packVoltage, &adjustedPackVoltage) != HAL_OK)
-        {
+                &packVoltage, &adjustedPackVoltage, &cellVoltageOutOfLimits);
+        // With CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED, an under or overvoltage cell stops charging and takes HV down
+        // without faulting the AMS
+        if (CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED && cellVoltageOutOfLimits) {
+            if (boundedContinue()) { continue; }
+        }
+        if (cellCheckRc != HAL_OK) {
             if (boundedContinueRedCar()) { continue; }
         }
 
@@ -1270,9 +1612,22 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
          * Check if we should balance any cells
          * Only balance above a minimum voltage
          */
-        if (VoltageCellMin >= BALANCE_START_VOLTAGE || !using_charger)
+        // balanceNow only applies without the charger. When just requested, skip the recheck wait
+        bool forceBalanceCheck = !using_charger && balanceNowRequested && !balanceNowActive;
+        balanceNowActive = !using_charger && balanceNowRequested;
+
+        if (using_charger && !BALANCE_WHILE_CHARGING_ENABLED)
         {
-            if (xTaskGetTickCount() - lastBalanceCheck
+            // Balancing while charging is disabled, make sure nothing is left balancing
+            balancingCells = false;
+            if (stopBalance() != HAL_OK) {
+                ERROR_PRINT("Failed to stop balance\n");
+                if (boundedContinue()) { continue; }
+            }
+        }
+        else if (VoltageCellMin >= BALANCE_START_VOLTAGE || !using_charger)
+        {
+            if (forceBalanceCheck || xTaskGetTickCount() - lastBalanceCheck
                 > pdMS_TO_TICKS(BALANCE_RECHECK_PERIOD_MS))
             {
                 balancingCells = false;
@@ -1292,7 +1647,8 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 #if PRINT_PER_CELL_BALANCE_STATE
                     DEBUG_PRINT("Cell %d Min SOC: %f, Current Voltage: %f, Current SOC: %f\n", cell, minCellSOC, AdjustedVoltageCell[cell], cellSOC);
 #endif
-                    if (cellSOC - minCellSOC > BALANCE_MIN_SOC_DELTA) {
+                    // Cells without a discharge path, or next to a bad sense tap, are never balanced
+                    if (cellSOC - minCellSOC > BALANCE_MIN_SOC_DELTA && batt_cell_can_balance(cell)) {
 #if PRINT_PER_CELL_BALANCE_STATE
                         DEBUG_PRINT("Balancing cell %d\n", cell);
 #endif
@@ -1312,7 +1668,7 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
                 batt_set_disharge_timer(DT_30_SEC);
 #endif
-                if (batt_spi_wakeup(true) != HAL_OK) {
+                if (batt_spi_wakeup(false) != HAL_OK) {
                     ERROR_PRINT("Failed to wake up boards\n");
                     stopBalance();
                     return CHARGE_ERROR;
@@ -1324,6 +1680,15 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
                 DEBUG_PRINT("Sent config to AMS boards\n");
 
                 lastBalanceCheck = xTaskGetTickCount();
+
+                // balanceNow stops by itself once every cell that can be balanced is within
+                // BALANCE_MIN_SOC_DELTA of the lowest cell
+                if (balanceNowActive && !balancingCells) {
+                    DEBUG_PRINT("balanceNow: cells balanced, stopping\n");
+                    balanceNowRequested = false;
+                    stopBalance();
+                    return CHARGE_DONE;
+                }
             }
         } else {
             balancingCells = false;
@@ -1336,9 +1701,23 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 
         /*
          * Check if we are done charging/balancing
+         * If any cell can't be balanced, nothing can bring it back down, so stop as soon as the
+         * highest cell is full instead of waiting for the lowest cell and for balancing to finish
          */
-        if (using_charger && getSOCFromVoltage(VoltageCellMin) >= CHARGE_STOP_SOC && !balancingCells) {
+        bool canBalanceAllCells = BALANCE_WHILE_CHARGING_ENABLED && !NO_DISCHARGE_CELLS_ENABLED
+                                  && !DO_NOT_BALANCE_CELLS_ENABLED;
+        float chargeStopCellVoltage = canBalanceAllCells ? VoltageCellMin : VoltageCellMax;
+        bool reachedStopSOC = getSOCFromVoltage(chargeStopCellVoltage) >= CHARGE_STOP_SOC
+                              && (!balancingCells || !canBalanceAllCells);
+        // Hard cap on the highest cell, whatever the balancing mode
+        bool reachedMaxCellVoltage = VoltageCellMax >= CHARGE_MAX_CELL_VOLTAGE;
+        if (using_charger && (reachedStopSOC || reachedMaxCellVoltage)) {
             DEBUG_PRINT("Done charging\n");
+            if (reachedMaxCellVoltage) {
+                DEBUG_PRINT("Max cell %f V reached charge limit %f V\n", VoltageCellMax, CHARGE_MAX_CELL_VOLTAGE);
+            }
+            // Partial balancing may still be running when we stop on the highest cell
+            stopBalance();
             if (using_charger && stopCharging() != HAL_OK) {
                 return CHARGE_ERROR;
             }
@@ -1356,36 +1735,27 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 
         if (rc == pdTRUE) {
             if (dbwTaskNotifications & (1<<BATTERY_STOP_NOTIFICATION)) {
+                /*
+                 * A stop ends the session right away, balancing included. It used to keep balancing until the cells
+                 * were balanced, in the charging state with HV up, and with 100 ohm bleed resistors that can take
+                 * days. Balancing doesn't need HV, so a balance session from HV disable is the way to keep going.
+                 * If the stop write fails, the chips' discharge timer (DT_30_SEC) still ends the balancing
+                 */
                 DEBUG_PRINT("Stopping charge\n");
-                if (using_charger && stopCharging() != HAL_OK) {
-                    stopBalance();
-                    return CHARGE_ERROR;
+                if (using_charger) {
+                    stopCharging();
                 }
-                else if (!using_charger) // CLI command to stop was called
-                {
-                    stopBalance();
-                    return CHARGE_STOPPED;
+                if (stopBalance() != HAL_OK) {
+                    ERROR_PRINT("Failed to stop balance, the discharge timer will\n");
                 }
-                else if (balancingCells) {
-                    DEBUG_PRINT("Balance ongoing, waiting for finish\n");
-                    waitingForBalanceDone = true;
-                } else {
-                    DEBUG_PRINT("Not balancing, can stop safely\n");
-                    return CHARGE_DONE;
-                }
+                // A charge has to end in CHARGE_DONE: the FSM answers CHARGE_STOPPED with another stop request and
+                // stays in the charging state
+                return using_charger ? CHARGE_DONE : CHARGE_STOPPED;
             } else if (dbwTaskNotifications & (1<<CHARGE_START_NOTIFICATION)) {
                 DEBUG_PRINT("Received charge start, but already charging\n");
             } else {
                 DEBUG_PRINT("Received invalid notification\n");
             }
-        }
-
-        /*
-         * Check if we are waiting for balance to finish before stop
-         */
-        if (waitingForBalanceDone && !balancingCells) {
-            DEBUG_PRINT("Balance ended, stopping charge\n");
-            return CHARGE_STOPPED;
         }
 
         StateBatteryPowerHV = calculateStateOfPower();
@@ -1416,6 +1786,13 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
         /* !!! Change the check in in bounded continue as well if you change
          * this */
         watchdogTaskCheckIn(BATTERY_TASK_ID);
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_unlock();
+#endif
+        // The pass's second charger command, see the top of the loop
+        if (using_charger) {
+            sendChargerStartCommand();
+        }
         vTaskDelay(pdMS_TO_TICKS(BATTERY_CHARGE_TASK_PERIOD_MS));
     }
 
@@ -1430,12 +1807,12 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
  * @return true if close to red zone, false otherwise
  */
 bool hvDownCloseToRed(float maxCell, float minCell, float maxTemp) {
-    if (maxCell > DEFAULT_LIMIT_OVERVOLTAGE - 0.1) {
+    if (maxCell > CLOSE_TO_RED_MAX_CELL_VOLTAGE) {
         DEBUG_PRINT("max cell");
         return true;
     }
 
-    if (minCell < DEFAULT_LIMIT_UNDERVOLTAGE + 0.15) {
+    if (minCell < CLOSE_TO_RED_MIN_CELL_VOLTAGE) {
         DEBUG_PRINT("min cell");
         return true;
     }
@@ -1460,6 +1837,9 @@ void batteryTask(void *pvParameter)
     }
 
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
+    // Before the CLI can run a command: it's low priority, this task is realtime
+    batt_ams_lock_init();
+    batt_ams_claim();
     DEBUG_PRINT("Starting battery init\n");
     HAL_StatusTypeDef ret = HAL_ERROR;
     for(int num_tries = 0; num_tries < START_NUM_TRIES; num_tries++)
@@ -1470,6 +1850,7 @@ void batteryTask(void *pvParameter)
             break;
         }
     }
+    batt_ams_unlock();
     if(ret != HAL_OK)
     {
         BatteryTaskFailure = BATTERY_START_FAIL_BIT;
@@ -1497,6 +1878,11 @@ void batteryTask(void *pvParameter)
     uint32_t dbwTaskNotifications;
     while (1)
     {
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        // Let go of the AMS if a pass, or balanceCharge, left early with it locked, and let a waiting CLI command
+        // have it
+        batt_ams_unlock_and_yield();
+#endif
         /*
          * Check if we should start charging
          */
@@ -1511,8 +1897,7 @@ void batteryTask(void *pvParameter)
                 
                 if (dbwTaskNotifications & (1<<CHARGE_START_NOTIFICATION))
                 {
-                    ChargeEN_State = ChargeEN_State_On;
-                    sendCAN_BMU_ChargeEN_State();
+                    sendChargeEnState(true);
                 }
                 if (HAL_OK != watchdogTaskChangeTimeout(BATTERY_TASK_ID,
                                                         2*BATTERY_CHARGE_TASK_PERIOD_MS))
@@ -1534,6 +1919,9 @@ void batteryTask(void *pvParameter)
                         ERROR_PRINT("Processing unknown notification in batteryTask\n");
                         chargeRc = CHARGE_ERROR;
                     }
+
+                    // balanceNow only lasts for one charge/balance session
+                    setBalanceNow(false);
 
                     if (HAL_OK != watchdogTaskChangeTimeout(BATTERY_TASK_ID,
                                                             2*BATTERY_TASK_PERIOD_MS))
@@ -1557,8 +1945,7 @@ void batteryTask(void *pvParameter)
                 }
                 if (dbwTaskNotifications & (1<<CHARGE_START_NOTIFICATION))
                 {
-                    ChargeEN_State = ChargeEN_State_Off;
-                    sendCAN_BMU_ChargeEN_State();
+                    sendChargeEnState(false);
                 }
             }
             else if (dbwTaskNotifications & (1<<BATTERY_STOP_NOTIFICATION)) {
@@ -1567,12 +1954,25 @@ void batteryTask(void *pvParameter)
                 DEBUG_PRINT("Received invalid notification\n");
             }
         }
+
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
-        if (checkForOpenCircuit() != HAL_OK) {
+        // Keep CLI commands off the AMS until this pass's reads are done
+        batt_ams_claim();
+#endif
+
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        // Restore any chip that reset, before this pass's conversions
+        recoverResetAmsChips();
+#endif
+
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        bool openWireReadFailed;
+        if (checkForOpenCircuit(&openWireReadFailed) != HAL_OK) {
             BatteryTaskFailure = OPEN_CIRCUIT_FAIL_BIT;
             sendCAN_BMU_BatteryChecks();
             ERROR_PRINT("Open wire test failed!\n");
-            if (boundedContinueRedCar()) { continue; }
+            // A detected open wire always faults the AMS
+            if (openWireReadFailed ? boundedContinueAmsReadFail() : boundedContinueRedCar()) { continue; }
         }
 #endif
 
@@ -1581,19 +1981,37 @@ void batteryTask(void *pvParameter)
             BatteryTaskFailure = READ_CELL_VOLTAGE_TEMPS_FAIL_BIT;
             sendCAN_BMU_BatteryChecks();
             ERROR_PRINT("Failed to read cell voltages and temperatures!\n");
-            if (boundedContinueRedCar()) { continue; }
+            if (boundedContinueAmsReadFail()) { continue; }
         }
 #endif
+
+#if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        bool diagnosticReadFailed;
+        if (batt_check_diagnostic_flags(&diagnosticReadFailed) != HAL_OK) {
+            BatteryTaskFailure = AMS_DIAGNOSTIC_FLAGS_FAIL_BIT;
+            sendCAN_BMU_BatteryChecks();
+            ERROR_PRINT("AMS diagnostic flags check failed!\n");
+            // A set flag only faults the AMS if its *_FAULT_ENABLED is 1 (ltc_chip.h)
+            if (diagnosticReadFailed ? boundedContinueAmsReadFail() : boundedContinueRedCar()) { continue; }
+        }
+#endif
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        batt_ams_unlock();
+#endif
         //  read the voltages and temps for close to red checks
+        bool cellVoltageOutOfLimits;
         HAL_StatusTypeDef ret = checkCellVoltagesAndTemps(
               ((float *)&VoltageCellMax), ((float *)&VoltageCellMin),
               ((float *)&TempCellMax), ((float *)&TempCellMin),
-              &packVoltage, &adjustedPackVoltage);
-        
-        if (hvDownCloseToRed(VoltageCellMax, VoltageCellMin, TempCellMax)){
+              &packVoltage, &adjustedPackVoltage, &cellVoltageOutOfLimits);
+
+        // With CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED, an under or overvoltage cell takes HV down (or keeps it from
+        // coming up) like close to red, without faulting the AMS
+        if ((CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED && cellVoltageOutOfLimits)
+            || hvDownCloseToRed(VoltageCellMax, VoltageCellMin, TempCellMax)){
             BatteryTaskFailure = CLOSE_TO_RED_FAIL_BIT;
             sendCAN_BMU_BatteryChecks();
-            ERROR_PRINT("Going HV Down close to edge");
+            ERROR_PRINT("Going HV Down close to edge\n");
             if (boundedContinue()) { continue; }
         }
 
@@ -1645,6 +2063,11 @@ void batteryTask(void *pvParameter)
         /*!!! Change the check in in bounded continue as well if you change
          * this */
         watchdogTaskCheckIn(BATTERY_TASK_ID);
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        // A pass takes longer than BATTERY_TASK_PERIOD_MS, so the delay below often doesn't sleep at all. Step aside
+        // here if a CLI command is waiting for the AMS
+        batt_ams_unlock_and_yield();
+#endif
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(BATTERY_TASK_PERIOD_MS));
     }
 }

@@ -22,5 +22,7 @@ HAL_StatusTypeDef checkAllHeartbeats();
 void enableHeartbeat();
 void disableHeartbeat();
 void printHeartbeatStatus();
+// How long ago the last charge cart heartbeat frame arrived. False if none has arrived since boot
+bool getChargeCartHeartbeatAgeMs(uint32_t *ageMs);
 
 #endif /* end of include guard: CANHEARTBEAT_H */

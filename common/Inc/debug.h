@@ -118,5 +118,8 @@ extern uint8_t isUartOverCanEnabled;
 
 HAL_StatusTypeDef debugInit();
 HAL_StatusTypeDef uartStartReceiving(UART_HandleTypeDef *huart);
+// Weak hooks around each CLI command call, see debug.c
+void cliCommandStart(void);
+void cliCommandEnd(void);
 
 #endif /* define(__DEBUG_H) */

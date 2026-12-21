@@ -121,4 +121,13 @@ typedef enum taskId_e{
 
 #define CONSOLE_PRINT_ON
 
+/*
+ * Set to 1 when flashing the charge cart's BMU. Must be 0 on the car
+ * - The car-only IL points (BOTS, BSPD) always read OK. The rest are wired on the cart and still checked: CBRB is
+ *   the IMD latch there (the cart harness jumpers IL F to IL G), and TSMS goes through the cart's breakout
+ * - CBRB dropping is an HV fault, not a cockpit BRB press, since the cart has no cockpit BRB
+ * - Heartbeat checks are off from boot, since the PDU, VCU and DCU aren't there
+ */
+#define CHARGE_CART_MODE (0)
+
 #endif /* __BSP_H */

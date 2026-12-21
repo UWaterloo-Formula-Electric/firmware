@@ -148,6 +148,28 @@ void watchdogSignalError(uint32_t id)
     }
 }
 
+/*
+ * Says why an FSM task missed its check in: its event queue was full, it was stuck handling one event, or it had
+ * events waiting but never got the CPU because higher priority tasks kept it busy. Only before the first error,
+ * like watchdogSignalError's own print
+ */
+static void printFsmMissDetail(const TaskNode *node, const char *problem, uint32_t ticks)
+{
+    if (signaledError) {
+        return;
+    }
+    const FSM_Handle_Struct *fsm = node->fsmHandle;
+    const TickType_t now = xTaskGetTickCount();
+    ERROR_PRINT("WD: FSM task %lu %s %lu ticks, at tick %lu, state %lu, %lu events queued\n", node->id, problem,
+                ticks, (uint32_t)now, fsm->state, (uint32_t)uxQueueMessagesWaiting(fsm->eventQueue));
+    if (fsm->processingEvent) {
+        ERROR_PRINT("WD: FSM stuck handling event %lu for %lu ticks\n", fsm->currentEvent,
+                    (uint32_t)(now - fsm->eventStartTick));
+    } else if (uxQueueMessagesWaiting(fsm->eventQueue) > 0) {
+        ERROR_PRINT("WD: FSM has events waiting but isn't running, higher priority tasks have the CPU\n");
+    }
+}
+
 HAL_StatusTypeDef watchdogSendEventToFSM(FSM_Handle_Struct *fsmHandle)
 {
     return fsmSendEvent(fsmHandle, WATCHDOG_REQUEST_EVENT_NUM, 0);
@@ -185,6 +207,7 @@ void watchdogTask(void *pvParameters)
                 if (node->fsmCheckInRequestTimeTicks == 0) {
                     if (watchdogSendEventToFSM(node->fsmHandle) != HAL_OK)
                     {
+                        printFsmMissDetail(node, "queue full, last check in", curTick - node->lastCheckInTicks);
                         watchdogSignalError(node->id);
                     }
                     node->fsmCheckInRequestTimeTicks = curTick;
@@ -193,12 +216,15 @@ void watchdogTask(void *pvParameters)
                     if (node->lastCheckInTicks >= node->fsmCheckInRequestTimeTicks) {
                         // Check if timeout occured
                         if (node->lastCheckInTicks - node->fsmCheckInRequestTimeTicks > node->timeoutTicks) {
+                            printFsmMissDetail(node, "answered late, after",
+                                               node->lastCheckInTicks - node->fsmCheckInRequestTimeTicks);
                             watchdogSignalError(node->id);
                         }
                         node->fsmCheckInRequestTimeTicks = 0;
                     } else {
                         // We didn't receive a response, check timeout
                         if (curTick - node->fsmCheckInRequestTimeTicks > node->timeoutTicks) {
+                            printFsmMissDetail(node, "no answer for", curTick - node->fsmCheckInRequestTimeTicks);
                             watchdogSignalError(node->id);
                         }
                     }
@@ -239,8 +265,13 @@ void watchdogTask(void *pvParameters)
 }
 
 uint8_t wdReset = 0;
+
+// RCC->CSR as it was at boot, before checkForWDReset clears the reset flags, for printResetCause
+static uint32_t resetFlagsAtBoot = 0;
+
 void checkForWDReset()
 {
+    resetFlagsAtBoot = RCC->CSR;
     if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST)) {
         wdReset = 1;
     } else {
@@ -249,8 +280,66 @@ void checkForWDReset()
     __HAL_RCC_CLEAR_RESET_FLAGS();
 }
 
+/*
+ * Why the last reset happened, most specific first. Several flags are set together: every reset also sets PIN
+ * (the chip drives NRST itself), and on F7 a power on also sets BOR, so a brownout is BOR without POR.
+ * Note on F7, BOR resets only happen if a BOR level is set in the option bytes (default is off)
+ */
+static const char *resetCauseName(uint32_t csr)
+{
+    if (csr & RCC_CSR_IWDGRSTF) return "independent watchdog";
+    if (csr & RCC_CSR_WWDGRSTF) return "window watchdog";
+    if (csr & RCC_CSR_SFTRSTF) return "software (reset command)";
+    if (csr & RCC_CSR_LPWRRSTF) return "low power";
+#ifdef RCC_CSR_OBLRSTF
+    if (csr & RCC_CSR_OBLRSTF) return "option byte load";
+#endif
+#ifdef RCC_CSR_V18PWRRSTF
+    if (csr & RCC_CSR_V18PWRRSTF) return "1.8 V domain power";
+#endif
+    if (csr & RCC_CSR_PORRSTF) return "power on (supply was lost)";
+#ifdef RCC_CSR_BORRSTF
+    if (csr & RCC_CSR_BORRSTF) return "brownout (supply dipped)";
+#endif
+    if (csr & RCC_CSR_PINRSTF) return "reset pin (NRST: debugger, button, or noise)";
+    return "unknown";
+}
+
+void formatResetCause(char *buf, size_t len)
+{
+    const uint32_t csr = resetFlagsAtBoot;
+    snprintf(buf, len, "Reset cause: %s. Flags:%s%s%s%s%s%s%s%s%s (CSR 0x%08lX)\n", resetCauseName(csr),
+             (csr & RCC_CSR_LPWRRSTF) ? " LPWR" : "",
+             (csr & RCC_CSR_WWDGRSTF) ? " WWDG" : "",
+             (csr & RCC_CSR_IWDGRSTF) ? " IWDG" : "",
+             (csr & RCC_CSR_SFTRSTF) ? " SFT" : "",
+             (csr & RCC_CSR_PORRSTF) ? " POR" : "",
+             (csr & RCC_CSR_PINRSTF) ? " PIN" : "",
+#ifdef RCC_CSR_BORRSTF
+             (csr & RCC_CSR_BORRSTF) ? " BOR" : "",
+#else
+             "",
+#endif
+#ifdef RCC_CSR_OBLRSTF
+             (csr & RCC_CSR_OBLRSTF) ? " OBL" : "",
+#else
+             "",
+#endif
+#ifdef RCC_CSR_V18PWRRSTF
+             (csr & RCC_CSR_V18PWRRSTF) ? " V18PWR" : "",
+#else
+             "",
+#endif
+             csr);
+}
+
 void printWDResetState()
 {
+    char resetCause[100];
+    formatResetCause(resetCause, sizeof(resetCause));
+    printf("%s", resetCause);
+
+
     if (wdReset) {
 #ifndef DISABLE_CAN_FEATURES
         // Need to start CAN here since it won't be started already

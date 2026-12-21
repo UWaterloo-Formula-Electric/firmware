@@ -10,6 +10,8 @@
 
 #include "canReceive.h"
 
+#include <string.h>
+
 #include "userCan.h"
 #include "bsp.h"
 #include "debug.h"
@@ -76,22 +78,65 @@ void CAN_Msg_UartOverCanConfig_Callback()
 	isUartOverCanEnabled = UartOverCanConfigSignal & 0x2;	
 }
 
+// The last frame of each IVT result, for the ivtStatus CLI command. The generated IVT_Result_state and IVT_MsgCount
+// are shared by every IVT frame, so each callback copies them straight after its own frame set them
+static volatile IvtResultRecord_t ivtResults[IVT_RESULT_COUNT];
+
+static void recordIvtResult(IvtResult_t which, float value)
+{
+    volatile IvtResultRecord_t *record = &ivtResults[which];
+    record->value = value;
+    record->state = (uint8_t)IVT_Result_state;
+    record->msgCount = (uint8_t)IVT_MsgCount;
+    record->lastTick = xTaskGetTickCountFromISR();
+    record->frames++;
+}
+
+void ivtGetResult(IvtResult_t which, IvtResultRecord_t *out)
+{
+    if (which >= IVT_RESULT_COUNT) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    // The CAN callbacks write these from the receive interrupt
+    taskENTER_CRITICAL();
+    out->value = ivtResults[which].value;
+    out->state = ivtResults[which].state;
+    out->msgCount = ivtResults[which].msgCount;
+    out->lastTick = ivtResults[which].lastTick;
+    out->frames = ivtResults[which].frames;
+    taskEXIT_CRITICAL();
+}
+
 void CAN_Msg_IVT_Result_U1_Callback()
 {
+    recordIvtResult(IVT_RESULT_U1, IVT_U1);
     Vbus = IVT_U1;
     publishBusVoltage(&Vbus);
 }
 
 void CAN_Msg_IVT_Result_U2_Callback()
 {
+    recordIvtResult(IVT_RESULT_U2, IVT_U2);
     Vbatt = IVT_U2;
     publishBattVoltage(&Vbatt);
+}
+
+void CAN_Msg_IVT_Result_U3_Callback()
+{
+    recordIvtResult(IVT_RESULT_U3, IVT_U3);
+}
+
+void CAN_Msg_IVT_Result_T_Callback()
+{
+    recordIvtResult(IVT_RESULT_T, IVT_T);
 }
 
 // As of 2026-04-29, it was discovered that the IVT shunt is reverse,
 // So IVT_I is negative when running the car (or precharge)
 void CAN_Msg_IVT_Result_I_Callback()
 {
+    recordIvtResult(IVT_RESULT_I, IVT_I);
     Ibus = -1 * IVT_I;
     publishBusCurrent(&Ibus);
 }
