@@ -59,6 +59,8 @@ HAL_StatusTypeDef registerTaskToWatch(uint32_t id, uint32_t timeoutTicks,
     if (timeoutTicks == 0) return HAL_ERROR;
 
     TaskNode *node = (TaskNode *)pvPortMalloc(sizeof(TaskNode));
+    if (node == NULL) return HAL_ERROR;
+    node->next = NULL; // heap memory is not zeroed: without this the list only ended by luck
     node->id = id;
     node->timeoutTicks = timeoutTicks;
     node->lastCheckInTicks = xTaskGetTickCount();
@@ -71,6 +73,8 @@ HAL_StatusTypeDef registerTaskToWatch(uint32_t id, uint32_t timeoutTicks,
         node->fsmHandle = NULL;
     }
 
+    // Tasks register themselves as they start, so two of them can be in here at once
+    taskENTER_CRITICAL();
     if (tasksToWatchList == NULL) {
         tasksToWatchList = node;
     } else {
@@ -78,6 +82,7 @@ HAL_StatusTypeDef registerTaskToWatch(uint32_t id, uint32_t timeoutTicks,
         while (n->next != NULL) {n = n->next;}
         n->next = node;
     }
+    taskEXIT_CRITICAL();
 
     return HAL_OK;
 }
@@ -183,6 +188,10 @@ void watchdogTask(void *pvParameters)
     uint32_t lastHeartbeatTick = 0;
 #endif
 #endif
+
+    // Nothing has fed the watchdog since main() started it, and canStart() below can wait up to 10 ms for the bus
+    // (11 recessive bits in a row) out of a watchdog period that can be as short as 14 ms
+    watchdogRefresh();
 
 #ifndef DISABLE_CAN_FEATURES
     if (canStart(&CAN_HANDLE) != HAL_OK)

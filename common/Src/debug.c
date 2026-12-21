@@ -160,7 +160,8 @@ void cliTask(void *pvParameters)
                 or carriage return, so it is accepted as part of the input and
                 placed into the input buffer.  When a \n is entered the complete
                 string will be passed to the command interpreter. */
-                if( rxIndex < INPUT_BUFFER_SIZE )
+                // The last byte stays 0: the command interpreter needs a terminated string
+                if( rxIndex < (INPUT_BUFFER_SIZE - 1) )
                 {
                     rxString[ rxIndex ] = rxBuffer;
                     rxIndex++;
@@ -516,7 +517,10 @@ void printTask(void *pvParameters)
     {
         if (xQueueReceive(printQueue, (uint8_t*) buffer, portMAX_DELAY) == pdTRUE)
         {
-            uint64_t len = strlen(buffer);
+            // A full buffer has no terminator (the CLI's help command copies help strings with strncpy), and strlen
+            // would then run on into the stack and print whatever is there
+            const char *end = memchr(buffer, '\0', sizeof(buffer));
+            uint64_t len = (end != NULL) ? (uint64_t)(end - buffer) : sizeof(buffer);
             HAL_UART_Transmit(&DEBUG_UART_HANDLE, (uint8_t*) buffer, len, UART_PRINT_TIMEOUT);
 
         #ifndef DISABLE_CAN_FEATURES

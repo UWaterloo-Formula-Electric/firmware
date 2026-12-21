@@ -103,6 +103,9 @@ void _handleError(char *file, int line)
   }
 #else
   if (!errorOccured) {
+    // Set first: sending the DTCs and the callback below can themselves end up in handleError() (a failed print
+    // or CAN send), and with the flag still clear that call came straight back in here
+    errorOccured = true;
 #if !BOARD_IS_WSB(BOARD_ID)
     HAL_GPIO_WritePin(ERROR_LED_PORT, ERROR_LED_PIN, GPIO_PIN_SET);
 #endif
@@ -115,7 +118,6 @@ void _handleError(char *file, int line)
 #endif
     // Trigger whatever error handling this board has
     DTC_Fatal_Callback(BOARD_ID);
-    errorOccured = true;
   }
 #endif
 }
