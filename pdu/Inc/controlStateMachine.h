@@ -14,15 +14,6 @@ typedef enum Main_PDU_States_t {
     STATE_ANY, // Must be the last state
 } Main_PDU_States_t;
 
-char PDU_Main_States_String[][25]={
-    "Boards Off", 
-    "Boards On", 
-    "Warning Critical", 
-    "Critical Failure",
-    "Motors on",
-    "Motors off"
-};
-
 typedef enum MAIN_PDU_Events_t {
     EV_Init = 0,
     EV_HV_CriticalFailure,
@@ -38,9 +29,10 @@ extern FSM_Handle_Struct mainFsmHandle;
 HAL_StatusTypeDef mainControlInit();
 HAL_StatusTypeDef turnBoardsOn();
 HAL_StatusTypeDef turnBoardsOff();
-void toggleChannel(uint8_t channel, uint8_t On);
-bool isChannelOn(uint8_t channel);     // reads back the channel's IN pin
 void mainControlTask(void *pvParameters);
+
+// Name of a Main_PDU_States_t value, for printing ("Unknown" if it is out of range)
+const char *mainStateName(uint32_t state);
 
 // Watchdog Task IDs - not sure where else to put these
 #define MAIN_CONTROL_TASK_ID 1
