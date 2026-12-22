@@ -94,9 +94,9 @@ extern TIM_HandleTypeDef htim2;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-  // The only NMI source enabled is the clock security system (crystal failure). This calls HAL_RCC_CSSCallback()
-  // in bootSafety.c and clears the flag; without the clear the NMI would fire for ever.
-  HAL_RCC_NMI_IRQHandler();
+  while (1)   // the crystal failed, the watchdog resets us and bootSafetyCheckClock() uses the internal oscillator
+  {
+  }
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
 
@@ -109,8 +109,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-  // Store where it happened (printed at the next boot), then spin below until the watchdog resets the board
-  bootSafetyHardFault((uint32_t)__builtin_return_address(0));
+  bootSafetySaveCrash(CRASH_HARD_FAULT);   // the watchdog resets us from the loop below
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {

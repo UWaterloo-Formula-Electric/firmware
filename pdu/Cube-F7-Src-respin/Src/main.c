@@ -109,7 +109,7 @@ __weak void userInit() {}
 int main(void)
 {
   /* USER CODE BEGIN 1 */
-  bootSafetyCheckReset();   // counts watchdog resets in a row; must run before checkForWDReset() clears the flags
+  bootSafetyCheckReset();   // has to run before checkForWDReset() clears the reset flags
   checkForWDReset();
   /* USER CODE END 1 */
 
@@ -126,7 +126,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-  bootSafetyCheckClock();   // crystal did not start: same 200 MHz from the internal oscillator instead of a dead PDU
+  bootSafetyCheckClock();   // uses the internal oscillator if the crystal didn't start
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -144,9 +144,7 @@ int main(void)
   MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
   userInit();
-  // Not printWDResetState() + handleWatchdogReset(): those stop the board for good after a watchdog reset, and a
-  // stopped PDU is a car with no VCU, BMU or brake light. See bootSafety.h for what the PDU does instead.
-  bootSafetyPrintReport();
+  // No handleWatchdogReset() like the other boards, that stops the PDU for good after a crash. See bootSafety.h
   /* USER CODE END 2 */
 
   /* Call init function for freertos objects (in freertos.c) */
@@ -260,11 +258,9 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
-  if (!bootSafetyRtosRunning())
+  if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED)
   {
-    // handleError() sends DTCs through the CAN queues and an event to the state machine. Before the RTOS runs
-    // those do not exist (or are not serviced) and it ended in endless recursion. Count it, report it later.
-    bootSafetyEarlyError();
+    bootSafetyEarlyError();   // handleError() needs the RTOS, so this is reported once it is running
     return;
   }
   handleError();

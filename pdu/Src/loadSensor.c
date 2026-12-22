@@ -40,7 +40,7 @@
 #define ADC3_RESTART_DTC_PERIOD_MS  10000
 #define SENSE_INVALID_SCANS         10      // scans in a row with no ADC reading before it is a fault
 
-#define ZERO_FILTER_ALPHA           0.1f
+#define ZERO_FILTER_ALPHA           0.1f    // how much of each new zero reading goes into the average
 #define DIAG_PUBLISH_PERIOD_MS      1000
 #define CAN_MAX_CHANNEL_CURRENT_A   65.535f // ChannelCurrent* signals are 16 bit mA
 
@@ -202,14 +202,14 @@ static float clampf(float value, float low, float high)
 static float countsToAmps(PDU_Channels_t channel, float counts)
 {
     SwitchType_t type = CHANNEL_CFG[channel].type;
-    float net = counts - zeroCounts - ZERO_CURRENT_OFFSET[type];
-    return (net > 0.0f) ? (net * AMPS_PER_COUNT[type]) : 0.0f;
+    float net = counts - zeroCounts - ZERO_CURRENT_OFFSET[type];    // remove what the ADC and the switch read at 0 A
+    return (net > 0.0f) ? (net * AMPS_PER_COUNT[type]) : 0.0f;    // noise can put it just below 0, a load can't draw negative current
 }
 
 static float ampsToCounts(PDU_Channels_t channel, float amps)
 {
     SwitchType_t type = CHANNEL_CFG[channel].type;
-    return clampf((amps / AMPS_PER_COUNT[type]) + ZERO_CURRENT_OFFSET[type], 0.0f, ADC3_FULL_SCALE - 1.0f);
+    return clampf((amps / AMPS_PER_COUNT[type]) + ZERO_CURRENT_OFFSET[type], 0.0f, ADC3_FULL_SCALE - 1.0f);    // the ADC stops at 4095
 }
 
 // active low
@@ -224,7 +224,7 @@ void selectMuxChannelForRead(SenseMux_t mux, uint8_t input)
 {
     disableSenseMuxes(); // break before make
 
-    GPIO_PinState muxS0 = ((input >> 0) & 1u) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+    GPIO_PinState muxS0 = ((input >> 0) & 1u) ? GPIO_PIN_SET : GPIO_PIN_RESET;    // the input number in binary, one bit per select pin
     GPIO_PinState muxS1 = ((input >> 1) & 1u) ? GPIO_PIN_SET : GPIO_PIN_RESET;
     GPIO_PinState muxS2 = ((input >> 2) & 1u) ? GPIO_PIN_SET : GPIO_PIN_RESET;
 
@@ -232,7 +232,7 @@ void selectMuxChannelForRead(SenseMux_t mux, uint8_t input)
     HAL_GPIO_WritePin(MCU_MUX_S1_GPIO_Port, MCU_MUX_S1_Pin, muxS1);
     HAL_GPIO_WritePin(MCU_MUX_S2_GPIO_Port, MCU_MUX_S2_Pin, muxS2);
 
-    if (mux == SENSE_MUX_U801)
+    if (mux == SENSE_MUX_U801)    // enable only the mux this load is on
     {
         HAL_GPIO_WritePin(MCU_MUX_E0_N_GPIO_Port, MCU_MUX_E0_N_Pin, GPIO_PIN_RESET);
     }
@@ -248,7 +248,7 @@ static void reportAdcRestart(void)
     static TickType_t lastDtcTick = 0;
     TickType_t now = xTaskGetTickCount();
 
-    if (!dtcSent || ((now - lastDtcTick) >= pdMS_TO_TICKS(ADC3_RESTART_DTC_PERIOD_MS)))
+    if (!dtcSent || ((now - lastDtcTick) >= pdMS_TO_TICKS(ADC3_RESTART_DTC_PERIOD_MS)))    // right away the first time, then at most every 10 s
     {
         dtcSent = true;
         lastDtcTick = now;
@@ -262,14 +262,14 @@ static bool readSelected(float *counts)
 {
     bool restarted = false;
 
-    vTaskDelay(pdMS_TO_TICKS(MUX_SETTLING_TIME_MS));
+    vTaskDelay(pdMS_TO_TICKS(MUX_SETTLING_TIME_MS));    // wait for the sense line to settle and the ADC buffer to refill
 
     bool fresh = adcStreamService(&adc3Stream, &restarted);
     if (restarted)
     {
         reportAdcRestart();
     }
-    if (!fresh)
+    if (!fresh)    // ADC3 stopped or just restarted, the buffer has old samples
     {
         return false;
     }
@@ -277,9 +277,9 @@ static bool readSelected(float *counts)
     uint32_t sum = 0;
     for (uint32_t i = 0; i < ADC3_SAMPLES_BUFFERED; i++)
     {
-        sum += adc3Dma[i] & 0x0FFF;
+        sum += adc3Dma[i] & 0x0FFF;    // the ADC is 12 bit
     }
-    *counts = (float)sum / ADC3_SAMPLES_BUFFERED;
+    *counts = (float)sum / ADC3_SAMPLES_BUFFERED;    // average of the 16 samples
     return true;
 }
 
@@ -290,12 +290,12 @@ static void validateChannelCfg(void)
     {
         const LoadChannelCfg_t *ca = &CHANNEL_CFG[a];
 
-        if (ca->mux >= NUM_SENSE_MUXES || ca->muxInput >= MUX_INPUTS_PER_MUX || ca->type >= NUM_SWITCH_TYPES)
+        if (ca->mux >= NUM_SENSE_MUXES || ca->muxInput >= MUX_INPUTS_PER_MUX || ca->type >= NUM_SWITCH_TYPES)    // doesn't exist on the board
         {
             ERROR_PRINT("loadSensor: channel %u has an out of range cfg\n", a);
             continue;
         }
-        if (ca->mux == SENSE_ZERO_REF_MUX && ca->muxInput == SENSE_ZERO_REF_INPUT)
+        if (ca->mux == SENSE_ZERO_REF_MUX && ca->muxInput == SENSE_ZERO_REF_INPUT)    // that input is grounded, no load is on it
         {
             ERROR_PRINT("loadSensor: channel %u is on the zero reference input\n", a);
         }
@@ -303,7 +303,7 @@ static void validateChannelCfg(void)
         for (uint8_t b = a + 1; b < NUM_PDU_CHANNELS; b++)
         {
             const LoadChannelCfg_t *cb = &CHANNEL_CFG[b];
-            if (ca->mux != cb->mux || ca->muxInput != cb->muxInput)
+            if (ca->mux != cb->mux || ca->muxInput != cb->muxInput)    // on different inputs, so they can't be mixed up
             {
                 continue;
             }
@@ -322,12 +322,12 @@ static void updateZeroReference(float counts)
     static bool seeded = false;
     static uint32_t badScans = 0;
 
-    if (counts <= SENSE_ZERO_MAX_COUNTS)
+    if (counts <= SENSE_ZERO_MAX_COUNTS)    // close enough to 0 (48 mV)
     {
-        zeroCounts = seeded ? (zeroCounts + (ZERO_FILTER_ALPHA * (counts - zeroCounts))) : counts;
+        zeroCounts = seeded ? (zeroCounts + (ZERO_FILTER_ALPHA * (counts - zeroCounts))) : counts;    // running average, starts at the first reading
         seeded = true;
         badScans = 0;
-        if (zeroFault)
+        if (zeroFault)    // was bad before, so say it is fixed
         {
             zeroFault = false;
             DEBUG_PRINT("Load sense: zero reference back in range (%lu counts)\n", (uint32_t)counts);
@@ -335,10 +335,10 @@ static void updateZeroReference(float counts)
         return;
     }
 
-    if (badScans < SENSE_ZERO_FAULT_SCANS)
+    if (badScans < SENSE_ZERO_FAULT_SCANS)    // already reported once it reaches the limit
     {
         badScans++;
-        if (badScans == SENSE_ZERO_FAULT_SCANS)
+        if (badScans == SENSE_ZERO_FAULT_SCANS)    // bad for 10 scans (1 s), not just a glitch
         {
             zeroFault = true;
             ERROR_PRINT("Load sense: zero reference reads %lu counts, load currents cannot be trusted\n",
@@ -355,13 +355,13 @@ static bool measureZeroReference(void)
     float counts = 0.0f;
 
     selectMuxChannelForRead(SENSE_ZERO_REF_MUX, SENSE_ZERO_REF_INPUT);
-    if (!readSelected(&counts))
+    if (!readSelected(&counts))    // no ADC data
     {
         if (missedScans < SENSE_INVALID_SCANS)
         {
             missedScans++;
         }
-        adcFault = (missedScans >= SENSE_INVALID_SCANS);
+        adcFault = (missedScans >= SENSE_INVALID_SCANS);    // 10 scans (1 s) without data
         return false;
     }
 
@@ -377,25 +377,25 @@ static void applyProtection(PDU_Channels_t channel, const LpOutputs_t *out, floa
     const char *name = channelNames[channel];
     bool overcurrent = (out->fault == LOAD_FAULT_OVERCURRENT);
 
-    if (out->hold)
+    if (out->hold)    // just tripped, turn it off
     {
         // Holding IN low also clears the latch of the switch
         loadChannelSetInhibit(channel, overcurrent ? LOAD_INHIBIT_OVERCURRENT : LOAD_INHIBIT_TRIPPED, true);
-        lastFaultChannel = channel + 1;
+        lastFaultChannel = channel + 1;    // +1 because 0 means no fault since boot
 
-        if (out->lockedOut)
+        if (out->lockedOut)    // out of retries
         {
             ERROR_PRINT("%s: %s again, LOCKED OUT until it is commanded off then on\n", name,
                         overcurrent ? "over its current limit" : "tripped");
             sendDTC_ERROR_PDU_Channel_Locked_Out(channel);
         }
-        else if (overcurrent)
+        else if (overcurrent)    // the wire heating estimate tripped it
         {
             ERROR_PRINT("%s: over its %.1f A wire limit (%.1f A now), off until it has cooled\n", name,
                         WIRE_LIMIT_AMPS[CHANNEL_CFG[channel].type], amps);
             sendDTC_ERROR_PDU_Channel_Overcurrent(channel);
         }
-        else
+        else    // the switch shut itself off
         {
             ERROR_PRINT("%s: switch tripped (short, overload or over temperature), retry in %d ms\n", name,
                         LOAD_TRIP_OFF_TIME_MS);
@@ -403,10 +403,10 @@ static void applyProtection(PDU_Channels_t channel, const LpOutputs_t *out, floa
         }
     }
 
-    if (out->release)
+    if (out->release)    // cooled down, or it was commanded off
     {
         loadChannelSetInhibit(channel, LOAD_INHIBIT_CLEARED_BY_OFF, false);
-        if (loadChannelIsRequested(channel))
+        if (loadChannelIsRequested(channel))    // still wanted on, so it will be turned on again
         {
             DEBUG_PRINT("%s: trying again\n", name);
         }
@@ -417,16 +417,16 @@ static void runProtection(PDU_Channels_t channel, float counts, float amps, bool
 {
     SwitchType_t type = CHANNEL_CFG[channel].type;
     TickType_t now = xTaskGetTickCount();
-    float elapsedMs = (float)((now - lastStepTick[channel]) * portTICK_PERIOD_MS);
+    float elapsedMs = (float)((now - lastStepTick[channel]) * portTICK_PERIOD_MS);    // time since this load was last checked
     lastStepTick[channel] = now;
 
     LpInputs_t in = {
         .nowMs = now * portTICK_PERIOD_MS,
-        .dtS = clampf(elapsedMs / 1000.0f, 0.0f, 1.0f),
+        .dtS = clampf(elapsedMs / 1000.0f, 0.0f, 1.0f),    // at most 1 s, so a long delay can't make the heat jump
         .trusted = trusted,
         .driven = driven,
         .requested = loadChannelIsRequested(channel),
-        .heldByProtection = (loadChannelGetInhibits(channel) & LOAD_INHIBIT_CLEARED_BY_OFF) != 0,
+        .heldByProtection = (loadChannelGetInhibits(channel) & LOAD_INHIBIT_CLEARED_BY_OFF) != 0,    // held off by an earlier trip
         .raw = counts,
         .amps = driven ? amps : 0.0f,
         .limitAmps = WIRE_LIMIT_AMPS[type],
@@ -459,7 +459,7 @@ static void readChannel(PDU_Channels_t channel, bool senseTrusted)
     bool trusted = sampled && senseTrusted && (driven == drivenBefore);
     float protectionCounts = counts;
 
-    if (currentOverrideActive[channel])
+    if (currentOverrideActive[channel])    // a test current was set from the CLI
     {
         // Report the forced current, and the raw count that would produce it. If the load is off it is only reported
         amps = currentOverrideAmps[channel];
@@ -468,7 +468,7 @@ static void readChannel(PDU_Channels_t channel, bool senseTrusted)
         trusted = true;
     }
 
-    rawADC3Buffer[channel] = (uint32_t)(counts + 0.5f);     // for the CLI commands
+    rawADC3Buffer[channel] = (uint32_t)(counts + 0.5f);    // +0.5 rounds to the nearest count. For the CLI commands
     channelCurrents.meas_a[channel] = amps;                 // consider replacing with something that's not a union
 
     runProtection(channel, protectionCounts, amps, driven, trusted);
@@ -485,7 +485,7 @@ static void readChannelsOnDsel(DselLevel_t dsel, bool senseTrusted)
     for (uint8_t channel = 0; channel < NUM_PDU_CHANNELS; channel++)
     {
         // we could change the code to read the channels with no dsel on both passes if we want
-        if ((CHANNEL_CFG[channel].dsel == DSEL_HIGH) != passHigh)
+        if ((CHANNEL_CFG[channel].dsel == DSEL_HIGH) != passHigh)    // not on this DSEL level, it is read in the other pass
         {
             continue;
         }
@@ -498,14 +498,14 @@ int channelFromLabel(const char *label, size_t len) {
         return -1;
     }
     for (int i = 0; i < NUM_PDU_CHANNELS; i++) {
-        if (strlen(channelLabels[i]) != len) {
+        if (strlen(channelLabels[i]) != len) {    // different length, can't be a match
             continue;
         }
         size_t c = 0;
-        while (c < len && tolower((unsigned char)label[c]) == channelLabels[i][c]) {
+        while (c < len && tolower((unsigned char)label[c]) == channelLabels[i][c]) {    // count how many letters match
             c++;
         }
-        if (c == len) {
+        if (c == len) {    // every letter matched
             return i;
         }
     }
@@ -544,7 +544,7 @@ bool loadSensorGetChannelDiag(PDU_Channels_t channel, LoadChannelDiag_t *out) {
     taskEXIT_CRITICAL();
 
     out->limitAmps = WIRE_LIMIT_AMPS[CHANNEL_CFG[channel].type];
-    out->heatPercent = (uint8_t)clampf((prot.heat / LOAD_I2T_TRIP_LEVEL) * 100.0f, 0.0f, 255.0f);
+    out->heatPercent = (uint8_t)clampf((prot.heat / LOAD_I2T_TRIP_LEVEL) * 100.0f, 0.0f, 255.0f);    // 100% = trips
     out->state = prot.state;
     out->lastFault = prot.lastFault;
     out->trips = prot.trips;
@@ -566,7 +566,7 @@ float loadSensorZeroCounts(void) {
 /*********************************************************************************************************************/
 static float canAmps(PDU_Channels_t channel)
 {
-    return clampf(channelCurrents.meas_a[channel], 0.0f, CAN_MAX_CHANNEL_CURRENT_A);
+    return clampf(channelCurrents.meas_a[channel], 0.0f, CAN_MAX_CHANNEL_CURRENT_A);    // keep it in the range of the CAN signal
 }
 
 // Each failed send blocks for 10 ms, so after the first failure the rest of this cycle's messages are skipped
@@ -622,7 +622,7 @@ static void canPublishDiag(void)
     uint32_t openLoads = 0;     // on, but drawing almost nothing
     for (int channel = 0; channel < NUM_PDU_CHANNELS; channel++)
     {
-        if (loadChannelGetInhibits(channel) & LOAD_INHIBIT_CLEARED_BY_OFF)
+        if (loadChannelGetInhibits(channel) & LOAD_INHIBIT_CLEARED_BY_OFF)    // protection is holding it off
         {
             faultMask |= (1UL << channel);
         }
@@ -634,7 +634,7 @@ static void canPublishDiag(void)
 
     bool changed = (PDU_Channel_On_Mask != onMask) || (PDU_Channel_Fault_Mask != faultMask) ||
                    (PDU_Channel_Last_Fault != lastFaultChannel);
-    if (changed || ((now - lastTick) >= pdMS_TO_TICKS(DIAG_PUBLISH_PERIOD_MS)))
+    if (changed || ((now - lastTick) >= pdMS_TO_TICKS(DIAG_PUBLISH_PERIOD_MS)))    // something changed, or 1 s has passed
     {
         pending = true;
     }
@@ -694,7 +694,7 @@ void loadSensorTask(void *pvParameters)
     {
         busBlocked = false;
 
-        bool senseTrusted = measureZeroReference();
+        bool senseTrusted = measureZeroReference();    // false = measure the loads but don't trip on the readings
 
         // Single channel switches + OUT0 of every dual switch
         readChannelsOnDsel(DSEL_LOW, senseTrusted);

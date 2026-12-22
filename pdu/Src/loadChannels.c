@@ -1,3 +1,7 @@
+/*
+ * On/off control of the 23 load switches, see loadChannels.h. Turning off is immediate, turning on is done one load at a time
+ * by loadChannelsService().
+ */
 #include "loadChannels.h"
 #include "bsp.h"
 #include "debug.h"
@@ -48,9 +52,9 @@ static const LoadChannel_t LOAD_CHANNELS[NUM_PDU_CHANNELS] = {
     [Spare_LC8_Channel]   = { LOAD_PIN(SPARE_LC8_CH),   1, NULL },
 };
 
-static volatile bool requested[NUM_PDU_CHANNELS];
-static volatile uint8_t inhibits[NUM_PDU_CHANNELS];
-static volatile uint8_t shedLevel = 0;
+static volatile bool requested[NUM_PDU_CHANNELS];    // what the rest of the firmware asked for
+static volatile uint8_t inhibits[NUM_PDU_CHANNELS];    // LoadInhibit_t bits, any bit set holds the load off
+static volatile uint8_t shedLevel = 0;    // 0 = nothing shed, set by powerSupervisor.c through lvMeasure.c
 static volatile bool inverterOnSent = false;  // the VCU was told the inverter is on since it was last turned off
 static volatile bool cutoffActive = true;   // held at boot until lvMeasure.c has checked the battery
 
@@ -58,14 +62,14 @@ static volatile bool cutoffActive = true;   // held at boot until lvMeasure.c ha
 // PRIMASK is used because this also has to work inside an ISR and before the scheduler starts
 static uint32_t lockChannels(void)
 {
-    uint32_t primask = __get_PRIMASK();
+    uint32_t primask = __get_PRIMASK();    // remember if interrupts were already off
     __disable_irq();
     return primask;
 }
 
 static void unlockChannels(uint32_t primask)
 {
-    __set_PRIMASK(primask);
+    __set_PRIMASK(primask);    // only turns interrupts back on if they were on before
 }
 
 static void writePin(PDU_Channels_t channel, GPIO_PinState state)
@@ -80,23 +84,23 @@ bool loadChannelIsAllowed(PDU_Channels_t channel)
     }
 
     uint8_t stage = LOAD_CHANNELS[channel].shedStage;
-    bool shed = (stage != 0) && (stage <= shedLevel);
-    bool inhibited = (inhibits[channel] & ~LOAD_INHIBIT_CYCLING) != 0;  // a power cycle still counts as on
+    bool shed = (stage != 0) && (stage <= shedLevel);    // level 2 sheds stages 1 and 2, stage 0 is never shed
+    bool inhibited = (inhibits[channel] & ~LOAD_INHIBIT_CYCLING) != 0;    // any reason except a power cycle, that still counts as on
 
-    return requested[channel] && !inhibited && !shed && !cutoffActive;
+    return requested[channel] && !inhibited && !shed && !cutoffActive;    // someone wants it on and nothing is holding it off
 }
 
 static bool shouldPinBeHigh(PDU_Channels_t channel)
 {
-    return loadChannelIsAllowed(channel) && !(inhibits[channel] & LOAD_INHIBIT_CYCLING);
+    return loadChannelIsAllowed(channel) && !(inhibits[channel] & LOAD_INHIBIT_CYCLING);    // low for a moment during a power cycle
 }
 
 // Call with the lock held. Off is immediate, on waits for loadChannelsService() except for the brake light
 static void updateChannel(PDU_Channels_t channel)
 {
-    if (!shouldPinBeHigh(channel)) {
+    if (!shouldPinBeHigh(channel)) {    // not requested, or something is holding it off
         writePin(channel, GPIO_PIN_RESET);
-    } else if (channel == Brake_Light_Channel) {
+    } else if (channel == Brake_Light_Channel) {    // has to light up right away, so it skips the queue
         writePin(channel, GPIO_PIN_SET);
     }
 }
@@ -112,7 +116,7 @@ void loadChannelsInit(void)
 {
     uint32_t primask = lockChannels();
     for (int channel = 0; channel < NUM_PDU_CHANNELS; channel++) {
-        requested[channel] = false;
+        requested[channel] = false;    // every load is off until something asks for it
         inhibits[channel] = 0;
     }
 #if !ACC_FANS_ALLOWED
@@ -135,9 +139,9 @@ void loadChannelSet(PDU_Channels_t channel, bool on)
 
     uint32_t primask = lockChannels();
     requested[channel] = on;
-    if (!on) {
-        inhibits[channel] &= ~LOAD_INHIBIT_CLEARED_BY_OFF;
-        if (channel == INV_Channel) {
+    if (!on) {    // turning a load off also resets what happened while it was on
+        inhibits[channel] &= ~LOAD_INHIBIT_CLEARED_BY_OFF;    // clear old trips so the next on can work
+        if (channel == INV_Channel) {    // the VCU has to be told again next time it turns on
             inverterOnSent = false;
         }
     }
@@ -153,9 +157,9 @@ void loadChannelSetInhibit(PDU_Channels_t channel, uint8_t reasons, bool active)
 
     uint32_t primask = lockChannels();
     if (active) {
-        inhibits[channel] |= reasons;
+        inhibits[channel] |= reasons;    // add these reasons, the others stay
     } else {
-        inhibits[channel] &= ~reasons;
+        inhibits[channel] &= ~reasons;    // clear these reasons, any others still hold it off
     }
     updateChannel(channel);
     unlockChannels(primask);
@@ -165,8 +169,8 @@ void loadChannelSetInhibit(PDU_Channels_t channel, uint8_t reasons, bool active)
 void loadChannelsSetShedLevel(uint8_t level)
 {
     uint32_t primask = lockChannels();
-    shedLevel = (level > LOAD_SHED_MAX_LEVEL) ? LOAD_SHED_MAX_LEVEL : level;
-    updateAllChannels();
+    shedLevel = (level > LOAD_SHED_MAX_LEVEL) ? LOAD_SHED_MAX_LEVEL : level;    // limit to level 3
+    updateAllChannels();    // newly shed loads turn off now, returning ones wait for the service
     unlockChannels(primask);
 
     // TODO: level 2 should limit torque. The VCU has to receive PDU_Load_Shed_Level (PDU_Power_Status) and act on it
@@ -179,7 +183,7 @@ void loadChannelsSetCutoff(bool active)
 {
     uint32_t primask = lockChannels();
     cutoffActive = active;
-    updateAllChannels();
+    updateAllChannels();    // everything turns off now, or comes back one by one
     unlockChannels(primask);
 }
 
@@ -188,10 +192,10 @@ static int64_t getChannelStatus(PDU_Channels_t channel)
     if (loadChannelIsAllowed(channel)) {
         return CHANNEL_STATUS_ON;
     }
-    if (requested[channel] && (inhibits[channel] & (LOAD_INHIBIT_TRIPPED | LOAD_INHIBIT_OVERCURRENT))) {
+    if (requested[channel] && (inhibits[channel] & (LOAD_INHIBIT_TRIPPED | LOAD_INHIBIT_OVERCURRENT))) {    // should be on, but protection has it off
         return CHANNEL_STATUS_TRIPPED;
     }
-    return CHANNEL_STATUS_OFF;
+    return CHANNEL_STATUS_OFF;    // not requested, shed, cut off or not allowed
 }
 
 // Send PDU_ChannelStatus when a signal has changed. Needs the VCU to check StatusPowerInverter in its callback (on
@@ -205,24 +209,24 @@ static void publishStatus(void)
         volatile int64_t *signal = LOAD_CHANNELS[channel].status;
         int64_t status = getChannelStatus(channel);
 
-        if ((signal != NULL) && (*signal != status)) {
+        if ((signal != NULL) && (*signal != status)) {    // has a CAN signal, and it changed since the last call
             *signal = status;
             sendPending = true;
         }
     }
 
-    if (retryDelay > 0) {
+    if (retryDelay > 0) {    // the last send failed, wait a bit before trying again
         retryDelay--;
         return;
     }
 
-    if (sendPending) {
-        if (sendCAN_PDU_ChannelStatus() != HAL_OK) {
+    if (sendPending) {    // something changed and it hasn't been sent yet
+        if (sendCAN_PDU_ChannelStatus() != HAL_OK) {    // sendPending stays set, so it is tried again
             ERROR_PRINT("Failed to send pdu channel status CAN message\n");
             retryDelay = STATUS_RETRY_CALLS;
         } else {
             sendPending = false;
-            if (StatusPowerInverter == CHANNEL_STATUS_ON) {
+            if (StatusPowerInverter == CHANNEL_STATUS_ON) {    // this message told the VCU the inverter is on
                 inverterOnSent = true;
             }
         }
@@ -234,9 +238,9 @@ void loadChannelsService(void)
 {
     uint32_t primask = lockChannels();
     for (int channel = 0; channel < NUM_PDU_CHANNELS; channel++) {
-        if (shouldPinBeHigh(channel) && !loadChannelIsDriven(channel)) {
+        if (shouldPinBeHigh(channel) && !loadChannelIsDriven(channel)) {    // should be on but its pin is still low
             writePin(channel, GPIO_PIN_SET);
-            break;
+            break;    // the next one waits for the next call, 20 ms later
         }
     }
     unlockChannels(primask);
@@ -251,7 +255,7 @@ bool loadChannelIsRequested(PDU_Channels_t channel)
 
 bool loadChannelIsDriven(PDU_Channels_t channel)
 {
-    return (channel < NUM_PDU_CHANNELS) && (LOAD_CHANNELS[channel].port->ODR & LOAD_CHANNELS[channel].pin);
+    return (channel < NUM_PDU_CHANNELS) && (LOAD_CHANNELS[channel].port->ODR & LOAD_CHANNELS[channel].pin);    // what the pin is set to
 }
 
 uint8_t loadChannelGetInhibits(PDU_Channels_t channel)
@@ -279,7 +283,7 @@ uint32_t loadChannelsDrivenMask(void)
     uint32_t mask = 0;
     for (int channel = 0; channel < NUM_PDU_CHANNELS; channel++) {
         if (loadChannelIsDriven(channel)) {
-            mask |= (1UL << channel);
+            mask |= (1UL << channel);    // bit number = channel number
         }
     }
     return mask;

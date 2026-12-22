@@ -670,6 +670,41 @@ int main(void)
     run(PS_SHED_RESTORE_MS + 100U);
     CHECK(out.shedLevel == 0U && !out.pathOvertemp);
 
+    /*---------------------------------------------------------------------------------------------------------*/
+    begin("19. LiPo voltage reading breaks while running on it: reported, loads stay on", 0U);
+    onLipo(11.8f, 8.0f);
+    run(5000U);
+    CHECK(!saw(PS_EVENT_SOURCE_FAULT));
+    in.vLipo = 0.0f;
+    run(PS_SOURCE_FAULT_MS - 100U);
+    CHECK(!saw(PS_EVENT_SOURCE_FAULT));
+    run(200U);
+    CHECK(saw(PS_EVENT_SOURCE_FAULT) && out.source == PS_SOURCE_LIPO_ONLY);
+    eventsSeen = 0U;
+    run(60000U);
+    CHECK(!saw(PS_EVENT_SOURCE_FAULT));         // sent once, not every step
+    CHECK(out.battery == PS_BATT_OK && !out.cutoffLoads && !out.openLipoPath && out.shedLevel == 0U);
+    in.vLipo = 11.8f;
+    run(1000U);
+    in.vLipo = 0.0f;
+    run(2000U);
+    CHECK(saw(PS_EVENT_SOURCE_FAULT));          // sent again if it comes back
+
+    begin("19b. Bus is up with nothing feeding it: reported. Bus is down: not a fault", 0U);
+    in.vBus = 12.0f;
+    run(2000U);
+    CHECK(saw(PS_EVENT_SOURCE_FAULT) && out.source == PS_SOURCE_UNKNOWN && !out.cutoffLoads);
+    begin("19c. Bus is down (MCU powered by the debugger)", 0U);
+    run(5000U);
+    CHECK(!saw(PS_EVENT_SOURCE_FAULT) && out.source == PS_SOURCE_UNKNOWN);
+
+    begin("19d. Normal running on the DCDC, then on the LiPo when it drops out", 0U);
+    onDcdc(12.0f, 30.0f);
+    run(10000U);
+    onLipo(11.8f, 30.0f);
+    run(10000U);
+    CHECK(!saw(PS_EVENT_SOURCE_FAULT));
+
     printf("\n%d checks, %d failed\n", checks, failures);
     return (failures == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

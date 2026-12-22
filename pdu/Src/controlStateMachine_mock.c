@@ -345,8 +345,9 @@ BaseType_t getPowerStatus(char *writeBuffer, size_t writeBufferLength,
     {
         case 0:
             COMMAND_OUTPUT("Bus %.2f V | DCDC %.2f V %.1f A (imon %.1f) | LiPo %.2f V %.1f A (imon %.1f)\r\n",
-                           (double)status.vBus, (double)status.vDcdc, (double)status.iDcdc, (double)status.imonDcdc,
-                           (double)status.vLipo, (double)status.iLipo, (double)status.imonLipo);
+                           status.meas.V_Bus_Channel_V, status.meas.V_DCDC_Channel_V, status.meas.I_DCDC_Channel_A,
+                           status.meas.IMon_DCDC_Channel_A, status.meas.V_Lipo_Channel_V, status.meas.I_Lipo_Channel_A,
+                           status.meas.IMon_Lipo_Channel_A);
             break;
         case 1:
             COMMAND_OUTPUT("Source %s | battery %s | shed level %u | loads %s\r\n",
@@ -391,58 +392,27 @@ static const CLI_Command_Definition_t getPowerStatusDefinition =
     0,
 };
 
-// Why the board last reset, and what it is doing about it
+// Whether the PDU crashed before this boot, and what it is doing about it
 BaseType_t getBootInfo(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    static int line = 0;
-
-    switch (line)
-    {
-        case 0:
-            COMMAND_OUTPUT("Watchdog reset before this boot: %s (%u in a row) | loads %s\r\n",
-                           bootSafetyWatchdogResetBoot() ? "YES" : "no", (unsigned int)bootSafetyWatchdogResetCount(),
-                           bootSafetyLoadsLockedOut() ? "LOCKED OUT until GLVMS is cycled" :
-                           bootSafetyLoadsHeld() ? "held off for now" : "not held");
-            break;
-        case 1:
-            COMMAND_OUTPUT("Clock: %s | errors during start-up: %lu\r\n",
-                           bootSafetyOnFallbackClock() ? "INTERNAL OSCILLATOR (crystal failed)" : "crystal",
-                           (unsigned long)bootSafetyEarlyErrorCount());
-            break;
-        case 2:
-        default:
-        {
-            CrashRecord_t crash;
-            bootSafetyGetCrashRecord(&crash);
-
-            if (crash.type == CRASH_HARD_FAULT)
-            {
-                COMMAND_OUTPUT("Last crash: hard fault PC 0x%08lX LR 0x%08lX CFSR 0x%08lX address 0x%08lX\r\n",
-                               (unsigned long)crash.pc, (unsigned long)crash.lr, (unsigned long)crash.cfsr,
-                               (unsigned long)crash.faultAddress);
-            }
-            else if (crash.type == CRASH_STACK_OVERFLOW)
-            {
-                COMMAND_OUTPUT("Last crash: stack overflow in task '%s'\r\n", crash.taskName);
-            }
-            else
-            {
-                COMMAND_OUTPUT("Last crash: none recorded\r\n");
-            }
-            line = 0;
-            return pdFALSE;
-        }
+    const char *loads = "allowed";
+    if (bootSafetyLoadsLockedOut()) {
+        loads = "OFF until GLVMS is cycled";
+    } else if (bootSafetyLoadsHeld()) {
+        loads = "held off for now";
     }
 
-    line++;
-    return pdTRUE;
+    COMMAND_OUTPUT("Last crash: %s (%lu in a row) | loads %s | clock: %s | errors during boot: %lu\r\n",
+                   bootSafetyCrashName(bootSafetyLastCrash()), bootSafetyCrashCount(), loads,
+                   bootSafetyOnBackupClock() ? "INTERNAL (crystal failed)" : "crystal", bootSafetyEarlyErrorCount());
+    return pdFALSE;
 }
 
 static const CLI_Command_Definition_t getBootInfoDefinition =
 {
     "bootInfo",
-    "bootInfo:\r\n Print watchdog resets, the clock source and the last crash record\r\n",
+    "bootInfo:\r\n Print the last crash, whether the loads are held off and the clock source\r\n",
     getBootInfo,
     0,
 };

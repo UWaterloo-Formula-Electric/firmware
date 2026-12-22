@@ -8,16 +8,14 @@
 #include "controlStateMachine_mock.h"
 #include "bootSafety.h"
 
-/*
- * A task ran off the end of its stack, so the memory next to it is already corrupt. This used to print and carry on
- * (and the print itself blocks inside the context switch). Now the task name is stored for the next boot and the
- * board is left to the watchdog: every load drops, the PDU restarts and reports it (see bootSafety.h).
- */
+// The task has already written over memory that isn't its own, so stop here until the watchdog resets us
 void vApplicationStackOverflowHook( TaskHandle_t xTask,
                                     signed char *pcTaskName )
 {
-    (void)xTask;
-    bootSafetyStackOverflow((const char *)pcTaskName);
+    bootSafetySaveCrash(CRASH_STACK_OVERFLOW);
+    __disable_irq();
+    while (1) {
+    }
 }
 
 

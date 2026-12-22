@@ -15,8 +15,7 @@ void mainTaskFunction(void const * argument)
     while (1) {
         HAL_GPIO_TogglePin(DEBUG_BLUE_LED_PORT, DEBUG_BLUE_LED_PIN);
 
-        // Reports about the last reset (watchdog, crash, crystal) and start-up errors, once CAN is running
-        bootSafetyService();
+        bootSafetyService();    // reports crashes, a failed crystal and errors during boot
 
         // Backup: if the power supervisor task never got going, do not leave the car dark for ever
         lvStartupBackupRelease();
