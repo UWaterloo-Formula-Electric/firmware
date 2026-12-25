@@ -5,6 +5,8 @@
  *   2. keeps them off if the PDU has crashed too many times in a row
  *   3. sends a warning DTC with the type of crash
  * It only decides, lvMeasure.c and loadChannels.c do the switching.
+ *
+ * If there is a crystal failure, we switch to the internal oscillator and continue operation with a warning DTC.
  */
 #ifndef BOOT_SAFETY_H_
 #define BOOT_SAFETY_H_
@@ -15,7 +17,7 @@
 #define CRASH_LOADS_OFF_MS      1000    // loads stay off this long after a crash. TODO: check on the bench that the BMU resets
 #define CRASH_LOCKOUT_COUNT     3       // this many in a row: loads stay off until GLVMS is cycled
 #define CRASH_FORGET_MS         60000   // ran this long without crashing: start counting again
-#define CRASH_DTC_DELAY_MS      2000    // gives the other boards time to boot before the DTC is sent
+#define BOOT_DTC_DELAY_MS       2000    // gives the other boards time to boot before the DTCs are sent
 
 // Values match the data of the PDU_Crashed DTC
 typedef enum {

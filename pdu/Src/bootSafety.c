@@ -15,7 +15,7 @@
 
 static uint32_t crashCount = 0;    // crashes in a row, 0 = normal power up
 static CrashType_t lastCrash = CRASH_NONE;    // what caused the reset before this boot
-static bool onBackupClock = false;    // crystal failed, running on the internal oscillator
+static volatile bool onBackupClock = false;    // crystal failed, running on the internal oscillator
 static volatile uint32_t earlyErrors = 0;    // Error_Handler() calls before the RTOS was running
 
 static void unlockBackupRegisters(void)
@@ -80,20 +80,33 @@ static HAL_StatusTypeDef startBackupClock(void)
     return HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_6);
 }
 
+// Stays on the internal oscillator until the next boot
+static void useBackupClock(void)
+{
+    onBackupClock = true;    // reported by bootSafetyService()
+    HAL_RCC_DisableCSS();    // no crystal left to watch
+    __HAL_RCC_HSE_CONFIG(RCC_HSE_OFF);    // leave the crystal off, even if it starts working later
+    if (startBackupClock() != HAL_OK) {    // no usable clock, CAN would run at the wrong speed
+        while (1) {    // at boot the loads are still off, while running the watchdog resets us
+        }
+    }
+}
+
 void bootSafetyCheckClock(void)
 {
     if (__HAL_RCC_GET_SYSCLK_SOURCE() == RCC_SYSCLKSOURCE_STATUS_PLLCLK) {    // crystal is fine
-        HAL_RCC_EnableCSS();    // calls NMI_Handler() if it fails later, which lets the watchdog reset us
+        HAL_RCC_EnableCSS();    // NMI_Handler() calls HAL_RCC_CSSCallback() if it fails later
         return;
     }
 
-    onBackupClock = true;    // reported by bootSafetyService()
-    __HAL_RCC_HSE_CONFIG(RCC_HSE_OFF);    // leave the crystal off, even if it starts working later
-    if (startBackupClock() != HAL_OK) {    // no usable clock, CAN would run at the wrong speed
-        while (1) {    // loads are still off, stay here
-        }
-    }
+    useBackupClock();
     earlyErrors = 0;    // these came from SystemClock_Config(), the clock is sorted out now
+}
+
+// Crystal failed while running. HW already switched to internal oscillator
+void HAL_RCC_CSSCallback(void)
+{
+    useBackupClock();
 }
 
 void bootSafetyEarlyError(void)
@@ -118,7 +131,8 @@ bool bootSafetyLoadsHeld(void)
 void bootSafetyService(void)
 {
     static bool started = false;    // true after the first call
-    static bool crashReported = false;    // the DTC is only sent once
+    static bool clockReported = false;    // each DTC is only sent once
+    static bool crashReported = false;
     uint32_t uptimeMs = HAL_GetTick();
 
     if (!started) {    // first call, the RTOS is running so errors can be reported now
@@ -128,17 +142,19 @@ void bootSafetyService(void)
         formatResetCause(resetCause, sizeof(resetCause));    // power on, watchdog, reset button, ...
         DEBUG_PRINT("%s", resetCause);
 
-        if (onBackupClock) {
-            ERROR_PRINT("Crystal failed: running from the internal oscillator\n");
-            sendDTC_WARNING_PDU_Clock_Fallback();
-        }
         if (earlyErrors > 0) {    // a peripheral didn't start
             ERROR_PRINT("%lu error(s) before the RTOS was running\n", earlyErrors);
             handleError();    // sends a fatal DTC and faults the car
         }
     }
 
-    if ((lastCrash != CRASH_NONE) && !crashReported && (uptimeMs >= CRASH_DTC_DELAY_MS)) {    // other boards are up by now
+    if (onBackupClock && !clockReported && (uptimeMs >= BOOT_DTC_DELAY_MS)) {    // it can also fail while running
+        clockReported = true;
+        ERROR_PRINT("Crystal failed: running from the internal oscillator\n");
+        sendDTC_WARNING_PDU_Clock_Fallback();
+    }
+
+    if ((lastCrash != CRASH_NONE) && !crashReported && (uptimeMs >= BOOT_DTC_DELAY_MS)) {    // other boards are up by now
         crashReported = true;
         ERROR_PRINT("PDU crashed (%s), %lu in a row%s\n", bootSafetyCrashName(lastCrash), crashCount,
                     bootSafetyLoadsLockedOut() ? ". Loads stay off until GLVMS is cycled" : "");

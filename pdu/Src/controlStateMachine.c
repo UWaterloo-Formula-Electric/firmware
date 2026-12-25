@@ -137,7 +137,7 @@ static void inverterCycleTimerCallback(TimerHandle_t timer)
  * the watchdog and keeps taking events (an EM disable or a critical failure is acted on at once, even mid cycle).
  *
  * The power cycle does not show on CAN: PDU_ChannelStatus keeps reporting the inverter as on (LOAD_INHIBIT_CYCLING),
- * as it always has, because the VCU reads any PDU_ChannelStatus it gets while driving as "motor controllers off".
+ * as it always has, because the VCU would take "inverter off" as the motor controllers having been turned off.
  */
 // TODO: Rename cycleMC to readMCFault
 uint32_t cycleMC(uint32_t event)
