@@ -88,6 +88,31 @@ BO_ 2285112323 PDU_Lipo_Info: 6 PDU
 BO_ 2287930371 PDU_Temperature: 2 PDU
  SG_ PDU_Temp : 0|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
 
+BO_ 2287995907 PDU_Board_Temps: 8 PDU
+ SG_ Temp_NTC_FET_D : 0|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
+ SG_ Temp_NTC_FET_B : 16|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
+ SG_ Temp_NTC_Charger : 32|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
+ SG_ Temp_NTC_Fault_Flags : 48|16@1+ (1,0) [0|65535] "" Vector__XXX
+
+BO_ 2288061443 PDU_Power_Status: 8 PDU
+ SG_ PDU_Power_Source : 0|4@1+ (1,0) [0|15] "" Vector__XXX
+ SG_ PDU_Battery_State : 4|4@1+ (1,0) [0|15] "" Vector__XXX
+ SG_ PDU_Load_Shed_Level : 8|4@1+ (1,0) [0|15] "" Vector__XXX
+ SG_ PDU_Pack_Temp_Trip : 12|4@1+ (1,0) [0|15] "" Vector__XXX
+ SG_ PDU_Power_Flags : 16|16@1+ (1,0) [0|65535] "" Vector__XXX
+ SG_ PDU_DCDC_Path_Current : 32|16@1+ (0.01,0) [0|655.35] "A" Vector__XXX
+ SG_ PDU_Lipo_Path_Current : 48|16@1+ (0.01,0) [0|655.35] "A" Vector__XXX
+
+BO_ 2288126979 PDU_Channel_Diag: 8 PDU
+ SG_ PDU_Channel_On_Mask : 0|24@1+ (1,0) [0|16777215] "" Vector__XXX
+ SG_ PDU_Channel_Fault_Mask : 24|24@1+ (1,0) [0|16777215] "" Vector__XXX
+ SG_ PDU_Channel_Open_Load_Count : 48|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ PDU_Channel_Last_Fault : 56|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BO_ 2288192515 PDU_Aux_Current: 4 PDU
+ SG_ ChannelCurrentDCDCFans : 0|16@1+ (0.001,0) [0|65.535] "Amps" Vector__XXX
+ SG_ ChannelCurrentRadio : 16|16@1+ (0.001,0) [0|65.535] "Amps" Vector__XXX
+
 BO_ 2566849012 IMD_Info_General: 7 Vector__XXX
  SG_ IMD_Device_activity : 48|8@1- (1,0) [0|0] ""  BMU
  SG_ IMD_Faults : 32|16@1+ (1,0) [0|0] ""  BMU
@@ -1313,6 +1338,18 @@ CM_ SG_ 2365566977 INV_Fast_Torque_Command "The commanded torque";
 CM_ SG_ 2365566977 INV_Fast_Torque_Feedback "The estimated torque";
 CM_ SG_ 2365566977 INV_Fast_Motor_Speed "Motor speed";
 CM_ SG_ 2365566977 INV_Fast_DC_Bus_Voltage "DC Bus Voltage";
+CM_ BO_ 2288061443 "PDU power paths: which source feeds the bus, LiPo state, load shedding and faults. Sent every second and when it changes.";
+CM_ SG_ 2288061443 PDU_Load_Shed_Level "0 = nothing shed, 1 = acc fans and spare channels off, 2 = radiator fans off as well, 3 = pumps off as well";
+CM_ SG_ 2288061443 PDU_Power_Flags "bit 0 DCDC present, 1 DCDC supplying, 2 LiPo supplying, 3 DCDC path breaker tripped, 4 LiPo path breaker tripped, 5 DCDC over voltage, 6 HV on but no DCDC, 7 LiPo path commanded open, 8 DCDC path switched off (bench test), 9 ADC reference fault, 10 ADC fault (measurements unusable), 11 crystal failed (internal oscillator), 12 pack temperature protection tripped (the reason is in PDU_Pack_Temp_Trip), 13 power path FETs over temperature, 14 every load held off, 15 this boot follows a PDU watchdog reset";
+CM_ SG_ 2288061443 PDU_Pack_Temp_Trip "Why the LiPo pack is (being) taken off the bus for its temperature: too hot (60 C), too cold (-20 C), or a required pack thermistor that gives no reading. 0 while the pack temperature protection has not tripped";
+CM_ SG_ 2288061443 PDU_DCDC_Path_Current "Current from the DCDC into the bus";
+CM_ SG_ 2288061443 PDU_Lipo_Path_Current "Current from the LiPo into the bus";
+CM_ BO_ 2288126979 "PDU load channels. Bit n of the masks is channel n in board order: 0 to 6 = HC1 to HC7, 7 to 14 = MC1 to MC8, 15 to 22 = LC1 to LC8 (PDU_Channels_t in pdu/Inc/loadSensor.h). Sent every second and when it changes.";
+CM_ SG_ 2288126979 PDU_Channel_On_Mask "bit n = load channel n is switched on";
+CM_ SG_ 2288126979 PDU_Channel_Fault_Mask "bit n = load channel n is held off after a trip (waiting for its retry, or locked out)";
+CM_ SG_ 2288126979 PDU_Channel_Open_Load_Count "Number of loads that are switched on but draw almost no current";
+CM_ SG_ 2288126979 PDU_Channel_Last_Fault "Load channel that tripped last, counted from 1 (1 = HC1, 23 = LC8). 0 = none since boot";
+CM_ BO_ 2288192515 "Currents of the two loads that have no signal in the other PDU current messages";
 BA_DEF_ BO_  "GenMsgCycleTime" INT 0 100000;
 BA_DEF_ SG_  "GenSigStartValue" FLOAT 0 100000000000;
 BA_DEF_  "BusType" STRING ;
@@ -1359,6 +1396,9 @@ VAL_ 2214986243 StatusPowerTransponder 0 "INVALID" 1 "CHANNEL_OFF" 2 "CHANNEL_ON
 VAL_ 2214986243 StatusPowerBMU 0 "INVALID" 1 "CHANNEL_OFF" 2 "CHANNEL_ON" 3 "CHANNEL_OFF_FUSE_BLOWN" 4 "CHANNEL_ON_FUSE_BLOWN" ;
 VAL_ 2281967617 StateBMS 0 "Self_Check" 1 "Wait_System_Up" 2 "HV_Disable" 3 "HV_Enable" 4 "Precharge" 5 "Discharge" 6 "Charging" 7 "Failure_Fatal" ;
 VAL_ 2214596611 Status_DCDC 0 "Invalid" 1 "Off" 2 "On" 3 "Error" ;
+VAL_ 2288061443 PDU_Power_Source 0 "UNKNOWN" 1 "LIPO_ONLY" 2 "DCDC" 3 "DCDC_AND_LIPO" ;
+VAL_ 2288061443 PDU_Battery_State 0 "STARTUP" 1 "OK" 2 "LOW" 3 "CUTOFF_PENDING" 4 "DISCONNECTED" 5 "PACK_TEMP_DISCONNECTED" ;
+VAL_ 2288061443 PDU_Pack_Temp_Trip 0 "OK" 1 "TOO_HOT" 2 "TOO_COLD" 3 "NO_THERMISTOR" ;
 VAL_ 2365571073 VCU_INV_Inverter_Enable 0 "Turn the inverter OFF" 1 "Turn the Inverter ON" ;
 VAL_ 2365571073 VCU_INV_Direction_Command 0 "CW" 1 "CCW" ;
 VAL_ 2365571073 VCU_INV_Inverter_Discharge 0 "Discharge Disable" 1 "Discharge Enable if EEPROM param" ;

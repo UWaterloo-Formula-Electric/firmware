@@ -5,7 +5,7 @@ Brief purpose & triggers for each workflow in this directory.
 ### build.yml – Build Firmware
 Purpose: Builds all firmware targets using the provided ARM toolchain container.
 Triggers: Pushes to `main` and `develop`; all pull requests. Runs `make all` after installing Python deps from `common/requirements.txt`.
-Output: Build logs (artifacts not explicitly uploaded here).
+Output: Binaries are published as GitHub releases. `main` goes to `stable`, `develop` to `latest`. Branches listed in the `fromJSON` array in `build.yml` (currently `PDU_2027`) get a prerelease tagged `dev-<branch>` with only the PDU `.bin`/`.elf`, and the tag moves to the newest commit on each push.
 
 ### lint.yml – Static Analysis (Cppcheck/MISRA)
 Purpose: Runs `cppcheck` with MISRA addon against each component (`common`, `BMU`, `PDU`, `VCU`, `WSB`).

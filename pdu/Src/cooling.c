@@ -16,6 +16,7 @@
 #define SCALE_TEMP_PERCENT(temp, max_temp) (((temp) - COOLING_AMBIENT_TEMP_C) / ((max_temp) - COOLING_AMBIENT_TEMP_C))
 
 #define CASCADIA_CM200_DERATING_TEMP_C (45.0f) // Inverter can operate for 30s before derating performance
+#define INVERTER_OVERHEAT_CLEAR_MARGIN_C (3.0f) // The overheat warning is armed again this far below the limit
 #define EMRAX_228_LC_MAX_TEMP_C (120.0f) 
 
 volatile uint8_t acc_fan_command_override = 0;
@@ -82,36 +83,42 @@ void coolingTask(void *pvParameters) {
             }
             
 
-            if (inverterOverheated())
+            /*
+             * Each warning is sent once, when its condition appears, and is armed again when the condition has gone.
+             * (The overheat warning used to be sent on every other pass for as long as the inverter stayed hot, and
+             * the derating warning could stay disarmed for good.)
+             */
+            static bool sentInvOverheatWarning = false;
+            static bool sentInvDeratingWarning = false;
+
+            if (!sentInvOverheatWarning)
             {
-                static bool sentInvOverheatWarning = false;
-                static bool sentInvDeratingWarning = false;
-                
-                if (!sentInvOverheatWarning)
+                if (inverterOverheated())
                 {
                     sentInvOverheatWarning = true;
                     sendDTC_WARNING_PDU_Inverter_Overheat();
                     DEBUG_PRINT("Inverter Overheating!\r\n");
                 }
-                else
-                {
-                    sentInvOverheatWarning = false;
-                }
+            }
+            else if (INV_Hot_Spot_Temp < (CASCADIA_CM200_DERATING_TEMP_C - INVERTER_OVERHEAT_CLEAR_MARGIN_C))
+            {
+                sentInvOverheatWarning = false;
+            }
 
-                if (inverterDeratingPower())
+            if (inverterDeratingPower())
+            {
+                if (!sentInvDeratingWarning)
                 {
-                    if (!sentInvDeratingWarning)
-                    {
-                        sentInvDeratingWarning = true;
-                        DEBUG_PRINT("Inverteris Derating Power\r\n");
-                        sendDTC_WARNING_PDU_Inverter_Derating_Power();
-                    }
-                }
-                else 
-                {
-                    sentInvDeratingWarning = false;
+                    sentInvDeratingWarning = true;
+                    DEBUG_PRINT("Inverter is Derating Power\r\n");
+                    sendDTC_WARNING_PDU_Inverter_Derating_Power();
                 }
             }
+            else
+            {
+                sentInvDeratingWarning = false;
+            }
+
             if (motorOverheated())
             {
                 DEBUG_PRINT("Motor Overheated!\r\n");
