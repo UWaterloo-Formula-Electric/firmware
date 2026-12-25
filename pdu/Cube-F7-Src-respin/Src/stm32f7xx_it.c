@@ -38,6 +38,7 @@
 #include "stm32f7xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "bootSafety.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -93,7 +94,7 @@ extern TIM_HandleTypeDef htim2;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
+  HAL_RCC_NMI_IRQHandler();   // the crystal failed, calls HAL_RCC_CSSCallback() in bootSafety.c and clears the flag
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
 
@@ -106,7 +107,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  bootSafetySaveCrash(CRASH_HARD_FAULT);   // the watchdog resets us from the loop below
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {

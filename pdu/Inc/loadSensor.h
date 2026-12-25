@@ -22,6 +22,7 @@
 /*
  * channels listed in board order (HC1-7, MC1-8, LC1-8), matching the load notes on the 2027 PDU schematic.
  * Names of loads that already existed on the 2025 PDU are unchanged so other files keep working.
+ * The position of a channel in this list is also its bit in PDU_Channel_Diag and the data of the channel DTCs.
  */
 typedef enum PDU_Channels_t {
     // High current switches (BTS7002-1EPP, single channel)
@@ -97,8 +98,8 @@ _Static_assert(sizeof(ChannelMeas_t) == NUM_PDU_CHANNELS * sizeof(float),
 
 extern const char *channelNames[NUM_PDU_CHANNELS];     // display name + board ref, e.g. "Pump 1 (HC1)"
 extern const char *channelLabels[NUM_PDU_CHANNELS];    // short CLI label, e.g. "pump1"
-extern channelMeas_u channelCurrents;
-extern uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];
+extern channelMeas_u channelCurrents;                  // amps. 0 for a load that is switched off
+extern uint32_t rawADC3Buffer[NUM_PDU_CHANNELS];       // ADC counts of the sense line, whatever the load state
 
 /*
  * 2027 PDU current sense routing: load channel -> (mux, mux input, DSEL level).
@@ -133,7 +134,7 @@ typedef struct {
     SenseMux_t mux;         // which mux the load's IS line is on
     uint8_t muxInput;       // mux input Y0-Y7, driven onto MCU_MUX_S0-S2 (S0 = LSB)
     DselLevel_t dsel;       // DSEL level needed to see this load on the shared IS pin
-    SwitchType_t type;      // selects the kILIS ratio
+    SwitchType_t type;      // selects the kILIS ratio and the wire current limit
 } LoadChannelCfg_t;
 
 // U802 input Y7 is tied to GND through R801 (10k): selecting it reads the zero-current level of the ADC path
@@ -145,11 +146,10 @@ typedef struct {
 #define MUX_INPUTS_PER_MUX  8   // NX3L4051: Y0 - Y7
 
 #define LOAD_SENSOR_TASK_INTERVAL_MS 100
-// Sense settling time after a DSEL change: datasheet max is 20 us (60 us at small loads).
-// The reading is taken MUX_SETTLING_TIME_MS after this anyway, so the small load case is covered
-#define SETTLING_TIME_AFTER_CHANNEL_CHANGE_LOW_TO_HIGH_US 20
-#define SETTLING_TIME_AFTER_CHANNEL_CHANGE_HIGH_TO_LOW_US 20
-#define MUX_SETTLING_TIME_MS 2  // Wait after selecting a mux input before taking the ADC reading
+// A scan takes about 50 ms, plus up to 10 ms for a CAN message that can't be sent
+#define LOAD_SENSOR_WATCHDOG_TIMEOUT_MS 500
+// Covers the settling time of the switch (0.4 ms) and the RC filters, and refills the ADC buffer
+#define MUX_SETTLING_TIME_MS 2
 
 /*
  * Current sense conversion.
@@ -157,6 +157,7 @@ typedef struct {
  *   V_adc  = I_IS * R_IS
  *   I_load = (raw * 3.3 / 4096) / R_IS * kILIS
  * R_IS is 1.2k on every channel of the 2027 PDU
+ * Full scale of the ADC is therefore 63 A on an HC channel, 15 A on an MC channel and 4.95 A on an LC channel.
  */
 #define ADC3_VREF_V         3.3f
 #define ADC3_FULL_SCALE     4096.0f
@@ -168,10 +169,73 @@ typedef struct {
 
 #define ADC3_COUNTS_TO_AMPS(kilis) (((ADC3_VREF_V / ADC3_FULL_SCALE) / I_SENSE_RESISTOR_OHM) * (kilis))
 
-// ADC counts read at zero load current. TODO: measure on the 2027 board
+// ADC counts a switch reports at zero load current, on top of the offset of the ADC path (which is measured every
+// scan on the grounded mux input, see SENSE_ZERO_REF_*). TODO: measure on the 2027 board
 #define ZERO_CURRENT_OFFSET_HC 0.0f
 #define ZERO_CURRENT_OFFSET_MC 0.0f
 #define ZERO_CURRENT_OFFSET_LC 0.0f
+
+/*
+ * Protection, run once per scan on every channel (logic is in loadProtection.c)
+ *
+ * Tripped switch: a switch that shuts its load off drives its sense line to the top of the ADC range. The load is
+ *      turned off for LOAD_TRIP_OFF_TIME_MS, which clears the latch in the switch, then tried again.
+ * Wire protection (I2t): estimates the wire heating (current squared over time), because the switches only trip far
+ *      above what the harness can carry. The load comes back once the estimate has cooled down.
+ * After LOAD_TRIP_MAX_RETRIES retries a load is locked out until it is commanded off then on.
+ */
+#define LOAD_SENSE_FAULT_COUNTS     3900.0f     // HC 60 A, MC 14.3 A, LC 4.7 A
+#define LOAD_TRIP_DEBOUNCE_SCANS    5           // 0.5 s, longer than the automatic retries of an MC / LC switch
+#define LOAD_TRIP_OFF_TIME_MS       1000        // has to be over 100 ms to clear the latch
+#define LOAD_TRIP_MAX_RETRIES       3
+#define LOAD_TRIP_FORGET_SCANS      300         // 30 s without a fault resets the retry count
+
+// Trips after 24 s at 10% over the limit, 7 s at 50% over, 3 s at twice the limit
+// TODO(team): confirm the limits per load (from the build spec, HC6 and HC7 each carry two acc fans)
+#define LOAD_WIRE_PROTECTION_ENABLED 1          // 0 = never trips, the estimate is still shown on the CLI
+#define LOAD_WIRE_LIMIT_HC_A        15.0f
+#define LOAD_WIRE_LIMIT_MC_A        7.5f
+#define LOAD_WIRE_LIMIT_LC_A        3.5f
+#define LOAD_I2T_TAU_S              10.0f
+#define LOAD_I2T_TRIP_LEVEL         1.1f
+#define LOAD_I2T_RETRY_LEVEL        0.5f
+
+// On but drawing less than this = open load, only reported. TODO: check against no-load readings on the bench
+#define LOAD_OPEN_LOAD_HC_A         0.30f
+#define LOAD_OPEN_LOAD_MC_A         0.08f
+#define LOAD_OPEN_LOAD_LC_A         0.03f
+#define LOAD_OPEN_LOAD_SCANS        3
+
+// Off but the sense line reads high = something else is powering the output, only reported
+#define LOAD_OFF_STATE_HIGH_COUNTS  2000.0f
+
+// The grounded mux input has to read below this, otherwise the readings aren't trusted and the protection is paused
+#define SENSE_ZERO_MAX_COUNTS       60.0f       // 48 mV
+#define SENSE_ZERO_FAULT_SCANS      10
+
+typedef enum {
+    LOAD_PROT_OK,           // nothing wrong
+    LOAD_PROT_COOLDOWN,     // tripped: held off, will be switched on again by itself
+    LOAD_PROT_LOCKED_OUT    // tripped too often: held off until the load is commanded off and then on again
+} LoadProtState_t;
+
+typedef enum {
+    LOAD_FAULT_NONE,
+    LOAD_FAULT_TRIPPED,     // the switch shut the load off by itself (short circuit, overload, over temperature)
+    LOAD_FAULT_OVERCURRENT  // firmware wire protection (I2t)
+} LoadFault_t;
+
+typedef struct {
+    float amps;                 // what is reported for the channel
+    uint16_t raw;               // ADC counts of the sense line
+    float limitAmps;            // wire protection limit
+    uint8_t heatPercent;        // wire protection model, trips at 100
+    LoadProtState_t state;
+    LoadFault_t lastFault;      // most recent trip since boot
+    uint8_t trips;              // trips counted towards the lockout
+    bool openLoad;              // on, but (almost) no current
+    bool offStateHigh;          // off, but something is holding the output up
+} LoadChannelDiag_t;
 
 /*********************************************************************************************************************/
 /*------------------------------------------------Function Prototypes------------------------------------------------*/
@@ -179,10 +243,18 @@ typedef struct {
 // Look up a channel by its CLI label (case insensitive, len = length of the label string). Returns -1 if unknown.
 int channelFromLabel(const char *label, size_t len);
 
-// Force a channel to report a given current (for testing / HIL) instead of the measured one. The measurement still
-// runs, its result is just replaced. Returns false for an invalid channel.
+// Force a channel to report a given current (testing / HIL). If the load is on, the protection sees it too
 bool loadSensorSetCurrentOverride(PDU_Channels_t channel, float amps);
 void loadSensorClearCurrentOverride(PDU_Channels_t channel);
 bool loadSensorIsCurrentOverridden(PDU_Channels_t channel);
+
+// Protection state of one channel (CLI). Returns false for an invalid channel.
+bool loadSensorGetChannelDiag(PDU_Channels_t channel, LoadChannelDiag_t *out);
+
+// false while the current sense readings cannot be trusted (ADC3 not converting, or the zero reference is off)
+bool loadSensorSenseValid(void);
+
+// ADC counts read on the grounded mux input (filtered)
+float loadSensorZeroCounts(void);
 
 #endif /* LOAD_SENSOR_H_ */

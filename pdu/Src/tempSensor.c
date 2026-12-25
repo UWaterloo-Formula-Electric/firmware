@@ -1,13 +1,13 @@
 /**
  *******************************************************************************
  * @file    tempSensor.c
- * @author	Arham
- * @date    Oct 2024
- * @brief   The driver for the temperature sensing chip (P3T1755DP/Q900Z)
+ * @author	Arham/Harry/Ayaan/Emad
+ * @date    Dec 2026
  *
- ******************************************************************************
+ * Reads the board sensor (P3T1755, on I2C) and the four thermistors (on ADC1), see tempSensor.h.
+ * Nothing in here can fault the PDU, a sensor that stops working is only reported.
+ *******************************************************************************
  */
-
 #include "tempSensor.h"
 
 #include "FreeRTOS.h"
@@ -21,40 +21,14 @@
 #include "watchdog.h"
 #include "lvMeasure.h"
 
-/*********************************************************************************************************************/
-/*------------------------------------------------Function Prototypes------------------------------------------------*/
-/*********************************************************************************************************************/
-static void setReadingState(float tempC, bool valid);
-static void tempSensorRecoverI2C(void);
-static void handleOverTempWarning(float tempC, TickType_t now);
-static void processNtcs(TickType_t now);
-
-/*********************************************************************************************************************/
-/*------------------------------------------------------Macros-------------------------------------------------------*/
-/*********************************************************************************************************************/
-
-/*********************************************************************************************************************/
-/*-------------------------------------------------Global variables--------------------------------------------------*/
-/*********************************************************************************************************************/
-// Cached reading state guarded by critical sections so getters and CAN publishes don't block on I2C
-static volatile float lastTempC = 0.0f;
-static volatile bool readingValid = false;
-static volatile bool sensorInitialized = false;
-
-// Last register read, kept for the getPduTemp CLI
-static volatile uint16_t lastRawReg = 0U;
-static volatile bool haveRaw = false;
-static volatile bool haveReadStatus = false;
-static volatile HAL_StatusTypeDef lastReadStatus = HAL_OK;
-static volatile TickType_t lastRawTick = 0U;
-
 typedef struct {
     const char *label;
     PDU_ADC1_Channels_t adcChannel;
-    NtcCfg_t cfg;
+    NtcCfg_t thermistor;
     float warnC;
     float criticalC;
     bool enabled;
+    bool optional;          // see NTC_PACK_OPTIONAL
 } BoardNtcCfg_t;
 
 typedef struct {
@@ -63,39 +37,45 @@ typedef struct {
     bool warnActive;
     bool criticalActive;
     bool faultActive;
+    bool everValid;         // has given a valid reading since boot
     uint8_t faultCycles;
     TickType_t lastCriticalTick;
 } BoardNtcState_t;
 
-// TODO: pack thermistor R0 and B are placeholders until the pack is chosen
+// {pull-up, resistance at 25 C, beta, table}. The first three are Murata NCU18XH103F60RB, the pack is TDK B57861S0103F040
 static const BoardNtcCfg_t BOARD_NTC_CFG[NUM_BOARD_NTCS] = {
-    [BoardNtc_FET_D]   = {"fet_d",   NTC_FET_D_Channel,   {10000.0f, 10000.0f, 3434.0f}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_D_ENABLED},
-    [BoardNtc_FET_B]   = {"fet_b",   NTC_FET_B_Channel,   {10000.0f, 10000.0f, 3434.0f}, NTC_FET_WARN_C,     NTC_FET_CRITICAL_C, NTC_FET_B_ENABLED},
-    [BoardNtc_Charger] = {"charger", NTC_Charger_Channel, {10000.0f, 10000.0f, 3434.0f}, NTC_CHARGER_WARN_C, NTC_CHARGER_CRITICAL_C, NTC_CHARGER_ENABLED},
-    [BoardNtc_Pack]    = {"pack",    Lipo_Therm_Channel,  {10000.0f, 10000.0f, 3435.0f}, NTC_PACK_WARN_C,    NTC_PACK_CRITICAL_C, NTC_PACK_ENABLED},
+    [BoardNtc_FET_D]   = {"fet_d",   NTC_FET_D_Channel,   {10000.0f, 10000.0f, 3434.0f, NULL}, NTC_FET_WARN_C, NTC_FET_CRITICAL_C, NTC_FET_D_ENABLED, false},
+    [BoardNtc_FET_B]   = {"fet_b",   NTC_FET_B_Channel,   {10000.0f, 10000.0f, 3434.0f, NULL}, NTC_FET_WARN_C, NTC_FET_CRITICAL_C, NTC_FET_B_ENABLED, false},
+    [BoardNtc_Charger] = {"charger", NTC_Charger_Channel, {10000.0f, 10000.0f, 3434.0f, NULL}, NTC_CHARGER_WARN_C, NTC_CHARGER_CRITICAL_C, NTC_CHARGER_ENABLED, false},
+    [BoardNtc_Pack]    = {"pack",    Lipo_Therm_Channel,  {10000.0f, 10000.0f, 3988.0f, &NTC_RT_TDK_8016}, NTC_PACK_WARN_C, NTC_PACK_CRITICAL_C, NTC_PACK_ENABLED, NTC_PACK_OPTIONAL},
 };
 
 static BoardNtcState_t ntcState[NUM_BOARD_NTCS];
 
-/*********************************************************************************************************************/
-/*------------------------------------------------Function Definition------------------------------------------------*/
-/*********************************************************************************************************************/
+// Board sensor state, read by other tasks
+static volatile float lastTempC = 0.0f;
+static volatile bool readingValid = false;
+static volatile bool sensorInitialized = false;
 
-// Convert the 16-bit Temp register word to C. 12-bit two's complement left-aligned in 16 bits, 0.0625 C/LSB
-static float decodeRawTempC(uint16_t raw16)
+// Last register read, for the getPduTemp CLI
+static volatile uint16_t lastRawReg = 0;
+static volatile bool haveRaw = false;
+static volatile bool haveReadStatus = false;
+static volatile HAL_StatusTypeDef lastReadStatus = HAL_OK;
+static volatile TickType_t lastRawTick = 0;
+
+static float decodeRawTempC(uint16_t raw)
 {
-    int16_t raw12 = ((int16_t)raw16) / 16;
-    return (float)raw12 * P3T1755_TEMP_LSB_C;
+    return ((int16_t)raw / 16) * P3T1755_TEMP_LSB_C;    // signed 12 bit value in the upper bits
 }
 
-static void recordRead(HAL_StatusTypeDef status, bool gotWord, uint16_t raw16)
+static void recordRead(HAL_StatusTypeDef status, bool gotRaw, uint16_t raw)
 {
     taskENTER_CRITICAL();
     lastReadStatus = status;
     haveReadStatus = true;
-    if (gotWord)
-    {
-        lastRawReg = raw16;
+    if (gotRaw) {
+        lastRawReg = raw;
         haveRaw = true;
         lastRawTick = xTaskGetTickCount();
     }
@@ -105,63 +85,48 @@ static void recordRead(HAL_StatusTypeDef status, bool gotWord, uint16_t raw16)
 static void setReadingState(float tempC, bool valid)
 {
     taskENTER_CRITICAL();
-    if (valid)
-    {
+    if (valid) {
         lastTempC = tempC;
     }
     readingValid = valid;
     taskEXIT_CRITICAL();
 }
 
+// Resets I2C1 to clear a stuck bus. Not MX_I2C1_Init() because that calls Error_Handler() if it fails
 static void tempSensorRecoverI2C(void)
 {
-    // Reset STM32 I2C1 peripheral to clear HAL_BUSY / bus-lockup states and force re-init
-    HAL_I2C_DeInit(&hi2c1);
-    MX_I2C1_Init();
+    HAL_I2C_DeInit(&I2C_HANDLE);
+    if ((HAL_I2C_Init(&I2C_HANDLE) != HAL_OK) ||
+        (HAL_I2CEx_ConfigAnalogFilter(&I2C_HANDLE, I2C_ANALOGFILTER_ENABLE) != HAL_OK) ||
+        (HAL_I2CEx_ConfigDigitalFilter(&I2C_HANDLE, 0) != HAL_OK)) {
+        ERROR_PRINT("I2C1 re-init failed\n");
+    }
     sensorInitialized = false;
     setReadingState(0.0f, false);
 }
 
-/**
- * @brief  Verify P3T1755 presence on I2C1 and apply default continuous-conversion config.
- * @retval HAL_OK on success, HAL_BUSY/HAL_ERROR if the sensor does not ACK or write fails.
- */
 HAL_StatusTypeDef tempSensorInit(void)
 {
-    // Ping 7-bit address 0x48 (shifted left to 0x90 for STM32 HAL) and wait for an ACK on the 9th clock
-    HAL_StatusTypeDef status = HAL_I2C_IsDeviceReady(&I2C_HANDLE,
-                                                     P3T1755_I2C_ADDR_HAL,
-                                                     2U,
-                                                     TEMP_SENSOR_I2C_TIMEOUT_MS);
-    if (status == HAL_BUSY)
-    {
+    HAL_StatusTypeDef status = HAL_I2C_IsDeviceReady(&I2C_HANDLE, P3T1755_I2C_ADDR_HAL, 2, TEMP_SENSOR_I2C_TIMEOUT_MS);
+    if (status == HAL_BUSY) {    // bus is stuck
         ERROR_PRINT("I2C1 busy during P3T1755 init; resetting peripheral\n");
         tempSensorRecoverI2C();
         return HAL_BUSY;
     }
-    if (status != HAL_OK)
-    {
+    if (status != HAL_OK) {
         ERROR_PRINT("P3T1755 temperature sensor not responding on I2C\n");
         return HAL_ERROR;
     }
 
-    // Write Conf (0x01) explicitly so continuous 55 ms conversion is guaranteed even after a warm MCU reset (Datasheet Sec. 7.5.3, Table 13/19)
-    uint8_t conf = P3T1755_CONF_DEFAULT;
-    status = HAL_I2C_Mem_Write(&I2C_HANDLE,
-                               P3T1755_I2C_ADDR_HAL,
-                               P3T1755_REG_CONF,
-                               I2C_MEMADD_SIZE_8BIT,
-                               &conf,
-                               sizeof(conf),
-                               TEMP_SENSOR_I2C_TIMEOUT_MS);
-    if (status == HAL_BUSY)
-    {
+    uint8_t conf = P3T1755_CONF_DEFAULT;    // written every time because the sensor keeps its config if only the MCU resets
+    status = HAL_I2C_Mem_Write(&I2C_HANDLE, P3T1755_I2C_ADDR_HAL, P3T1755_REG_CONF, I2C_MEMADD_SIZE_8BIT,
+                               &conf, sizeof(conf), TEMP_SENSOR_I2C_TIMEOUT_MS);
+    if (status == HAL_BUSY) {
         ERROR_PRINT("I2C1 busy writing P3T1755 config; resetting peripheral\n");
         tempSensorRecoverI2C();
         return HAL_BUSY;
     }
-    if (status != HAL_OK)
-    {
+    if (status != HAL_OK) {
         ERROR_PRINT("Failed to configure P3T1755 config register\n");
         return HAL_ERROR;
     }
@@ -169,128 +134,82 @@ HAL_StatusTypeDef tempSensorInit(void)
     return HAL_OK;
 }
 
-/**
- * @brief  Read and convert the P3T1755 Temp register (0x00) into degrees Celsius.
- * @param  tempC Output pointer for the converted temperature.
- * @retval HAL_OK on success, HAL_BUSY on bus lockup, HAL_ERROR on invalid input/frame/range or I2C failure.
- */
 HAL_StatusTypeDef tempSensorReadTempC(float *tempC)
 {
-    if (tempC == NULL)
-    {
+    if (tempC == NULL) {
         return HAL_ERROR;
     }
 
-    // Sends [Addr+W, 0x00] -> Repeated START -> [Addr+R, raw[0], raw[1]] (Datasheet Fig. 19, p. 23)
-    uint8_t raw[2] = {0};
-    HAL_StatusTypeDef status = HAL_I2C_Mem_Read(&I2C_HANDLE,
-                                                P3T1755_I2C_ADDR_HAL,
-                                                P3T1755_REG_TEMP,
-                                                I2C_MEMADD_SIZE_8BIT,
-                                                raw,
-                                                sizeof(raw),
-                                                TEMP_SENSOR_I2C_TIMEOUT_MS);
-    if (status != HAL_OK)
-    {
-        recordRead(status, false, 0U);
+    uint8_t data[2] = {0};
+    HAL_StatusTypeDef status = HAL_I2C_Mem_Read(&I2C_HANDLE, P3T1755_I2C_ADDR_HAL, P3T1755_REG_TEMP, I2C_MEMADD_SIZE_8BIT,
+                                                data, sizeof(data), TEMP_SENSOR_I2C_TIMEOUT_MS);
+    if (status != HAL_OK) {
+        recordRead(status, false, 0);
         return status;
     }
 
-    // Temp is 12-bit two's complement left-aligned in 16 bits
-    uint16_t rawWord = (uint16_t)(((uint16_t)raw[0] << 8U) | (uint16_t)raw[1]);
-
-    // Lower 4 bits of Byte 2 are always 0 (Datasheet Table 17, p. 17); non-zero indicates bus corruption
-    if ((raw[1] & 0x0FU) != 0U)
-    {
-        recordRead(HAL_ERROR, true, rawWord);
+    uint16_t raw = (data[0] << 8) | data[1];
+    float decodedC = decodeRawTempC(raw);
+    bool corrupted = (raw & 0x0F) != 0;    // the lower 4 bits are always 0
+    bool outOfRange = (decodedC < P3T1755_MIN_TEMP_C) || (decodedC > P3T1755_MAX_TEMP_C);
+    if (corrupted || outOfRange) {
+        recordRead(HAL_ERROR, true, raw);
         return HAL_ERROR;
     }
 
-    // Scale by 0.0625 C/LSB (Datasheet Table 29, p. 26) and enforce sensor operating bounds [-40, +125] C (Table 28, p. 26)
-    float decodedTempC = decodeRawTempC(rawWord);
-    if ((decodedTempC < P3T1755_MIN_TEMP_C) || (decodedTempC > P3T1755_MAX_TEMP_C))
-    {
-        recordRead(HAL_ERROR, true, rawWord);
-        return HAL_ERROR;
-    }
-
-    recordRead(HAL_OK, true, rawWord);
-
-    *tempC = decodedTempC;
+    recordRead(HAL_OK, true, raw);
+    *tempC = decodedC;
     return HAL_OK;
 }
 
-/**
- * @brief  Atomically retrieve the latest cached board temperature and validity flag.
- * @param  tempC Output pointer written only when the cached reading is valid.
- * @retval true if a valid reading is available, false otherwise.
- */
 bool tempSensorGetReading(float *tempC)
 {
-    bool valid = false;
-    float cachedTemp = 0.0f;
-
     taskENTER_CRITICAL();
-    valid = readingValid;
-    cachedTemp = lastTempC;
+    bool valid = readingValid;
+    float cachedC = lastTempC;
     taskEXIT_CRITICAL();
 
-    if (valid && (tempC != NULL))
-    {
-        *tempC = cachedTemp;
+    if (valid && (tempC != NULL)) {
+        *tempC = cachedC;
     }
-
     return valid;
 }
 
-/**
- * @brief  Snapshot of the last register read and cached state for the getPduTemp CLI command.
- */
 void tempSensorGetDebug(TempSensorDebug_t *out)
 {
-    if (out == NULL)
-    {
+    if (out == NULL) {
         return;
     }
 
     taskENTER_CRITICAL();
-    uint16_t raw16 = lastRawReg;
     out->haveRaw = haveRaw;
+    out->rawReg = lastRawReg;
     out->haveStatus = haveReadStatus;
     out->lastReadStatus = lastReadStatus;
     out->cachedC = lastTempC;
     out->cachedValid = readingValid;
     out->initialized = sensorInitialized;
-    TickType_t tick = lastRawTick;
+    TickType_t readTick = lastRawTick;
     taskEXIT_CRITICAL();
 
-    out->rawReg = raw16;
-    out->convertedC = haveRaw ? decodeRawTempC(raw16) : 0.0f;
-    out->ageMs = haveRaw ? (uint32_t)((xTaskGetTickCount() - tick) * portTICK_PERIOD_MS) : 0U;
+    out->convertedC = out->haveRaw ? decodeRawTempC(out->rawReg) : 0.0f;
+    out->ageMs = out->haveRaw ? ((xTaskGetTickCount() - readTick) * portTICK_PERIOD_MS) : 0;
 }
 
-/**
- * @brief  Emit a rate-limited WARNING DTC and log on over-temperature with hysteresis (no PDU fault/shutdown).
- */
 static void handleOverTempWarning(float tempC, TickType_t now)
 {
     static bool overTempActive = false;
     static bool hasWarned = false;
-    static TickType_t lastWarnTick = 0U;
+    static TickType_t lastWarnTick = 0;
 
-    // Latch active at >= 80 C and only clear below 75 C (matching THIGH/TLOW defaults, p. 16) to avoid chatter
-    if (tempC >= TEMP_SENSOR_WARNING_HIGH_C)
-    {
+    if (tempC >= TEMP_SENSOR_WARNING_HIGH_C) {
         overTempActive = true;
-    }
-    else if (tempC < TEMP_SENSOR_WARNING_CLEAR_C)
-    {
+    } else if (tempC < TEMP_SENSOR_WARNING_CLEAR_C) {    // has to cool down a bit first so it doesn't flicker
         overTempActive = false;
     }
 
-    // Warn immediately on first crossing, then rate-limit to once every 60 s so CAN/UART aren't flooded
-    if (overTempActive && (!hasWarned || (now - lastWarnTick) >= pdMS_TO_TICKS(TEMP_SENSOR_WARNING_DTC_PERIOD_MS)))
-    {
+    // Warn right away the first time, then at most once a minute
+    if (overTempActive && (!hasWarned || ((now - lastWarnTick) >= pdMS_TO_TICKS(TEMP_SENSOR_WARNING_DTC_PERIOD_MS)))) {
         ERROR_PRINT("PDU board temperature warning: %.2f C\n", tempC);
         sendDTC_WARNING_PDU_Board_Overheat();
         lastWarnTick = now;
@@ -298,10 +217,52 @@ static void handleOverTempWarning(float tempC, TickType_t now)
     }
 }
 
+// Sets up the board sensor if needed, otherwise reads it. Never both in one cycle, its first conversion takes 55 ms
+static void updateBoardSensor(TickType_t now)
+{
+    static bool initTried = false;
+    static bool errorLogged = false;
+    static TickType_t lastInitTick = 0;
+    static TickType_t lastErrorLogTick = 0;
+    static uint8_t readErrors = 0;
+
+    if (!sensorInitialized) {
+        if (!initTried || ((now - lastInitTick) >= pdMS_TO_TICKS(TEMP_SENSOR_INIT_RETRY_INTERVAL_MS))) {    // retry every 5 s
+            sensorInitialized = (tempSensorInit() == HAL_OK);
+            initTried = true;
+            lastInitTick = now;
+            readErrors = 0;
+        }
+        return;
+    }
+
+    float tempC = 0.0f;
+    HAL_StatusTypeDef status = tempSensorReadTempC(&tempC);
+    if (status == HAL_OK) {
+        readErrors = 0;
+        errorLogged = false;
+        setReadingState(tempC, true);
+        handleOverTempWarning(tempC, now);
+        return;
+    }
+
+    setReadingState(0.0f, false);
+    readErrors++;
+    if (!errorLogged || ((now - lastErrorLogTick) >= pdMS_TO_TICKS(TEMP_SENSOR_I2C_ERROR_LOG_PERIOD_MS))) {    // don't flood the UART
+        ERROR_PRINT("Failed to read P3T1755 temperature\n");
+        lastErrorLogTick = now;
+        errorLogged = true;
+    }
+    if ((status == HAL_BUSY) || (readErrors >= TEMP_SENSOR_MAX_CONSECUTIVE_ERRORS)) {    // bus is stuck, or it keeps failing
+        tempSensorRecoverI2C();
+        readErrors = 0;
+        lastInitTick = now;
+    }
+}
+
 static void sendNtcWarnDtc(BoardNtc_t ntc)
 {
-    switch (ntc)
-    {
+    switch (ntc) {
         case BoardNtc_FET_D:
         case BoardNtc_FET_B:    sendDTC_WARNING_PDU_FET_Temp_High(); break;
         case BoardNtc_Charger:  sendDTC_WARNING_PDU_Charger_Temp_High(); break;
@@ -312,122 +273,178 @@ static void sendNtcWarnDtc(BoardNtc_t ntc)
 
 static void sendNtcCriticalDtc(BoardNtc_t ntc)
 {
-    switch (ntc)
-    {
+    switch (ntc) {
         case BoardNtc_FET_D:
         case BoardNtc_FET_B:    sendDTC_CRITICAL_PDU_FET_Temp_Critical(); break;
         case BoardNtc_Charger:  sendDTC_CRITICAL_PDU_Charger_Temp_Critical(); break;
-        case BoardNtc_Pack:     sendDTC_CRITICAL_PDU_Pack_Temp_Critical(); break;
+        case BoardNtc_Pack:     sendDTC_CRITICAL_PDU_Pack_Temp_Critical(PS_PACK_TEMP_HOT); break;
         default: break;
     }
 }
 
-// Warn once per excursion, critical on a rate limit while above the limit (same idea as the BMU cell temps)
+// Only checks for too hot, too cold for the pack is checked in powerSupervisor.c
 static void checkNtcLimits(BoardNtc_t ntc, float tempC, TickType_t now)
 {
     BoardNtcState_t *state = &ntcState[ntc];
     const BoardNtcCfg_t *cfg = &BOARD_NTC_CFG[ntc];
 
-    if (tempC >= cfg->warnC)
-    {
-        if (!state->warnActive)
-        {
+    if (tempC >= cfg->warnC) {
+        if (!state->warnActive) {    // warn once each time it gets hot
             ERROR_PRINT("%s temperature warning: %.2f C\n", cfg->label, tempC);
             sendNtcWarnDtc(ntc);
             state->warnActive = true;
         }
-    }
-    else if (tempC < (cfg->warnC - NTC_HYSTERESIS_C))
-    {
+    } else if (tempC < (cfg->warnC - NTC_HYSTERESIS_C)) {
         state->warnActive = false;
     }
 
-    if (tempC >= cfg->criticalC)
-    {
-        if (!state->criticalActive || ((now - state->lastCriticalTick) >= pdMS_TO_TICKS(NTC_CRITICAL_DTC_PERIOD_MS)))
-        {
+    if (tempC >= cfg->criticalC) {
+        if (!state->criticalActive || ((now - state->lastCriticalTick) >= pdMS_TO_TICKS(NTC_CRITICAL_DTC_PERIOD_MS))) {    // repeat every 1 s
             ERROR_PRINT("%s temperature critical: %.2f C\n", cfg->label, tempC);
             sendNtcCriticalDtc(ntc);
             state->lastCriticalTick = now;
         }
         state->criticalActive = true;
-    }
-    else if (tempC < (cfg->criticalC - NTC_HYSTERESIS_C))
-    {
+    } else if (tempC < (cfg->criticalC - NTC_HYSTERESIS_C)) {
         state->criticalActive = false;
     }
 }
 
-static void processNtcs(TickType_t now)
+// Coldest valid sensor on the board, false if there are none
+static bool getColdestBoardTemp(float *coldestC)
 {
-    for (uint8_t i = 0U; i < NUM_BOARD_NTCS; i++)
-    {
-        BoardNtcState_t *state = &ntcState[i];
-        const BoardNtcCfg_t *cfg = &BOARD_NTC_CFG[i];
+    bool found = tempSensorGetReading(coldestC);
 
-        if (!cfg->enabled)
-        {
-            state->reading.label = cfg->label;
-            state->reading.enabled = false;
-            continue;
+    for (int i = 0; i < BoardNtc_Pack; i++) {
+        const NtcReading_t *reading = &ntcState[i].reading;
+        if (reading->enabled && reading->valid && (!found || (reading->tempC < *coldestC))) {
+            *coldestC = reading->tempC;
+            found = true;
         }
-        state->reading.enabled = true;
-
-        uint16_t raw = lvGetAdcRaw(cfg->adcChannel);
-        float ohms = 0.0f;
-        float tempC = 0.0f;
-        NtcStatus_t status = ntcCountsToOhms(&cfg->cfg, raw, &ohms);
-        if (status == NTC_OK)
-        {
-            status = ntcCountsToTemp(&cfg->cfg, raw, &tempC);
-        }
-
-        if (status == NTC_OK)
-        {
-            float filteredC = ntcFilterUpdate(&state->filter, tempC);
-            state->faultCycles = 0U;
-            state->faultActive = false;
-            checkNtcLimits((BoardNtc_t)i, filteredC, now);
-
-            taskENTER_CRITICAL();
-            state->reading.tempC = filteredC;
-            state->reading.valid = true;
-            taskEXIT_CRITICAL();
-        }
-        else
-        {
-            if (state->faultCycles < NTC_FAULT_DEBOUNCE_CYCLES)
-            {
-                state->faultCycles++;
-            }
-            if ((state->faultCycles >= NTC_FAULT_DEBOUNCE_CYCLES) && !state->faultActive)
-            {
-                ERROR_PRINT("%s NTC %s\n", cfg->label, (status == NTC_OPEN) ? "open" : "short");
-                sendDTC_WARNING_PDU_NTC_Sensor_Fault();
-                state->faultActive = true;
-                ntcFilterReset(&state->filter);
-                state->warnActive = false;
-                state->criticalActive = false;
-
-                taskENTER_CRITICAL();
-                state->reading.valid = false;
-                taskEXIT_CRITICAL();
-            }
-        }
-
-        taskENTER_CRITICAL();
-        state->reading.label = cfg->label;
-        state->reading.raw = raw;
-        state->reading.ohms = ohms;
-        state->reading.status = status;
-        taskEXIT_CRITICAL();
     }
+    return found;
+}
+
+// An unplugged pack thermistor can look like a very cold pack, but a real pack is never far colder than the board
+static bool packReadingPlausible(float tempC)
+{
+    float boardC = 0.0f;
+    bool haveBoard = getColdestBoardTemp(&boardC);
+    return ntcColdReadingPlausible(tempC, NTC_PACK_COLD_CHECK_BELOW_C, haveBoard, boardC, NTC_PACK_MAX_BELOW_BOARD_C);
+}
+
+// Fills in the raw, ohms and status of the reading
+static void readNtc(BoardNtc_t ntc, NtcReading_t *reading, float *tempC)
+{
+    const BoardNtcCfg_t *cfg = &BOARD_NTC_CFG[ntc];
+
+    reading->raw = lvGetAdcRaw(cfg->adcChannel);
+    reading->ohms = 0.0f;
+    ntcCountsToOhms(&cfg->thermistor, reading->raw, &reading->ohms);
+    reading->status = ntcCountsToTemp(&cfg->thermistor, reading->raw, tempC);
+
+    if ((ntc == BoardNtc_Pack) && (reading->status == NTC_OK) && !packReadingPlausible(*tempC)) {
+        reading->status = NTC_OPEN;
+    }
+}
+
+static void handleGoodReading(BoardNtc_t ntc, NtcReading_t *reading, float tempC, TickType_t now)
+{
+    BoardNtcState_t *state = &ntcState[ntc];
+
+    state->faultCycles = 0;
+    state->faultActive = false;
+    state->everValid = true;
+
+    reading->tempC = ntcFilterUpdate(&state->filter, tempC);
+    reading->valid = true;
+    reading->notFitted = false;
+    checkNtcLimits(ntc, reading->tempC, now);
+}
+
+static void handleBadReading(BoardNtc_t ntc, NtcReading_t *reading)
+{
+    BoardNtcState_t *state = &ntcState[ntc];
+    const BoardNtcCfg_t *cfg = &BOARD_NTC_CFG[ntc];
+
+    reading->notFitted = cfg->optional && (reading->status == NTC_OPEN) && !state->everValid;
+
+    if (state->faultCycles < NTC_FAULT_DEBOUNCE_CYCLES) {
+        state->faultCycles++;
+    }
+    if ((state->faultCycles < NTC_FAULT_DEBOUNCE_CYCLES) || state->faultActive) {    // could be a glitch, or already reported
+        return;
+    }
+
+    if (reading->notFitted) {
+        ERROR_PRINT("%s thermistor not detected (open since boot): its limits are NOT checked\n", cfg->label);
+    } else {
+        ERROR_PRINT("%s NTC %s\n", cfg->label, (reading->status == NTC_OPEN) ? "open" : "short");
+    }
+    sendDTC_WARNING_PDU_NTC_Sensor_Fault();
+
+    state->faultActive = true;
+    state->warnActive = false;
+    state->criticalActive = false;
+    ntcFilterReset(&state->filter);
+    reading->valid = false;
+}
+
+static void updateNtc(BoardNtc_t ntc, TickType_t now)
+{
+    NtcReading_t reading = ntcState[ntc].reading;    // work on a copy so other tasks never see a half updated reading
+    reading.label = BOARD_NTC_CFG[ntc].label;
+    reading.enabled = BOARD_NTC_CFG[ntc].enabled;
+
+    if (reading.enabled) {
+        float tempC = 0.0f;
+        readNtc(ntc, &reading, &tempC);
+        if (reading.status == NTC_OK) {
+            handleGoodReading(ntc, &reading, tempC, now);
+        } else {
+            handleBadReading(ntc, &reading);
+        }
+    }
+
+    taskENTER_CRITICAL();
+    ntcState[ntc].reading = reading;
+    taskEXIT_CRITICAL();
+}
+
+static void invalidateNtcs(void)
+{
+    for (int i = 0; i < NUM_BOARD_NTCS; i++) {
+        taskENTER_CRITICAL();
+        ntcState[i].reading.valid = false;
+        taskEXIT_CRITICAL();
+        ntcFilterReset(&ntcState[i].filter);
+    }
+}
+
+// Returns false if there was no ADC data to use
+static bool processNtcs(TickType_t now)
+{
+    static uint8_t adcInvalidCycles = 0;
+
+    if (!lvAdcDataValid()) {    // ADC1 is starting up or being restarted, so its counts are old
+        if (adcInvalidCycles < NTC_ADC_INVALID_CYCLES) {    // keep the last readings for up to 1 s
+            adcInvalidCycles++;
+        } else {
+            invalidateNtcs();
+        }
+        return false;
+    }
+    adcInvalidCycles = 0;
+
+    for (int i = 0; i < NUM_BOARD_NTCS; i++) {
+        updateNtc(i, now);
+    }
+    return true;
 }
 
 bool tempSensorGetNtc(BoardNtc_t ntc, NtcReading_t *out)
 {
-    if ((ntc >= NUM_BOARD_NTCS) || (out == NULL))
-    {
+    if ((ntc >= NUM_BOARD_NTCS) || (out == NULL)) {
         return false;
     }
 
@@ -437,134 +454,71 @@ bool tempSensorGetNtc(BoardNtc_t ntc, NtcReading_t *out)
     return out->valid;
 }
 
+static void publishBoardTemp(float tempC)
+{
+    PDU_Temp = tempC;
+    if (sendCAN_PDU_Temperature() != HAL_OK) {
+        ERROR_PRINT("Publish PDU temperature failed!\n");
+    }
+}
+
 static void publishNtcTemps(void)
 {
-    NtcReading_t reading;
-    uint16_t faultFlags = 0U;
-    float temps[BoardNtc_Pack] = {0.0f};
+    float temps[NUM_BOARD_NTCS];
+    uint16_t faultFlags = 0;
 
-    for (uint8_t i = 0U; i < BoardNtc_Pack; i++)
-    {
-        if (tempSensorGetNtc((BoardNtc_t)i, &reading))
-        {
-            temps[i] = reading.tempC;
-        }
-        else
-        {
-            temps[i] = -100.0f;
-            if (reading.enabled)
-            {
-                faultFlags |= (uint16_t)(1U << i);
-            }
+    for (int i = 0; i < NUM_BOARD_NTCS; i++) {
+        NtcReading_t reading;
+        bool valid = tempSensorGetNtc(i, &reading);
+        temps[i] = valid ? reading.tempC : TEMP_INVALID_C;
+        if (!valid && reading.enabled) {
+            faultFlags |= 1 << i;
         }
     }
-    if (!tempSensorGetNtc(BoardNtc_Pack, &reading) && reading.enabled)
-    {
-        faultFlags |= (uint16_t)(1U << BoardNtc_Pack);
-    }
 
+    // The pack temperature is sent as LIPO_Temp from lvReport.c, only its fault flag is in this message
     Temp_NTC_FET_D = temps[BoardNtc_FET_D];
     Temp_NTC_FET_B = temps[BoardNtc_FET_B];
     Temp_NTC_Charger = temps[BoardNtc_Charger];
     Temp_NTC_Fault_Flags = faultFlags;
-    if (sendCAN_PDU_Board_Temps() != HAL_OK)
-    {
+    if (sendCAN_PDU_Board_Temps() != HAL_OK) {
         ERROR_PRINT("Publish PDU board temps failed!\n");
     }
 }
 
-/*********************************************************************************************************************/
-/*-------------------------------------------------------Task--------------------------------------------------------*/
-/*********************************************************************************************************************/
-
 void tempSensorTask(void *pvParameters)
 {
-    (void)pvParameters;
-
-    // Watchdog requires a check-in within 2x the task period (200 ms); short I2C timeouts keep us well under this limit
-    if (registerTaskToWatch(TEMP_SENSOR_TASK_ID, 2U * pdMS_TO_TICKS(TEMP_SENSOR_TASK_INTERVAL_MS), false, NULL) != HAL_OK)
-    {
+    if (registerTaskToWatch(TEMP_SENSOR_TASK_ID, pdMS_TO_TICKS(TEMP_SENSOR_WATCHDOG_TIMEOUT_MS), false, NULL) != HAL_OK) {
         ERROR_PRINT("Failed to register temp sensor task with watchdog!\n");
         Error_Handler();
     }
 
+    const TickType_t publishInterval = pdMS_TO_TICKS(TEMP_SENSOR_CAN_PUBLISH_INTERVAL_MS);
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    // Back-dated by one retry interval so the first init attempt happens on the first loop pass
-    TickType_t lastInitRetryTick = xLastWakeTime - pdMS_TO_TICKS(TEMP_SENSOR_INIT_RETRY_INTERVAL_MS);
-    TickType_t lastPublishTick = xLastWakeTime;
-    TickType_t lastI2cErrorLogTick = xLastWakeTime;
-    bool hasLoggedI2cError = false;
-    bool hasPublished = false;
-    uint8_t consecutiveReadErrors = 0U;
+    TickType_t lastBoardPublishTick = xLastWakeTime;
+    TickType_t lastNtcPublishTick = xLastWakeTime;
+    bool boardPublished = false;
+    bool ntcsPublished = false;
 
-    while (1)
-    {
-        // Delay at the top of the loop so that:
-        //  - the first I2C access is >= 100 ms after task start (P3T1755 needs 20 ms after power-up, Datasheet Sec. 7.3.1)
-        //  - a pass never does both init and read, so the first read is >= 100 ms after init
-        //    (first conversion takes 55 ms at Conf=0x28; Temp reads 0x0000 until then, Datasheet Sec. 7.5.2, Table 21)
+    while (1) {
+        // Delay first, the board sensor needs 20 ms after power up before it can be used
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(TEMP_SENSOR_TASK_INTERVAL_MS));
         TickType_t now = xTaskGetTickCount();
 
-        if (!sensorInitialized)
-        {
-            // Retry init every 5 s rather than spamming the I2C bus/console every 100 ms; never fault the PDU
-            if ((now - lastInitRetryTick) >= pdMS_TO_TICKS(TEMP_SENSOR_INIT_RETRY_INTERVAL_MS))
-            {
-                sensorInitialized = (tempSensorInit() == HAL_OK);
-                lastInitRetryTick = now;
-                consecutiveReadErrors = 0U;
-            }
+        updateBoardSensor(now);
+        bool ntcsRead = processNtcs(now);
+
+        // Both messages go out as soon as there is a first reading, then every 5 s
+        float boardC = 0.0f;
+        if (tempSensorGetReading(&boardC) && (!boardPublished || ((now - lastBoardPublishTick) >= publishInterval))) {
+            publishBoardTemp(boardC);
+            boardPublished = true;
+            lastBoardPublishTick = now;
         }
-        else
-        {
-            float tempC = 0.0f;
-            HAL_StatusTypeDef readStatus = tempSensorReadTempC(&tempC);
-            if (readStatus == HAL_OK)
-            {
-                consecutiveReadErrors = 0U;
-                setReadingState(tempC, true);
-                hasLoggedI2cError = false;
-                handleOverTempWarning(tempC, now);
-            }
-            else
-            {
-                // Invalidate cached reading so stale/zero data isn't published to CAN, and rate-limit error logs
-                setReadingState(0.0f, false);
-                consecutiveReadErrors++;
-
-                if (!hasLoggedI2cError || (now - lastI2cErrorLogTick) >= pdMS_TO_TICKS(TEMP_SENSOR_I2C_ERROR_LOG_PERIOD_MS))
-                {
-                    ERROR_PRINT("Failed to read P3T1755 temperature\n");
-                    lastI2cErrorLogTick = now;
-                    hasLoggedI2cError = true;
-                }
-
-                // Recover I2C1 on bus lockup (HAL_BUSY) or 5 consecutive read failures, then back off to 5 s re-init
-                if ((readStatus == HAL_BUSY) || (consecutiveReadErrors >= TEMP_SENSOR_MAX_CONSECUTIVE_ERRORS))
-                {
-                    tempSensorRecoverI2C();
-                    consecutiveReadErrors = 0U;
-                    lastInitRetryTick = now;
-                }
-            }
-        }
-
-        processNtcs(now);
-
-        // Publish immediately on the first valid sample, then every 5000 ms to match PDU diagnostic publish cadence
-        float publishTempC = 0.0f;
-        if (tempSensorGetReading(&publishTempC) &&
-            (!hasPublished || ((now - lastPublishTick) >= pdMS_TO_TICKS(TEMP_SENSOR_CAN_PUBLISH_INTERVAL_MS))))
-        {
-            PDU_Temp = publishTempC;
-            if (sendCAN_PDU_Temperature() != HAL_OK)
-            {
-                ERROR_PRINT("Publish PDU temperature failed!\n");
-            }
-            hasPublished = true;
-            lastPublishTick = now;
+        if ((!ntcsPublished && ntcsRead) || ((now - lastNtcPublishTick) >= publishInterval)) {    // sent even with no valid readings
             publishNtcTemps();
+            ntcsPublished = true;
+            lastNtcPublishTick = now;
         }
 
         watchdogTaskCheckIn(TEMP_SENSOR_TASK_ID);
