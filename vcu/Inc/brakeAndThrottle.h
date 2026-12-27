@@ -29,8 +29,8 @@
 #define BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V 4.75f
 #define BRAKE_PRESSURE_SENSOR_MIN_PSI 0.0f
 #define BRAKE_PRESSURE_SENSOR_MAX_PSI 5000.0f
-#define BRAKE_PRESSURE_ADC_REF_V 3.3f
-#define BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE 1.5f
+#define BRAKE_PRESSURE_ADC_REF_V 2.5f  // 2027 VCU: REF3425 on VREF+
+#define BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE 2.0f  // 2027 VCU: 100k/100k divider
 #define MOCK_BRAKE_PRESSURE_PERCENT 95
 #define BRAKE_POSITION_PRESSURE_TOLERANCE_PERCENT 10.0f
 
@@ -44,9 +44,13 @@
 
 #define TPS_TOLERANCE_PERCENT 15  // Should be 10 but pots are noisy
 #define TPS_IMPLAUSIBILITY_PERSIST_MS 50  // T.4.2.5 allows 100 ms, rest is margin for median filter delay
+#define ADC_STALE_TIMEOUT_MS 50  // No new ADC scan for this long is a fault. Scans are ~10 ms apart, T.4.2.5 allows 100 ms
 #define TPS_MAX_WHILE_BRAKE_PRESSED_PERCENT 25
 #define TPS_WHILE_BRAKE_PRESSED_RESET_PERCENT 5
 
+// TODO: 2027 VCU: recalibrate all the raw ADC limits below (throttle A/B, brake position, brake pressure, steering) on
+// the real board. They were measured on the old board, the new one has a 2.5V ADC reference, a 1/2 divider and a 4.7k
+// pull-up to 5V on each sensor signal. Also unplug each sensor and check it reads outside its valid range (expect ~4000)
 #define THROTT_A_LOW (380)
 #define THROTT_B_LOW (2030)
 
@@ -114,12 +118,21 @@
 #define MEDIAN_FILTER_MS 40
 #define NUM_MEDIAN_FILTER_SAMPLES (MEDIAN_FILTER_MS / INV_COMMAND_TASK_PERIOD_MS)  // Number of samples to take for median filter
 
+// Order must match the ADC1 regular ranks in CubeMX, one entry per rank. NUM_ADC_CHANNELS is also the DMA length
 typedef enum ADC_Indices_t {
-    THROTTLE_A_INDEX = 0,
-    THROTTLE_B_INDEX,
-    BRAKE_POS_INDEX,
-    BRAKE_PRES_INDEX,
-    STEERING_INDEX,
+    THROTTLE_A_INDEX = 0,   // Rank 1, Sensor_Filtered_1 (PA1)
+    THROTTLE_B_INDEX,       // Rank 2, Sensor_Filtered_2 (PA2)
+    BRAKE_POS_INDEX,        // Rank 3, Sensor_Filtered_3 (PA3)
+    BRAKE_PRES_INDEX,       // Rank 4, Sensor_Filtered_4 (PA4)
+    STEERING_INDEX,         // Rank 5, Sensor_Filtered_5 (PA5)
+    // SNS_MON_x: supply V = counts * 2.5 / 4095 * 4.70 (100k/27k divider), 5V reads ~1741
+    // GLV_VOLTAGE: GLV V = counts * 2.5 / 4095 * 7.99 (100k/14.3k divider), 12V reads ~2459
+    SNS_MON_1_INDEX,        // Rank 6, throttle A 5V supply (PC0)
+    SNS_MON_2_INDEX,        // Rank 7, throttle B 5V supply (PC1)
+    SNS_MON_3_INDEX,        // Rank 8, brake position 5V supply (PC2)
+    SNS_MON_4_INDEX,        // Rank 9, brake pressure 5V supply (PC3)
+    SNS_MON_5_INDEX,        // Rank 10, steering 5V supply (PA0)
+    GLV_VOLTAGE_INDEX,      // Rank 11, ADC_V_GLV (PB1)
     NUM_ADC_CHANNELS
 } ADC_Indices_t;
 

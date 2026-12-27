@@ -16,6 +16,5 @@
 #define RPM_TO_RAD (2*M_PI/60)
 #define RADS_TO_RPM (1/RPM_TO_RAD)
 #define GEAR_RATIO (1/GEAR_RATIO_MOT_TO_WHEEL)
-#define RADS_TO_KPH(rads) ((rads) * RADS_TO_RPM * RPM_TO_KPH)
 
 #endif // __WHEELCONSTANTS_H__

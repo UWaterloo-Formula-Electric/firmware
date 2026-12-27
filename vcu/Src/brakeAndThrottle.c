@@ -37,6 +37,11 @@ bool appsBrakePedalPlausibilityCheckFail(float throttle);
 uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS] = {0};
 static float throttlePercentReading = 0.0f;
 
+#ifndef MOCK_ADC_READINGS
+// When the last full ADC scan landed in brakeThrottleSteeringADCVals, see isAdcDataFresh
+static volatile TickType_t lastAdcScanTick = 0;
+#endif
+
 // Throttle pots currently disagree, and when that started
 static bool tpsImplausible = false;
 static TickType_t tpsImplausibleStartTick = 0;
@@ -104,10 +109,45 @@ static void resetFsmEventOnce(OneShotFsmEvent_t *req)
     req->lastTryTick = 0;
 }
 
+#ifndef MOCK_ADC_READINGS
+// Called from the DMA interrupt each time all NUM_ADC_CHANNELS readings have been written
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+    if (hadc == &ADC_HANDLE) {
+        lastAdcScanTick = xTaskGetTickCountFromISR();
+    }
+}
+#endif
+
+/*
+ * If the ADC or its DMA stops (e.g. an overrun), the last pedal readings stay in memory and still look valid.
+ * @ret False if no ADC scan has finished in the last ADC_STALE_TIMEOUT_MS
+ */
+static bool isAdcDataFresh(void)
+{
+#ifndef MOCK_ADC_READINGS
+    // Read before the current tick: a scan landing in between would otherwise make the age wrap to a huge number
+    TickType_t lastScan = lastAdcScanTick;
+    return (xTaskGetTickCount() - lastScan) <= pdMS_TO_TICKS(ADC_STALE_TIMEOUT_MS);
+#else
+    return true;
+#endif
+}
+
 HAL_StatusTypeDef startADCConversions()
 {
 #ifndef MOCK_ADC_READINGS
     /*DEBUG_PRINT("Starting adc readings for %d channels\n", NUM_ADC_CHANNELS);*/
+    // If these differ, the circular DMA wraps mid-scan and readings land in the wrong slots
+    if (ADC_HANDLE.Init.NbrOfConversion != NUM_ADC_CHANNELS)
+    {
+        ERROR_PRINT("ADC converts %lu channels but ADC_Indices_t has %d\n",
+                    (uint32_t)ADC_HANDLE.Init.NbrOfConversion, NUM_ADC_CHANNELS);
+        Error_Handler();
+        return HAL_ERROR;
+    }
+    // Give the first scan time to arrive before the readings count as stale
+    lastAdcScanTick = xTaskGetTickCount();
     if (HAL_ADC_Start_DMA(&ADC_HANDLE, brakeThrottleSteeringADCVals, NUM_ADC_CHANNELS) != HAL_OK)
     {
         ERROR_PRINT("Failed to start ADC DMA conversions\n");
@@ -160,6 +200,7 @@ static bool isBrakePositionRawInRange(float brakePos)
 
 static float getBrakePotentiometerPercentFromRaw(float brakePos)
 {
+    // TODO: 2027 VCU: check SNS_MON_3_INDEX (brake position 5V supply), this reading can't be trusted if it is out of range
     return map_range_float(brakePos, BRAKE_POS_LOW, BRAKE_POS_HIGH, PERCENT_MIN, PERCENT_MAX);
 }
 
@@ -205,6 +246,7 @@ bool is_throttle2_in_range(uint32_t throttle) {
 
 float calculate_throttle_percent1(uint16_t tps_value)
 {
+    // TODO: 2027 VCU: check SNS_MON_1_INDEX (throttle A 5V supply), this reading can't be trusted if it is out of range
     // Throttle A is inverted
     return PERCENT_MAX - map_range_float((float)tps_value, THROTT_A_LOW, THROTT_A_HIGH,
       PERCENT_MIN, PERCENT_MAX);
@@ -212,6 +254,7 @@ float calculate_throttle_percent1(uint16_t tps_value)
 
 float calculate_throttle_percent2(uint16_t tps_value)
 {
+    // TODO: 2027 VCU: check SNS_MON_2_INDEX (throttle B 5V supply), this reading can't be trusted if it is out of range
     return map_range_float((float)tps_value, THROTT_B_LOW, THROTT_B_HIGH,
       PERCENT_MIN, PERCENT_MAX);
 }
@@ -295,7 +338,7 @@ float getThrottleBFiltered()
 }
 
 // Read both throttle pots as percents
-// @ret False if either pot is out of range, true otherwise
+// @ret False if the ADC has stopped or either pot is out of range, true otherwise
 static bool getThrottlePercents(float *throttle1_percent, float *throttle2_percent)
 {
     float thA = getThrottleAFiltered();
@@ -308,7 +351,11 @@ static bool getThrottlePercents(float *throttle1_percent, float *throttle2_perce
     // DEBUG_PRINT("ThA: %u, ThB: %u, Brake: %u\n", (uint16_t)ThrottleAReading >> 3, (uint16_t)ThrottleBReading >> 3, (uint16_t)BrakeReading >> 3);
     sendCAN_VCU_ADCReadings();
 
-    
+    if (!isAdcDataFresh()) {
+        ERROR_PRINT("Throttle readings are stale, no ADC scan in %d ms\n", ADC_STALE_TIMEOUT_MS);
+        return false;
+    }
+
     // Read both TPS sensors
     if (are_throttles_in_range(thA, thB))
     {
@@ -488,12 +535,18 @@ bool throttleIsZero()
 
 static float getBrakePressureSensorVoltage()
 {
+    // TODO: 2027 VCU: check SNS_MON_4_INDEX (brake pressure 5V supply), this reading can't be trusted if it is out of range
     float raw = getBrakePresFiltered();
     return raw / ADC_MAX_VALUE * BRAKE_PRESSURE_ADC_REF_V * BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE;
 }
 
 bool checkBPSState()
 {
+    if (!isAdcDataFresh()) {
+        ERROR_PRINT("BPS Fault: readings are stale, no ADC scan in %d ms\n", ADC_STALE_TIMEOUT_MS);
+        return false;
+    }
+
     float v = getBrakePressureSensorVoltage();
     if (v < BRAKE_PRESSURE_SENSOR_OPEN_CIRCUIT_V || v > BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V) {
         ERROR_PRINT("BPS Fault: Sensor voltage out of bounds (%.2fV)\n", v);
@@ -517,12 +570,16 @@ int getBrakePressure() {
 }
 
 float getBrakePressurePercent() {
+    // TODO: 2027 VCU: check SNS_MON_4_INDEX (brake pressure 5V supply), this reading can't be trusted if it is out of range
     return map_range_float(getBrakePresFiltered(), BRAKE_PRES_LOW, BRAKE_PRES_HIGH, PERCENT_MIN, PERCENT_MAX);
 }
+
+// TODO: 2027 VCU: add a function to convert GLV_VOLTAGE_INDEX to volts, nothing reads it yet
 
 // Full left turn angle: -100 degrees
 // Full right turn angle: 100 degrees
 int getSteeringAngle() {
+    // TODO: 2027 VCU: check SNS_MON_5_INDEX (steering 5V supply), this reading can't be trusted if it is out of range
 
     int raw_output = brakeThrottleSteeringADCVals[STEERING_INDEX];
 
@@ -608,7 +665,8 @@ static void updateThrottleReadingsForLogging(void)
 
     float throttleA = calculate_throttle_percent1(thA);
     float throttleB = calculate_throttle_percent2(thB);
-    if (are_throttles_in_range(thA, thB)
+    if (isAdcDataFresh()
+        && are_throttles_in_range(thA, thB)
         && is_tps_within_tolerance(throttleA, throttleB)) {
         throttlePercentReading = (throttleA + throttleB) / TPS_SENSOR_COUNT;
     } else {
