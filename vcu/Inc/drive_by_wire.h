@@ -47,6 +47,8 @@ typedef enum VCU_Events_t {
     EV_Fatal,
     EV_Brake_Position_Fault,
     EV_Inv_Fault_HV_Off,    // From InvCommandTask, throttle or torque request fault: ask the BMU to turn HV off
+    EV_BTN_Regen_Toggle,
+    EV_BTN_Cooling_Toggle,
     EV_ANY, // Must be the last event
 } VCU_Events_t;
 

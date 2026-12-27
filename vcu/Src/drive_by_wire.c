@@ -65,12 +65,15 @@ static uint32_t fatalTransition(uint32_t event);
 static uint32_t toggleTC(uint32_t event);
 static uint32_t toggleEnduranceMode(uint32_t event);
 static uint32_t toggleRegenMode(uint32_t event);
+static uint32_t toggleCooling(uint32_t event);
+static uint32_t ignoreButton(uint32_t event);
 // static void debounceTimerCallback(TimerHandle_t timer);
 static void buzzerTimerCallback(TimerHandle_t timer);
 static int sendHVToggleMsg(void);
 static int sendEMToggleMsg(void);
 static int sendEnduranceToggleMsg(void);
 static int sendTCToggleMsg(void);
+static int sendCoolingToggleMsg(void);
 
 static TimerHandle_t buzzerSoundTimer;
 // static TimerHandle_t debounceTimer;
@@ -96,15 +99,18 @@ Transition_t transitions[] = {
     { STATE_EM_Enable, EV_Brake_Position_Fault, &EM_Fault },
     { STATE_EM_Enable, EV_Throttle_Failure, &EM_Fault },
     { STATE_EM_Enable, EV_EM_Toggle, &EM_Fault },
+    { STATE_ANY, EV_BTN_Cooling_Toggle, &toggleCooling},    // Above the fatal row so it still works after a fault
     { STATE_Failure_Fatal, EV_ANY, &fatalTransition },
-    { STATE_ANY, EV_CAN_Receive_HV, &processHvState},       // From DCU. Check HV toggle response from the BMU
-    // { STATE_ANY, EV_CAN_Receive_EM, &processEmState},       // From DCU. Happens locally now so remove it
-    { STATE_ANY, EV_BTN_HV_Toggle, &sendHvToggle},          // From DCU
+    { STATE_ANY, EV_CAN_Receive_HV, &processHvState},       
     { STATE_ANY, EV_Inv_Fault_HV_Off, &sendHvOffAfterFault}, // From InvCommandTask
-    { STATE_ANY, EV_BTN_EM_Toggle, &sendEmToggle},          // From DCU
-    { STATE_EM_Enable, EV_BTN_TC_Toggle, &toggleTC},        // From DCU
-    // { STATE_EM_Enable, EV_BTN_Endurance_Mode_Toggle, &toggleEnduranceMode},     // From DCU
-    { STATE_EM_Enable, EV_BTN_Endurance_Mode_Toggle, &toggleRegenMode},     // From DCU
+    { STATE_ANY, EV_BTN_EM_Toggle, &sendEmToggle},          
+    { STATE_EM_Enable, EV_BTN_TC_Toggle, &toggleTC},        
+    { STATE_EM_Enable, EV_BTN_Endurance_Mode_Toggle, &toggleEnduranceMode},    
+    { STATE_EM_Enable, EV_BTN_Regen_Toggle, &toggleRegenMode},
+    // Only used in EM Enable. Without these a press in any other state would reach DefaultTransition, which is fatal
+    { STATE_ANY, EV_BTN_TC_Toggle, &ignoreButton},
+    { STATE_ANY, EV_BTN_Endurance_Mode_Toggle, &ignoreButton},
+    { STATE_ANY, EV_BTN_Regen_Toggle, &ignoreButton},
     { STATE_ANY, EV_Fatal, &EM_Fault },
     { STATE_ANY, EV_ANY, &DefaultTransition}
 };
@@ -637,6 +643,12 @@ static uint32_t processHvState(uint32_t event)
     else
     {
         TC_LED_OFF;
+        // Clear the modes along with their LEDs, or they would still be on at the next EM Enable with the LED off
+        disableRegen();
+        if (endurance_on) {
+            endurance_on = false;
+            toggle_endurance_mode();
+        }
         ENDURANCE_LED_OFF;
         if (current_state == STATE_HV_Disable)
         {
@@ -683,7 +695,6 @@ static uint32_t toggleTC(uint32_t event)
     return STATE_EM_Enable;
 }
 
-#pragma GCC diagnostic ignored "-Wunused-function"
 static uint32_t toggleEnduranceMode(uint32_t event)
 {
     if(sendEnduranceToggleMsg() != HAL_OK)
@@ -692,10 +703,10 @@ static uint32_t toggleEnduranceMode(uint32_t event)
         Error_Handler();
     }
     endurance_on = !endurance_on;
+    toggle_endurance_mode();
     if (endurance_on)
     {
         ENDURANCE_LED_ON;
-        toggle_endurance_mode();
         DEBUG_PRINT("Endurance on\n");
     }
     else 
@@ -707,20 +718,38 @@ static uint32_t toggleEnduranceMode(uint32_t event)
 }
 
 /**
- * @brief Toggles the regenerative braking mode. We are reusing the endurance mode button to toggle regen.
+ * @brief Toggles the regenerative braking mode
  */
 static uint32_t toggleRegenMode(uint32_t event)
 {
     toggleRegen();
     if (isRegenEnabled()) {
-        ENDURANCE_LED_ON;
+        REGEN_LED_ON;
         DEBUG_PRINT("Regen enabled\n");
     } else {
-        ENDURANCE_LED_OFF;
+        REGEN_LED_OFF;
         DEBUG_PRINT("Regen disabled\n");
     }
 
     return STATE_EM_Enable;
+}
+
+/**
+ * @brief Tells the BMU and PDU that the cooling button was pressed. They keep track of whether cooling is forced on
+ */
+static uint32_t toggleCooling(uint32_t event)
+{
+    // Not worth stopping the car over, the driver can press it again
+    if (sendCoolingToggleMsg() != HAL_OK) {
+        ERROR_PRINT("Failed to send Cooling Toggle button event!\n");
+    }
+    return fsmGetState(&VCUFsmHandle);
+}
+
+static uint32_t ignoreButton(uint32_t event)
+{
+    DEBUG_PRINT("Button event %lu ignored, EM is not enabled\n", event);
+    return fsmGetState(&VCUFsmHandle);
 }
 
 static void buzzerTimerCallback(TimerHandle_t timer)
@@ -738,6 +767,7 @@ static int sendHVToggleMsg(void)
     ButtonTCEnabled = 0;
     ButtonScreenNavRightEnabled = 0;
     ButtonScreenNavLeftEnabled = 0;
+    Cooling = 0;
     return sendCAN_VCU_buttonEvents();
 }
 
@@ -750,6 +780,7 @@ static int sendEMToggleMsg(void)
     ButtonTCEnabled = 0;
     ButtonScreenNavRightEnabled = 0;
     ButtonScreenNavLeftEnabled = 0;
+    Cooling = 0;
     return sendCAN_VCU_buttonEvents();
 }
 
@@ -762,6 +793,7 @@ static int sendEnduranceToggleMsg(void)
     ButtonTCEnabled = 0;
     ButtonScreenNavRightEnabled = 0;
     ButtonScreenNavLeftEnabled = 0;
+    Cooling = 0;
     return sendCAN_VCU_buttonEvents();
 }
 
@@ -774,5 +806,19 @@ static int sendTCToggleMsg(void)
     ButtonTCEnabled = 1;
     ButtonScreenNavRightEnabled = 0;
     ButtonScreenNavLeftEnabled = 0;
+    Cooling = 0;
+    return sendCAN_VCU_buttonEvents();
+}
+
+static int sendCoolingToggleMsg(void)
+{
+    ButtonHVEnabled = 0;
+    ButtonEMEnabled = 0;
+    ButtonEnduranceToggleEnabled = 0;
+    ButtonEnduranceLapEnabled = 0;
+    ButtonTCEnabled = 0;
+    ButtonScreenNavRightEnabled = 0;
+    ButtonScreenNavLeftEnabled = 0;
+    Cooling = 1;
     return sendCAN_VCU_buttonEvents();
 }

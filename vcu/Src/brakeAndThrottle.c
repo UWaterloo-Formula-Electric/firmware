@@ -649,7 +649,7 @@ bool isRegenEnabled() {
 void disableRegen() {
     regenEnabled = false;
     // DEBUG_PRINT("Regen disabled\n");
-    ENDURANCE_LED_OFF;
+    REGEN_LED_OFF;
 }
 
 /*
