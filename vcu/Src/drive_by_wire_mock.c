@@ -8,6 +8,7 @@
 #include "cmsis_os.h"
 #include "vcu_F7_can.h"
 #include "brakeAndThrottle.h"
+#include "calibration.h"
 #include "bsp.h"
 #include "motorController.h"
 #include "traction_control.h"
@@ -508,8 +509,103 @@ static const CLI_Command_Definition_t invParamWriteCommandDefinition =
     2 /* Number of parameters */
 };
 
+/* COMMAND_OUTPUT overwrites the buffer, so these print once per call */
+BaseType_t calShow(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    COMMAND_OUTPUT("Throttle A %lu-%lu, B %lu-%lu (%s)\n",
+                   calibration.throttleALow, calibration.throttleAHigh,
+                   calibration.throttleBLow, calibration.throttleBHigh,
+                   !THROTTLE_CALIBRATION_USE_EEPROM ? "static" : isCalibrationValid() ? "EEPROM" : "NOT CALIBRATED");
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calShowCommandDefinition =
+{
+    "calShow",
+    "calShow:\r\n Show the throttle limits in use (raw ADC)\r\n",
+    calShow,
+    0 /* Number of parameters */
+};
+
+BaseType_t calThrottle(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+
+    if (STR_EQ(param, "released", paramLen)) {
+        const char *error = calibrationCaptureReleased();
+        if (error != NULL) {
+            COMMAND_OUTPUT("Failed: %s\n", error);
+        } else {
+            COMMAND_OUTPUT("Released captured, now hold the pedal down and run calThrottle pressed\n");
+        }
+    } else if (STR_EQ(param, "pressed", paramLen)) {
+        const char *error = calibrationCapturePressed();
+        if (error != NULL) {
+            COMMAND_OUTPUT("Failed: %s\n", error);
+        } else {
+            COMMAND_OUTPUT("Throttle calibration saved, check it with calShow\n");
+        }
+    } else {
+        COMMAND_OUTPUT("Usage: calThrottle <released|pressed>\n");
+    }
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calThrottleCommandDefinition =
+{
+    "calThrottle",
+    "calThrottle <released|pressed>:\r\n Calibrate the throttle, released first, EM off\r\n",
+    calThrottle,
+    1 /* Number of parameters */
+};
+
+BaseType_t calSet(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    Calibration_t newCalibration;
+    uint32_t *limits[] = { &newCalibration.throttleALow, &newCalibration.throttleAHigh,
+                           &newCalibration.throttleBLow, &newCalibration.throttleBHigh };
+
+    for (int i = 0; i < 4; i++) {
+        BaseType_t paramLen;
+        const char * param = FreeRTOS_CLIGetParameter(commandString, i + 1, &paramLen);
+        if (sscanf(param, "%lu", limits[i]) != 1) {
+            COMMAND_OUTPUT("Failed: limits must be raw ADC numbers\n");
+            return pdFALSE;
+        }
+    }
+
+    const char *error = calibrationSave(&newCalibration);
+    if (error != NULL) {
+        COMMAND_OUTPUT("Failed: %s\n", error);
+    } else {
+        COMMAND_OUTPUT("Throttle calibration saved, check it with calShow\n");
+    }
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calSetCommandDefinition =
+{
+    "calSet",
+    "calSet <A low> <A high> <B low> <B high>:\r\n Save throttle limits (raw ADC), EM off\r\n",
+    calSet,
+    4 /* Number of parameters */
+};
+
 HAL_StatusTypeDef stateMachineMockInit()
 {
+    if (FreeRTOS_CLIRegisterCommand(&calShowCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&calThrottleCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&calSetCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
     if (FreeRTOS_CLIRegisterCommand(&throttleABCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }

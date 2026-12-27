@@ -51,6 +51,8 @@
 // TODO: 2027 VCU: recalibrate all the raw ADC limits below (throttle A/B, brake position, brake pressure, steering) on
 // the real board. They were measured on the old board, the new one has a 2.5V ADC reference, a 1/2 divider and a 4.7k
 // pull-up to 5V on each sensor signal. Also unplug each sensor and check it reads outside its valid range (expect ~4000)
+// The throttle limits are only the backup: the ones in use come from the EEPROM, see THROTTLE_CALIBRATION_USE_EEPROM in
+// calibration.h
 #define THROTT_A_LOW (380)
 #define THROTT_B_LOW (2030)
 
@@ -96,7 +98,7 @@
 #define THROTT_ZERO_SIDE_SOLO_DEADZONE (100)
 #define THROTT_PULLBACK_OTHER_POT_MAX_PERCENT MAX_ZERO_THROTTLE_VAL_PERCENT
 
-// Raw range each pot must stay in, outside it the pot has failed (open, short, or slipped)
+// Raw range each pot must stay in with the static limits, outside it the pot has failed (open, short, or slipped)
 #define THROTT_A_MIN_VALID (THROTT_A_LOW - THROTT_A_FULL_SIDE_DEADZONE)
 #define THROTT_A_MAX_VALID (THROTT_A_HIGH + THROTT_A_ZERO_SIDE_DEADZONE)
 #define THROTT_B_MIN_VALID (THROTT_B_LOW - THROTT_B_ZERO_SIDE_DEADZONE)
@@ -173,6 +175,9 @@ HAL_StatusTypeDef brakeAndThrottleStart();
 int getSteeringAngle();
 float getBrakePositionPercent();
 float getBrakePotentiometerPercent();
+
+extern uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS];
+bool isAdcDataFresh(void);
 
 float getThrottleAFiltered();
 float getThrottleBFiltered();

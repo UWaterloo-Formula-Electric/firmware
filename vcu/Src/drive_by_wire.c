@@ -23,6 +23,7 @@
 #include "vcu_F7_can.h"
 #include "canReceive.h"
 #include "brakeAndThrottle.h"
+#include "calibration.h"
 #include "watchdog.h"
 #include "motorController.h"
 #include "endurance_mode.h"
@@ -218,6 +219,10 @@ uint32_t EM_Enable(uint32_t event)
     } else if (!(brakePressure > MIN_BRAKE_PRESSURE_PSI)) {
         DEBUG_PRINT("Failed to em enable, brake pressure low (%f)\n", brakePressure);
         sendDTC_WARNING_EM_ENABLE_FAILED(1);
+        state = STATE_HV_Enable;
+    } else if (!isCalibrationValid()) {
+        DEBUG_PRINT("Failed to em enable, throttle not calibrated\n");
+        sendDTC_WARNING_EM_ENABLE_FAILED(7);
         state = STATE_HV_Enable;
     } else if (!(throttleIsZero())) {
         DEBUG_PRINT("Failed to em enable, non-zero throttle\n");

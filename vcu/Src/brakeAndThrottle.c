@@ -22,6 +22,7 @@
 #include "canReceive.h"
 #include "wheelConstants.h"
 #include "mathUtils.h"
+#include "calibration.h"
 
 #if IS_BOARD_NUCLEO_F7
 #define MOCK_ADC_READINGS
@@ -123,7 +124,7 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
  * If the ADC or its DMA stops (e.g. an overrun), the last pedal readings stay in memory and still look valid.
  * @ret False if no ADC scan has finished in the last ADC_STALE_TIMEOUT_MS
  */
-static bool isAdcDataFresh(void)
+bool isAdcDataFresh(void)
 {
 #ifndef MOCK_ADC_READINGS
     // Read before the current tick: a scan landing in between would otherwise make the age wrap to a huge number
@@ -237,23 +238,25 @@ float getBrakePositionPercent()
 }
 
 bool is_throttle1_in_range(uint32_t throttle) {
-  return throttle >= THROTT_A_MIN_VALID && throttle <= THROTT_A_MAX_VALID;
+  return throttle >= calibration.throttleALow - THROTT_A_FULL_SIDE_DEADZONE
+    && throttle <= calibration.throttleAHigh + THROTT_A_ZERO_SIDE_DEADZONE;
 }
 
 bool is_throttle2_in_range(uint32_t throttle) {
-  return throttle >= THROTT_B_MIN_VALID && throttle <= THROTT_B_MAX_VALID;
+  return throttle >= calibration.throttleBLow - THROTT_B_ZERO_SIDE_DEADZONE
+    && throttle <= calibration.throttleBHigh + THROTT_B_FULL_SIDE_DEADZONE;
 }
 
 float calculate_throttle_percent1(uint16_t tps_value)
 {
     // Throttle A is inverted
-    return PERCENT_MAX - map_range_float((float)tps_value, THROTT_A_LOW, THROTT_A_HIGH,
+    return PERCENT_MAX - map_range_float((float)tps_value, calibration.throttleALow, calibration.throttleAHigh,
       PERCENT_MIN, PERCENT_MAX);
 }
 
 float calculate_throttle_percent2(uint16_t tps_value)
 {
-    return map_range_float((float)tps_value, THROTT_B_LOW, THROTT_B_HIGH,
+    return map_range_float((float)tps_value, calibration.throttleBLow, calibration.throttleBHigh,
       PERCENT_MIN, PERCENT_MAX);
 }
 
@@ -268,13 +271,13 @@ static bool are_throttles_in_range(float thA, float thB)
         return false;
     }
 
-    // A is inverted, so past its 0% end is above THROTT_A_HIGH
-    if (thA > THROTT_A_HIGH + THROTT_ZERO_SIDE_SOLO_DEADZONE
+    // A is inverted, so past its 0% end is above throttleAHigh
+    if (thA > calibration.throttleAHigh + THROTT_ZERO_SIDE_SOLO_DEADZONE
         && calculate_throttle_percent2(thB) > THROTT_PULLBACK_OTHER_POT_MAX_PERCENT) {
         return false;
     }
 
-    if (thB < THROTT_B_LOW - THROTT_ZERO_SIDE_SOLO_DEADZONE
+    if (thB < calibration.throttleBLow - THROTT_ZERO_SIDE_SOLO_DEADZONE
         && calculate_throttle_percent1(thA) > THROTT_PULLBACK_OTHER_POT_MAX_PERCENT) {
         return false;
     }
@@ -285,12 +288,12 @@ static bool are_throttles_in_range(float thA, float thB)
 // These are for testing
 uint16_t calculate_throttle_adc_from_percent1(uint16_t percent)
 {
-  // Throttle A is inverted, 0% is THROTT_A_HIGH
-  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, THROTT_A_HIGH, THROTT_A_LOW);
+  // Throttle A is inverted, 0% is throttleAHigh
+  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, calibration.throttleAHigh, calibration.throttleALow);
 }
 uint16_t calculate_throttle_adc_from_percent2(uint16_t percent)
 {
-  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, THROTT_B_LOW, THROTT_B_HIGH);
+  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, calibration.throttleBLow, calibration.throttleBHigh);
 }
 uint16_t calculate_brake_pressure_adc_from_psi(float psi)
 {
@@ -604,6 +607,9 @@ int getSteeringAngle() {
 
 HAL_StatusTypeDef brakeAndThrottleStart()
 {
+    // Not fatal if it fails: the car still boots so it can be calibrated, but EM_Enable refuses until it is
+    calibrationLoad();
+
     if (startADCConversions() != HAL_OK)
     {
         ERROR_PRINT("Failed to start brake and throttle ADC conversions\n");
