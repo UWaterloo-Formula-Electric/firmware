@@ -102,6 +102,7 @@ Transition_t transitions[] = {
     { STATE_ANY, EV_BTN_Cooling_Toggle, &toggleCooling},    // Above the fatal row so it still works after a fault
     { STATE_Failure_Fatal, EV_ANY, &fatalTransition },
     { STATE_ANY, EV_CAN_Receive_HV, &processHvState},       
+    { STATE_ANY, EV_BTN_HV_Toggle, &sendHvToggle},
     { STATE_ANY, EV_Inv_Fault_HV_Off, &sendHvOffAfterFault}, // From InvCommandTask
     { STATE_ANY, EV_BTN_EM_Toggle, &sendEmToggle},          
     { STATE_EM_Enable, EV_BTN_TC_Toggle, &toggleTC},        
