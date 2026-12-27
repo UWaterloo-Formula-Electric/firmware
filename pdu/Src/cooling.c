@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include "FreeRTOS.h"
 #include "task.h"
+#include "cmsis_os.h"
 #include "state_machine.h"
 #include "controlStateMachine.h"
 #include "FreeRTOS_CLI.h"
@@ -20,6 +21,23 @@
 #define EMRAX_228_LC_MAX_TEMP_C (120.0f) 
 
 volatile uint8_t acc_fan_command_override = 0;
+
+extern osThreadId coolingHandle;
+
+// Toggled by the dash cooling button. It can only add cooling: with the motors on, cooling stays on either way
+static volatile bool coolingForcedOn = false;
+
+// Called from the CAN receive interrupt. coolingOn() waits between loads, so the cooling task does the switching
+void coolingToggleForcedOnISR(void)
+{
+    BaseType_t higherPriorityTaskWoken = pdFALSE;
+
+    coolingForcedOn = !coolingForcedOn;
+    DEBUG_PRINT_ISR("Cooling button: forced %s\n", coolingForcedOn ? "on" : "off");
+
+    vTaskNotifyGiveFromISR(coolingHandle, &higherPriorityTaskWoken);
+    portYIELD_FROM_ISR(higherPriorityTaskWoken);
+}
 
 void coolingOff(void) {
     DEBUG_PRINT("Turning cooling off\n");
@@ -67,14 +85,12 @@ void coolingTask(void *pvParameters) {
         Error_Handler();
     }
 
-    TickType_t xLastWakeTime = xTaskGetTickCount();
-
     bool isCoolingEnabled = false;
     coolingOff();
 
     while(1)
     {
-        // Only cool if motor controller on and EM enabled
+        // Only cool if motor controller on and EM enabled, or if the driver forced it on
         // Should we check if MC is on?
         if (fsmGetState(&mainFsmHandle) == STATE_Motors_On) {
             if (!isCoolingEnabled) {
@@ -125,6 +141,13 @@ void coolingTask(void *pvParameters) {
                 sendDTC_FATAL_PDU_Motor_Overheat();
             }
         }
+        else if (coolingForcedOn)
+        {
+            if (!isCoolingEnabled) {
+                isCoolingEnabled = true;
+                coolingOn();
+            }
+        }
         else 
         {
             if (!acc_fan_command_override) {
@@ -136,6 +159,7 @@ void coolingTask(void *pvParameters) {
         }
 
         watchdogTaskCheckIn(COOLING_TASK_ID);
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(COOLING_TASK_PERIOD_MS));
+        // Wakes early when the cooling button is pressed
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(COOLING_TASK_PERIOD_MS));
     }
 }

@@ -285,7 +285,7 @@ uint32_t criticalFailure(uint32_t event)
     DEBUG_PRINT("Critical Failure %lu: Boards will remain on\n", event);
     // Motor controller needs to be disabled
     // Cooling is NOT kept running: cooling.c only runs the pumps and fans in STATE_Motors_On and switches them off
-    // within one cooling period of leaving it (for a critical failure as well)
+    // within one cooling period of leaving it (for a critical failure as well), unless the cooling button forced them on
     return motorsOff(event);
 }
 
