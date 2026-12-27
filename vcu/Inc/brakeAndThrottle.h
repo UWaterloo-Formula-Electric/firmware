@@ -85,6 +85,9 @@
 #define THROTT_B_ZERO_SIDE_DEADZONE (330)
 #define THROTT_B_FULL_SIDE_DEADZONE (100)
 
+#define SNS_MON_NOMINAL   1741   // 5 V supply
+#define SNS_MON_TOLERANCE 87    // 5%
+
 // Past its 0% end a pot reads 0%, but A and B slope opposite ways, so a ground shift, supply droop or slipped pot
 // pushes one past zero while the other reads above 0%, and their average could drive a few Nm with the pedal
 // released. A real pull-back moves both past zero together. So a pot may only go this far past its 0% end on its

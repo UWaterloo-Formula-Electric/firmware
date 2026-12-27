@@ -246,7 +246,6 @@ bool is_throttle2_in_range(uint32_t throttle) {
 
 float calculate_throttle_percent1(uint16_t tps_value)
 {
-    // TODO: 2027 VCU: check SNS_MON_1_INDEX (throttle A 5V supply), this reading can't be trusted if it is out of range
     // Throttle A is inverted
     return PERCENT_MAX - map_range_float((float)tps_value, THROTT_A_LOW, THROTT_A_HIGH,
       PERCENT_MIN, PERCENT_MAX);
@@ -254,7 +253,6 @@ float calculate_throttle_percent1(uint16_t tps_value)
 
 float calculate_throttle_percent2(uint16_t tps_value)
 {
-    // TODO: 2027 VCU: check SNS_MON_2_INDEX (throttle B 5V supply), this reading can't be trusted if it is out of range
     return map_range_float((float)tps_value, THROTT_B_LOW, THROTT_B_HIGH,
       PERCENT_MIN, PERCENT_MAX);
 }
@@ -355,6 +353,8 @@ static bool getThrottlePercents(float *throttle1_percent, float *throttle2_perce
         ERROR_PRINT("Throttle readings are stale, no ADC scan in %d ms\n", ADC_STALE_TIMEOUT_MS);
         return false;
     }
+
+    // TODO: 2027 VCU: return false if SNS_MON_1_INDEX or SNS_MON_2_INDEX (throttle A/B 5V supplies) is out of range
 
     // Read both TPS sensors
     if (are_throttles_in_range(thA, thB))
@@ -535,7 +535,6 @@ bool throttleIsZero()
 
 static float getBrakePressureSensorVoltage()
 {
-    // TODO: 2027 VCU: check SNS_MON_4_INDEX (brake pressure 5V supply), this reading can't be trusted if it is out of range
     float raw = getBrakePresFiltered();
     return raw / ADC_MAX_VALUE * BRAKE_PRESSURE_ADC_REF_V * BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE;
 }
@@ -546,6 +545,9 @@ bool checkBPSState()
         ERROR_PRINT("BPS Fault: readings are stale, no ADC scan in %d ms\n", ADC_STALE_TIMEOUT_MS);
         return false;
     }
+
+    // TODO: 2027 VCU: return false if SNS_MON_4_INDEX (brake pressure 5V supply) is out of range. This function only runs
+    // on EM enable, so InvCommandTask also needs a check to catch it while driving
 
     float v = getBrakePressureSensorVoltage();
     if (v < BRAKE_PRESSURE_SENSOR_OPEN_CIRCUIT_V || v > BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V) {
@@ -570,7 +572,6 @@ int getBrakePressure() {
 }
 
 float getBrakePressurePercent() {
-    // TODO: 2027 VCU: check SNS_MON_4_INDEX (brake pressure 5V supply), this reading can't be trusted if it is out of range
     return map_range_float(getBrakePresFiltered(), BRAKE_PRES_LOW, BRAKE_PRES_HIGH, PERCENT_MIN, PERCENT_MAX);
 }
 
