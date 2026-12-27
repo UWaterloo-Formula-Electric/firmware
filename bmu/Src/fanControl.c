@@ -26,12 +26,26 @@
 #define FAN_PERIOD_COUNT 400
 #define FAN_TASK_PERIOD_MS 1000
 
+// Toggled by the dash cooling button. It can only add cooling: when off, the fans follow the cell temperature as usual
+static volatile bool fansForcedOn = false;
+
+// Called from the CAN receive interrupt, fanTask applies it within FAN_TASK_PERIOD_MS
+void fanToggleForcedOnISR(void)
+{
+  fansForcedOn = !fansForcedOn;
+  DEBUG_PRINT_ISR("Cooling button: fans forced %s\n", fansForcedOn ? "on" : "off");
+}
+
 uint32_t calculateFanPeriod()
 {
   // PWM Output is inverted from what we generate from PROC
   // Full fan while charging
   if (fsmGetState(&fsmHandle) == STATE_Charging || fsmGetState(&fsmHandle) == STATE_Balancing) {
     /*DEBUG_PRINT("Charging fans\n");*/
+    return FAN_PERIOD_COUNT*FAN_MAX_DUTY_PERCENT;
+  }
+
+  if (fansForcedOn) {
     return FAN_PERIOD_COUNT*FAN_MAX_DUTY_PERCENT;
   }
 
