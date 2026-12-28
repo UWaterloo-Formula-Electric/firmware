@@ -100,6 +100,7 @@
 #define FAN_TACH_TIMER_TICK_HZ 1000000U
 
 /* Analog scaling */
+#define CONT_SENSE_VOLTS_PER_AMP 2.0f   // 10 mR shunt x INA180A4 (200 V/V), tops out at 1.65 A
 #define V_GLV_DIVIDER_RATIO 6.0f        // R159/R160 100k/20k, 12 V reads as 2.0 V
 
 typedef enum taskId_e{
