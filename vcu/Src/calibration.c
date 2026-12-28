@@ -10,6 +10,7 @@
 #include "drive_by_wire.h"
 #include "eeprom.h"
 #include "state_machine.h"
+#include "vcu_F7_dtc.h"
 
 #define CALIBRATION_EEPROM_ADDRESS 0x00
 #define CALIBRATION_MAGIC 0x43414C42UL  // "CALB", a blank EEPROM reads 0xFFFFFFFF
@@ -94,18 +95,22 @@ HAL_StatusTypeDef calibrationLoad(void)
 
     if (EEPROM_Read(CALIBRATION_EEPROM_ADDRESS, (uint8_t *)&stored, sizeof(stored)) != HAL_OK) {
         ERROR_PRINT("Throttle calibration: EEPROM read failed\n");
+        sendDTC_WARNING_VCU_EEPROM_Failure(EEPROM_FAIL_READ);
         return HAL_ERROR;
     }
     if (stored.magic != CALIBRATION_MAGIC) {
         ERROR_PRINT("Throttle calibration: none saved, run calThrottle\n");
+        sendDTC_WARNING_VCU_Calibration_Invalid(CALIBRATION_FAIL_NONE_SAVED);
         return HAL_ERROR;
     }
     if (stored.crc != crc32((const uint8_t *)&stored, offsetof(StoredCalibration_t, crc))) {
         ERROR_PRINT("Throttle calibration: corrupted, run calThrottle\n");
+        sendDTC_WARNING_VCU_Calibration_Invalid(CALIBRATION_FAIL_CORRUPTED);
         return HAL_ERROR;
     }
     if (!areLimitsSane(&stored.data)) {
         ERROR_PRINT("Throttle calibration: limits out of range, run calThrottle\n");
+        sendDTC_WARNING_VCU_Calibration_Invalid(CALIBRATION_FAIL_LIMITS);
         return HAL_ERROR;
     }
 
@@ -133,6 +138,7 @@ const char *calibrationSave(const Calibration_t *newCalibration)
     if (EEPROM_Write(CALIBRATION_EEPROM_ADDRESS, (const uint8_t *)&stored, sizeof(stored)) != HAL_OK
         || EEPROM_Read(CALIBRATION_EEPROM_ADDRESS, (uint8_t *)&readBack, sizeof(readBack)) != HAL_OK
         || memcmp(&stored, &readBack, sizeof(stored)) != 0) {
+        sendDTC_WARNING_VCU_EEPROM_Failure(EEPROM_FAIL_SAVE);
         return "EEPROM write failed, saved copy may be lost";
     }
 

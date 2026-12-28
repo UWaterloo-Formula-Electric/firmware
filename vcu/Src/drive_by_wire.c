@@ -42,7 +42,7 @@ uint32_t EM_Enable(uint32_t event);
 uint32_t EM_Fault(uint32_t event);
 static uint32_t DefaultTransition(uint32_t event);
 
-HAL_StatusTypeDef MotorStart();
+HAL_StatusTypeDef MotorStart(EM_Enable_Fail_t *failReason);
 HAL_StatusTypeDef MotorStop();
 
 #define BUZZER_LENGTH_MS 2000
@@ -180,7 +180,7 @@ uint32_t runSelfTests(uint32_t event)
     
     if (brakeAndThrottleStart() != HAL_OK)
     {
-        sendDTC_WARNING_Throttle_Failure(3);
+        sendDTC_WARNING_Throttle_Failure(THROTTLE_FAIL_ADC_START);
         return EM_Fault(EV_Throttle_Failure);
     }
 
@@ -198,26 +198,26 @@ uint32_t EM_Enable(uint32_t event)
     float brakePressure = getBrakePressure();
     if (!bpsState) {
         DEBUG_PRINT("Failed to em enable, bps fault\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(0);
+        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_BPS_STATE);
         state = STATE_HV_Enable;
     } else if (!(brakePressure > MIN_BRAKE_PRESSURE_PSI)) {
         DEBUG_PRINT("Failed to em enable, brake pressure low (%f)\n", brakePressure);
-        sendDTC_WARNING_EM_ENABLE_FAILED(1);
+        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_LOW_BRAKE_PRESSURE);
         state = STATE_HV_Enable;
     } else if (!isCalibrationValid()) {
         DEBUG_PRINT("Failed to em enable, throttle not calibrated\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(7);
+        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_NOT_CALIBRATED);
         state = STATE_HV_Enable;
     } else if (!(throttleIsZero())) {
         DEBUG_PRINT("Failed to em enable, non-zero throttle\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(2);
+        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_THROTTLE_NOT_ZERO);
         state = STATE_HV_Enable;
     } else if (!isBrakePressed()) {
         DEBUG_PRINT("Failed to em enable, brake is not pressed\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(3);
+        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_BRAKE_NOT_PRESSED);
         state = STATE_HV_Enable;
     } else if (!hvEnable) {
-        sendDTC_WARNING_EM_ENABLE_FAILED(4);
+        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_HV_NOT_ENABLED);
         DEBUG_PRINT("Failed to em enable, not HV enabled\n");
         state = STATE_HV_Disable;
     }
@@ -230,14 +230,15 @@ uint32_t EM_Enable(uint32_t event)
 
     DEBUG_PRINT("Trans to em enable\n");
     HAL_StatusTypeDef rc;
-    rc = MotorStart();
+    EM_Enable_Fail_t failReason;
+    rc = MotorStart(&failReason);
     if (rc != HAL_OK) {
         ERROR_PRINT("Failed to turn on motors\n");
         if (rc == HAL_TIMEOUT) {
-            sendDTC_WARNING_EM_ENABLE_FAILED(5);
+            sendDTC_WARNING_EM_ENABLE_FAILED(failReason);
             state = STATE_HV_Enable;
         } else {
-            sendDTC_FATAL_EM_ENABLE_FAILED(6);
+            sendDTC_FATAL_EM_ENABLE_FAILED(failReason);
             state = STATE_Failure_Fatal;
         }
     }
@@ -300,7 +301,7 @@ uint32_t EM_Fault(uint32_t event)
             {
                 DEBUG_PRINT("Throttle read failure, trans to fatal failure\n");
                 newState = STATE_Failure_Fatal;
-                sendDTC_FATAL_VCU_F7_EV_FATAL();
+                sendDTC_FATAL_VCU_F7_EV_FATAL(FATAL_REASON_THROTTLE);
             }
             break;
         case EV_Hv_Disable:
@@ -338,7 +339,7 @@ uint32_t EM_Fault(uint32_t event)
         case EV_Fatal:
             {
                 DEBUG_PRINT("Received fatal event, trans to fatal failure\n");
-                sendDTC_FATAL_VCU_F7_EV_FATAL();
+                sendDTC_FATAL_VCU_F7_EV_FATAL(FATAL_REASON_FATAL_EVENT);
                 newState = STATE_Failure_Fatal;
             }
             break;
@@ -368,7 +369,8 @@ static uint32_t DefaultTransition(uint32_t event)
     ERROR_PRINT("No transition function registered for state %lu, event %lu\n",
                 fsmGetState(&VCUFsmHandle), event);
 
-    sendDTC_FATAL_VCU_F7_NoTransition();
+    // Reads as state then event in decimal, e.g. 315 is state 3, event 15
+    sendDTC_FATAL_VCU_F7_NoTransition(fsmGetState(&VCUFsmHandle) * 100 + event);
     if (MotorStop() != HAL_OK) {
         ERROR_PRINT("Failed to stop motors\n");
     }
@@ -429,7 +431,8 @@ HAL_StatusTypeDef turnOffMotorControllers() {
     return HAL_OK;
 }
 
-HAL_StatusTypeDef MotorStart()
+// @param failReason Set to why it failed when this doesn't return HAL_OK
+HAL_StatusTypeDef MotorStart(EM_Enable_Fail_t *failReason)
 {
     HAL_StatusTypeDef rc;
 
@@ -440,6 +443,9 @@ HAL_StatusTypeDef MotorStart()
     rc = turnOnMotorController();
     if (rc == HAL_OK) {
         rc = mcInit();
+        *failReason = EM_FAIL_INVERTER_LOCKOUT;
+    } else {
+        *failReason = (rc == HAL_TIMEOUT) ? EM_FAIL_PDU_NO_RESPONSE : EM_FAIL_PDU_UNEXPECTED_REPLY;
     }
 
     // Change back timeout, on failure too: EM_Enable stays in HV Enable after a timeout
@@ -500,7 +506,7 @@ static uint32_t sendHvToggle(uint32_t event)
         {
             DEBUG_PRINT("Fault: Unhandled State for sending HV Toggle\r\n");
             sentFatalDTC = true;
-            sendDTC_WARNING_VCU_SM_ERROR(6);
+            sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_HV_PRESSED_SELF_CHECK);
             new_state = STATE_Failure_Fatal;
             break;
         }
@@ -572,7 +578,7 @@ static uint32_t sendEmToggle(uint32_t event)
     {
         DEBUG_PRINT("Cant EM while in state %d\r\n", current_state);
 
-        sendDTC_WARNING_VCU_SM_ERROR(3);
+        sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_EM_PRESSED_HV_OFF);
         return current_state;
     }
     
@@ -600,7 +606,7 @@ static uint32_t processHvState(uint32_t event)
             // Boards are probably out of sync. Power cycle should fix
             DEBUG_PRINT("FSM already at HV. FAULT\r\n");
             sentFatalDTC = true;
-            sendDTC_WARNING_VCU_SM_ERROR(1);
+            sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_HV_ON_TWICE);
             return STATE_Failure_Fatal;
         }
         DEBUG_PRINT("State: HV Enabled\r\n");
@@ -632,7 +638,7 @@ static uint32_t fatalTransition(uint32_t event)
     {
         sentFatalDTC = true;
         DEBUG_PRINT("Sending SM Fatal DTC\r\n");
-        sendDTC_WARNING_VCU_SM_ERROR(0);
+        sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_EVENT_WHILE_FATAL);
     }
     return STATE_Failure_Fatal;
 }

@@ -237,25 +237,29 @@ float calculate_throttle_percent2(uint16_t tps_value)
  * Both pots within their valid range. More than THROTT_ZERO_SIDE_SOLO_DEADZONE past its 0% end, a pot is only valid
  * while the other pot reads ~0% too: a pull-back moves both past zero, a fault (ground shift, droop, slipped pot)
  * moves them apart
+ * @ret THROTTLE_FAIL_NONE if both are valid
  */
-static bool are_throttles_in_range(float thA, float thB)
+static ThrottleFailure_t checkThrottleRange(float thA, float thB)
 {
-    if (!is_throttle1_in_range(thA) || !is_throttle2_in_range(thB)) {
-        return false;
+    if (!is_throttle1_in_range(thA)) {
+        return THROTTLE_FAIL_POT_A_RANGE;
+    }
+    if (!is_throttle2_in_range(thB)) {
+        return THROTTLE_FAIL_POT_B_RANGE;
     }
 
     // A is inverted, so past its 0% end is above throttleAHigh
     if (thA > calibration.throttleAHigh + THROTT_ZERO_SIDE_SOLO_DEADZONE
         && calculate_throttle_percent2(thB) > THROTT_PULLBACK_OTHER_POT_MAX_PERCENT) {
-        return false;
+        return THROTTLE_FAIL_POTS_DISAGREE;
     }
 
     if (thB < calibration.throttleBLow - THROTT_ZERO_SIDE_SOLO_DEADZONE
         && calculate_throttle_percent1(thA) > THROTT_PULLBACK_OTHER_POT_MAX_PERCENT) {
-        return false;
+        return THROTTLE_FAIL_POTS_DISAGREE;
     }
 
-    return true;
+    return THROTTLE_FAIL_NONE;
 }
 
 bool is_tps_within_tolerance(float throttle1_percent, float throttle2_percent)
@@ -291,8 +295,8 @@ float getThrottleBFiltered()
 }
 
 // Read both throttle pots as percents
-// @ret False if the ADC has stopped or either pot is out of range, true otherwise
-static bool getThrottlePercents(float *throttle1_percent, float *throttle2_percent)
+// @ret THROTTLE_FAIL_NONE, or why the readings can't be used (the ADC has stopped or a pot is out of range)
+static ThrottleFailure_t getThrottlePercents(float *throttle1_percent, float *throttle2_percent)
 {
     float thA = getThrottleAFiltered();
     float thB = getThrottleBFiltered();
@@ -305,22 +309,22 @@ static bool getThrottlePercents(float *throttle1_percent, float *throttle2_perce
 
     if (!isAdcDataFresh()) {
         ERROR_PRINT("Throttle readings are stale, no ADC scan in %d ms\n", ADC_STALE_TIMEOUT_MS);
-        return false;
+        return THROTTLE_FAIL_ADC_STALE;
     }
 
-    // TODO: 2027 VCU: return false if SNS_MON_1_INDEX or SNS_MON_2_INDEX (throttle A/B 5V supplies) is out of range
+    // TODO: 2027 VCU: return a failure if SNS_MON_1_INDEX or SNS_MON_2_INDEX (throttle A/B 5V supplies) is out of range
 
     // Read both TPS sensors
-    if (are_throttles_in_range(thA, thB))
+    ThrottleFailure_t failure = checkThrottleRange(thA, thB);
+    if (failure == THROTTLE_FAIL_NONE)
     {
         (*throttle1_percent) = calculate_throttle_percent1(thA);
         (*throttle2_percent) = calculate_throttle_percent2(thB);
     } else {
       ERROR_PRINT("Throttle pot out of range: (A: %lu, B: %lu)\n", (uint32_t)thA, (uint32_t)thB);
-      return false;
     }
 
-    return true;
+    return failure;
 }
 
 // Get the throttle position as a percent
@@ -331,7 +335,7 @@ bool getThrottlePositionPercent(float *throttleOut)
     float throttle;
     (*throttleOut) = 0;
 
-    if (!getThrottlePercents(&throttle1_percent, &throttle2_percent)) {
+    if (getThrottlePercents(&throttle1_percent, &throttle2_percent) != THROTTLE_FAIL_NONE) {
         return false;
     }
 
@@ -394,15 +398,17 @@ __unused static bool checkBrakeImplausibility()
  * This functions gets the current throttle value, performs the throttle and
  * brake plausibility checks, and returns the throttle value in throttle out
  * @return: true if throttle ok, false if not
+ * failureOut is why, when this returns THROTTLE_FAULT
  *
  */
-ThrottleStatus_t getNewThrottle(float *throttleOut)
+ThrottleStatus_t getNewThrottle(float *throttleOut, ThrottleFailure_t *failureOut)
 {
     float throttle1_percent, throttle2_percent;
     float throttle = 0;
     (*throttleOut) = 0;
 
-    if (!getThrottlePercents(&throttle1_percent, &throttle2_percent)) {
+    (*failureOut) = getThrottlePercents(&throttle1_percent, &throttle2_percent);
+    if ((*failureOut) != THROTTLE_FAIL_NONE) {
         return THROTTLE_FAULT;
     }
 
@@ -419,6 +425,7 @@ ThrottleStatus_t getNewThrottle(float *throttleOut)
         } else if (now - tpsImplausibleStartTick >= pdMS_TO_TICKS(TPS_IMPLAUSIBILITY_PERSIST_MS)) {
             ERROR_PRINT("implausible pedal for %d ms! difference: %f %%\r\n",
                         TPS_IMPLAUSIBILITY_PERSIST_MS, throttle1_percent - throttle2_percent);
+            (*failureOut) = THROTTLE_FAIL_POTS_DISAGREE;
             return THROTTLE_FAULT;
         }
         throttle = min(throttle1_percent, throttle2_percent);
@@ -567,10 +574,11 @@ HAL_StatusTypeDef brakeAndThrottleStart()
 }
 
 HAL_StatusTypeDef pollThrottle(float *throttlePercentReading) {
-    ThrottleStatus_t rc = getNewThrottle(throttlePercentReading);
+    ThrottleFailure_t failure;
+    ThrottleStatus_t rc = getNewThrottle(throttlePercentReading, &failure);
 
     if (rc == THROTTLE_FAULT) {
-        sendDTC_WARNING_Throttle_Failure(THROTTLE_FAILURE_DTC_DETAIL);
+        sendDTC_WARNING_Throttle_Failure(failure);
         return HAL_ERROR;
     }
 
@@ -618,7 +626,7 @@ static void updateThrottleReadingsForLogging(void)
     float throttleA = calculate_throttle_percent1(thA);
     float throttleB = calculate_throttle_percent2(thB);
     if (isAdcDataFresh()
-        && are_throttles_in_range(thA, thB)
+        && checkThrottleRange(thA, thB) == THROTTLE_FAIL_NONE
         && is_tps_within_tolerance(throttleA, throttleB)) {
         throttlePercentReading = (throttleA + throttleB) / TPS_SENSOR_COUNT;
     } else {

@@ -14,7 +14,6 @@
 #define PERCENT_MAX 100.0f
 #define TPS_SENSOR_COUNT 2.0f
 #define BRAKE_SENSOR_COUNT 2.0f
-#define THROTTLE_FAILURE_DTC_DETAIL 0
 
 #define MIN_BRAKE_PRESSED_VAL_PERCENT 15
 #define APPS_BRAKE_PLAUSIBILITY_THRESHOLD 40.0f  // set experimentally based on driver feedback
@@ -146,6 +145,17 @@ typedef enum ThrottleStatus_t {
     THROTTLE_FAULT      // Throttle fault occured, need to enter fault state
 } ThrottleStatus_t;
 
+// Why the throttle failed, sent as the Throttle_Failure DTC data. Keep in sync with DTC.csv (code 30).
+// Old firmware sent 0 for every failure while driving, so 0 is never sent now
+typedef enum ThrottleFailure_t {
+    THROTTLE_FAIL_NONE = 0,
+    THROTTLE_FAIL_ADC_STALE = 1,
+    THROTTLE_FAIL_POTS_DISAGREE = 2,
+    THROTTLE_FAIL_ADC_START = 3,
+    THROTTLE_FAIL_POT_A_RANGE = 4,
+    THROTTLE_FAIL_POT_B_RANGE = 5,
+} ThrottleFailure_t;
+
 bool isBrakePressed();
 bool throttleIsZero();
 bool checkBPSState();
@@ -164,6 +174,6 @@ float getThrottleBFiltered();
 
 float calculate_throttle_percent1(uint16_t tps_value);
 float calculate_throttle_percent2(uint16_t tps_value);
-ThrottleStatus_t getNewThrottle(float *throttleOut);
+ThrottleStatus_t getNewThrottle(float *throttleOut, ThrottleFailure_t *failureOut);
 
 #endif /* end of include guard: BRAKEANDTHROTTLE_H */

@@ -64,8 +64,9 @@ BaseType_t getThrottle(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
     float throttle = 0;
-    ThrottleStatus_t rc = getNewThrottle(&throttle);
-    COMMAND_OUTPUT("Throttle %f, status (%s)\n", throttle, rc==THROTTLE_OK?"OK":"FAIL");
+    ThrottleFailure_t failure;
+    ThrottleStatus_t rc = getNewThrottle(&throttle, &failure);
+    COMMAND_OUTPUT("Throttle %f, status (%s), failure reason %d\n", throttle, rc==THROTTLE_OK?"OK":"FAIL", failure);
 
     return pdFALSE;
 }
