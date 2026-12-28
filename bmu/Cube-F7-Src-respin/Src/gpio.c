@@ -47,26 +47,46 @@ void MX_GPIO_Init(void)
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOE_CLK_ENABLE();
   __HAL_RCC_GPIOH_CLK_ENABLE();
-  __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOD_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(ADBMS_CS2_GPIO_Port, ADBMS_CS2_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(MCU_EN_DC_GPIO_Port, MCU_EN_DC_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOE, LED_R_Pin|LED_Y_Pin|LED_B_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(ADBMS_CS1_GPIO_Port, ADBMS_CS1_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOD, TSSI_GREEN_EN_Pin|TSSI_RED_EN_Pin|CONT_PRE_Pin|AMS_CONT_Pin
-                          |CONT_POS_Pin|CONT_DC_DC_Pin|CONT_NEG_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOD, TSSIG_EN_Pin|TSSIR_EN_Pin|PCDC_EN_MCU_Pin|AMS_CONTROL_Pin
+                          |AIR_POS_CONTROL_Pin|AIR_NEG_CONTROL_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : PEPin PEPin PEPin PEPin */
-  GPIO_InitStruct.Pin = HW_CHECK_SENSE_Pin|BOTS_SENSE_Pin|AMS_SENSE_Pin|BUT3_Pin;
+  /*Configure GPIO pins : PEPin PEPin PEPin */
+  GPIO_InitStruct.Pin = BOTS_SENSE_Pin|AMS_SENSE_Pin|BUT3_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PtPin */
+  GPIO_InitStruct.Pin = ADBMS_CS2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(ADBMS_CS2_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PtPin */
+  GPIO_InitStruct.Pin = MCU_EN_DC_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(MCU_EN_DC_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PBPin PBPin PBPin */
   GPIO_InitStruct.Pin = BUT1_Pin|BUT2_Pin|BSPD_SENSE_Pin;
@@ -82,32 +102,38 @@ void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PtPin */
-  GPIO_InitStruct.Pin = ISO_SPI_NSS_Pin;
+  GPIO_InitStruct.Pin = ADBMS_CS1_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  HAL_GPIO_Init(ISO_SPI_NSS_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(ADBMS_CS1_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PtPin */
-  GPIO_InitStruct.Pin = IL_EBOX_SENSE_Pin;
+  GPIO_InitStruct.Pin = ACC_SENSE_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLDOWN;
-  HAL_GPIO_Init(IL_EBOX_SENSE_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(ACC_SENSE_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PDPin PDPin PDPin */
-  GPIO_InitStruct.Pin = HVD_SENSE_Pin|COCKPIT_BRB_SENSE_Pin|TSMS_SENSE_Pin;
+  GPIO_InitStruct.Pin = HVD_SENSE_Pin|CBRB_SENSE_Pin|TSMS_SENSE_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PDPin PDPin PDPin PDPin
-                           PDPin PDPin PDPin */
-  GPIO_InitStruct.Pin = TSSI_GREEN_EN_Pin|TSSI_RED_EN_Pin|CONT_PRE_Pin|AMS_CONT_Pin
-                          |CONT_POS_Pin|CONT_DC_DC_Pin|CONT_NEG_Pin;
+                           PDPin PDPin */
+  GPIO_InitStruct.Pin = TSSIG_EN_Pin|TSSIR_EN_Pin|PCDC_EN_MCU_Pin|AMS_CONTROL_Pin
+                          |AIR_POS_CONTROL_Pin|AIR_NEG_CONTROL_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PCPin PCPin PCPin PCPin */
+  GPIO_InitStruct.Pin = ADBMS_INTR1_Pin|ADBMS_WAKE1_Pin|ADBMS_INTR2_Pin|ADBMS_WAKE2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PtPin */
   GPIO_InitStruct.Pin = IMD_SENSE_Pin;

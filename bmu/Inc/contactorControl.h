@@ -8,7 +8,7 @@
 typedef enum {
     CONT_NEG_SENSE_INDEX = 0,
     CONT_POS_SENSE_INDEX,
-    THERMISTOR_INDEX,
+    V_GLV_SENSE_INDEX,
     NUM_CONT_THERMISTOR_INDEX,
 }contactorThermistorIndex_e;
 

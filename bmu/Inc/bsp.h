@@ -27,6 +27,36 @@
 #include "spi.h"
 #include "adc.h"
 
+/*
+ * 2027 BMU (STM32F767VIT6). Pin labels in main.h match the schematic net names, these map them to the names the
+ * application code uses. PC0-PC2 (lamp check) are left unconfigured: their 0R links are DNP and the check is done in
+ * hardware (U20, ~2.6 s after power-up)
+ */
+#define CONT_POS_Pin                    AIR_POS_CONTROL_Pin
+#define CONT_POS_GPIO_Port              AIR_POS_CONTROL_GPIO_Port
+#define CONT_NEG_Pin                    AIR_NEG_CONTROL_Pin
+#define CONT_NEG_GPIO_Port              AIR_NEG_CONTROL_GPIO_Port
+#define CONT_PRE_Pin                    PCDC_EN_MCU_Pin
+#define CONT_PRE_GPIO_Port              PCDC_EN_MCU_GPIO_Port
+#define AMS_CONT_Pin                    AMS_CONTROL_Pin
+#define AMS_CONT_GPIO_Port              AMS_CONTROL_GPIO_Port
+#define CONT_DC_DC_Pin                  MCU_EN_DC_Pin
+#define CONT_DC_DC_GPIO_Port            MCU_EN_DC_GPIO_Port
+#define TSSI_GREEN_EN_Pin               TSSIG_EN_Pin
+#define TSSI_GREEN_EN_GPIO_Port         TSSIG_EN_GPIO_Port
+#define TSSI_RED_EN_Pin                 TSSIR_EN_Pin
+#define TSSI_RED_EN_GPIO_Port           TSSIR_EN_GPIO_Port
+#define IL_EBOX_SENSE_Pin               ACC_SENSE_Pin
+#define IL_EBOX_SENSE_GPIO_Port         ACC_SENSE_GPIO_Port
+#define COCKPIT_BRB_SENSE_Pin           CBRB_SENSE_Pin
+#define COCKPIT_BRB_SENSE_GPIO_Port     CBRB_SENSE_GPIO_Port
+/* No separate HW check input anymore. TSMS_SENSE taps ILPWR, the contactor coil power the HW check used to sense */
+#define HW_CHECK_SENSE_Pin              TSMS_SENSE_Pin
+#define HW_CHECK_SENSE_GPIO_Port        TSMS_SENSE_GPIO_Port
+/* isoSPI channel 1. Channel 2 shares the bus, so ADBMS_CS2 must stay high while it's unused (set in the .ioc) */
+#define ISO_SPI_NSS_Pin                 ADBMS_CS1_Pin
+#define ISO_SPI_NSS_GPIO_Port           ADBMS_CS1_GPIO_Port
+
 #define CONT_POS_CLOSE	    HAL_GPIO_WritePin(CONT_POS_GPIO_Port,CONT_POS_Pin,GPIO_PIN_SET)
 #define CONT_POS_OPEN	    HAL_GPIO_WritePin(CONT_POS_GPIO_Port,CONT_POS_Pin,GPIO_PIN_RESET)
 #define CONT_NEG_CLOSE	    HAL_GPIO_WritePin(CONT_NEG_GPIO_Port,CONT_NEG_Pin,GPIO_PIN_SET)
@@ -46,11 +76,11 @@
 #define DEBUG_UART_HANDLE huart2
 #define CAN_HANDLE hcan3
 #define CHARGER_CAN_HANDLE hcan1
-#define STATS_TIM_HANDLE htim4
+#define STATS_TIM_HANDLE htim7          // FreeRTOS run-time stats (prescaler set in common/Src/debug.c)
 #define ISO_SPI_HANDLE hspi4
 #define IMD_TIM_HANDLE htim3
 #define IMD_TIM_INSTANCE TIM3
-#define BRAKE_ADC_HANDLE hadc2
+#define BRAKE_ADC_HANDLE hadc2          // CUR_MCU then BRK_MCU, one scan per BRAKE_TIM_ADC_HANDLE trigger
 #define BRAKE_TIM_ADC_HANDLE htim6
 #define DEBUG_LED_PIN LED_B_Pin
 #define DEBUG_LED_PORT LED_B_GPIO_Port
@@ -60,10 +90,17 @@
 #define DELAY_TIMER htim9
 #define DELAY_TIMER_INSTANCE TIM9
 #define FAN_HANDLE htim12
-#define HW_CHECK_HANDLE htim2
-#define CONT_SENSE_ADC_HANDLE hadc1
-#define CONT_SENSE_TIM htim7
+#define CONT_SENSE_ADC_HANDLE hadc1     // AIR_NEG_SENSE, AIR_POS_SENSE, ADC_V_GLV, see contactorThermistorIndex_e
+/* LIN: huart5 (PB12 RX / PB13 TX, 19200) and htim2 (free-running, 1 MHz), as linDriver expects. Not used yet */
 #define TSSI_TIMER_HANDLE htim8
+
+/* Fan tach input capture, 1 MHz tick on both timers (TIM1 on APB2 /200, TIM4 on APB1 /100) */
+#define FAN_TACH_1_TIM_HANDLE htim1     // CH3 = FanTach_1 (PA10)
+#define FAN_TACH_2_5_TIM_HANDLE htim4   // CH1-CH4 = FanTach_2 to FanTach_5 (PD12-PD15)
+#define FAN_TACH_TIMER_TICK_HZ 1000000U
+
+/* Analog scaling */
+#define V_GLV_DIVIDER_RATIO 6.0f        // R159/R160 100k/20k, 12 V reads as 2.0 V
 
 typedef enum taskId_e{
     FSM_TASK_ID = 1,                // 1

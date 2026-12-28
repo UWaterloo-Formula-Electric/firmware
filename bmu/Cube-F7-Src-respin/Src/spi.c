@@ -79,7 +79,7 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef* spiHandle)
     PE13     ------> SPI4_MISO
     PE14     ------> SPI4_MOSI
     */
-    GPIO_InitStruct.Pin = ISO_SPI_SCLK_Pin|ISO_SPI_MISO_Pin|ISO_SPI_MOSI_Pin;
+    GPIO_InitStruct.Pin = ADBMS_SCK_Pin|ADBMS_POCI_Pin|ADBMS_PICO_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -108,7 +108,7 @@ void HAL_SPI_MspDeInit(SPI_HandleTypeDef* spiHandle)
     PE13     ------> SPI4_MISO
     PE14     ------> SPI4_MOSI
     */
-    HAL_GPIO_DeInit(GPIOE, ISO_SPI_SCLK_Pin|ISO_SPI_MISO_Pin|ISO_SPI_MOSI_Pin);
+    HAL_GPIO_DeInit(GPIOE, ADBMS_SCK_Pin|ADBMS_POCI_Pin|ADBMS_PICO_Pin);
 
   /* USER CODE BEGIN SPI4_MspDeInit 1 */
 

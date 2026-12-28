@@ -83,7 +83,7 @@ void MX_ADC1_Init(void)
 
   /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
   */
-  sConfig.Channel = ADC_CHANNEL_10;
+  sConfig.Channel = ADC_CHANNEL_6;
   sConfig.Rank = ADC_REGULAR_RANK_3;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
@@ -114,7 +114,7 @@ void MX_ADC2_Init(void)
   hadc2.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
   hadc2.Init.Resolution = ADC_RESOLUTION_12B;
   hadc2.Init.ScanConvMode = ADC_SCAN_ENABLE;
-  hadc2.Init.ContinuousConvMode = ENABLE;
+  hadc2.Init.ContinuousConvMode = DISABLE;
   hadc2.Init.DiscontinuousConvMode = DISABLE;
   hadc2.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
   hadc2.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T6_TRGO;
@@ -131,7 +131,7 @@ void MX_ADC2_Init(void)
   */
   sConfig.Channel = ADC_CHANNEL_15;
   sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+  sConfig.SamplingTime = ADC_SAMPLETIME_480CYCLES;
   if (HAL_ADC_ConfigChannel(&hadc2, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -141,7 +141,6 @@ void MX_ADC2_Init(void)
   */
   sConfig.Channel = ADC_CHANNEL_8;
   sConfig.Rank = ADC_REGULAR_RANK_2;
-  sConfig.SamplingTime = ADC_SAMPLETIME_28CYCLES;
   if (HAL_ADC_ConfigChannel(&hadc2, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -164,19 +163,13 @@ void HAL_ADC_MspInit(ADC_HandleTypeDef* adcHandle)
     /* ADC1 clock enable */
     __HAL_RCC_ADC1_CLK_ENABLE();
 
-    __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
     /**ADC1 GPIO Configuration
-    PC0     ------> ADC1_IN10
     PA0/WKUP     ------> ADC1_IN0
     PA1     ------> ADC1_IN1
+    PA6     ------> ADC1_IN6
     */
-    GPIO_InitStruct.Pin = THERMISTOR_Pin;
-    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(THERMISTOR_GPIO_Port, &GPIO_InitStruct);
-
-    GPIO_InitStruct.Pin = CONT_NEG_SENSE_Pin|CONT_POS_SENSE_Pin;
+    GPIO_InitStruct.Pin = AIR_NEG_SENSE_Pin|AIR_POS_SENSE_Pin|ADC_V_GLV_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
@@ -221,15 +214,15 @@ void HAL_ADC_MspInit(ADC_HandleTypeDef* adcHandle)
     PC5     ------> ADC2_IN15
     PB0     ------> ADC2_IN8
     */
-    GPIO_InitStruct.Pin = HALL_EFFECT_SENSE_Pin;
+    GPIO_InitStruct.Pin = CUR_MCU_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(HALL_EFFECT_SENSE_GPIO_Port, &GPIO_InitStruct);
+    HAL_GPIO_Init(CUR_MCU_GPIO_Port, &GPIO_InitStruct);
 
-    GPIO_InitStruct.Pin = BRAKE_SENSE_ANALOG_Pin;
+    GPIO_InitStruct.Pin = BRK_MCU_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(BRAKE_SENSE_ANALOG_GPIO_Port, &GPIO_InitStruct);
+    HAL_GPIO_Init(BRK_MCU_GPIO_Port, &GPIO_InitStruct);
 
     /* ADC2 DMA Init */
     /* ADC2 Init */
@@ -271,13 +264,11 @@ void HAL_ADC_MspDeInit(ADC_HandleTypeDef* adcHandle)
     __HAL_RCC_ADC1_CLK_DISABLE();
 
     /**ADC1 GPIO Configuration
-    PC0     ------> ADC1_IN10
     PA0/WKUP     ------> ADC1_IN0
     PA1     ------> ADC1_IN1
+    PA6     ------> ADC1_IN6
     */
-    HAL_GPIO_DeInit(THERMISTOR_GPIO_Port, THERMISTOR_Pin);
-
-    HAL_GPIO_DeInit(GPIOA, CONT_NEG_SENSE_Pin|CONT_POS_SENSE_Pin);
+    HAL_GPIO_DeInit(GPIOA, AIR_NEG_SENSE_Pin|AIR_POS_SENSE_Pin|ADC_V_GLV_Pin);
 
     /* ADC1 DMA DeInit */
     HAL_DMA_DeInit(adcHandle->DMA_Handle);
@@ -307,9 +298,9 @@ void HAL_ADC_MspDeInit(ADC_HandleTypeDef* adcHandle)
     PC5     ------> ADC2_IN15
     PB0     ------> ADC2_IN8
     */
-    HAL_GPIO_DeInit(HALL_EFFECT_SENSE_GPIO_Port, HALL_EFFECT_SENSE_Pin);
+    HAL_GPIO_DeInit(CUR_MCU_GPIO_Port, CUR_MCU_Pin);
 
-    HAL_GPIO_DeInit(BRAKE_SENSE_ANALOG_GPIO_Port, BRAKE_SENSE_ANALOG_Pin);
+    HAL_GPIO_DeInit(BRK_MCU_GPIO_Port, BRK_MCU_Pin);
 
     /* ADC2 DMA DeInit */
     HAL_DMA_DeInit(adcHandle->DMA_Handle);
