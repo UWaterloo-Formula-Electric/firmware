@@ -438,20 +438,19 @@ HAL_StatusTypeDef MotorStart()
                               pdMS_TO_TICKS(MOTOR_START_TASK_WATCHDOG_TIMEOUT_MS));
 
     rc = turnOnMotorController();
-    if (rc != HAL_OK) {
-        return rc;
+    if (rc == HAL_OK) {
+        rc = mcInit();
     }
 
-    rc = mcInit();
+    // Change back timeout, on failure too: EM_Enable stays in HV Enable after a timeout
+    // Returning before this used to leave the FSM task on the long timeout, so a hang took 22 s to notice, not 20 ms
+    watchdogTaskChangeTimeout(DRIVE_BY_WIRE_TASK_ID,
+                              pdMS_TO_TICKS(DRIVE_BY_WIRE_WATCHDOG_TIMEOUT_MS));
+
     if (rc != HAL_OK) {
         ERROR_PRINT("Failed to start motor controllers\n");
         return rc;
     }
-
-
-    // Change back timeout
-    watchdogTaskChangeTimeout(DRIVE_BY_WIRE_TASK_ID,
-                              pdMS_TO_TICKS(DRIVE_BY_WIRE_WATCHDOG_TIMEOUT_MS));
 
     DEBUG_PRINT("MCs started up\n");
     return HAL_OK;
@@ -462,19 +461,17 @@ HAL_StatusTypeDef MotorStop()
     DEBUG_PRINT("Stopping motors\n");
     watchdogTaskChangeTimeout(DRIVE_BY_WIRE_TASK_ID, pdMS_TO_TICKS(2*MOTOR_STOP_TASK_WATCHDOG_TIMEOUT_MS));
 
-    if (sendDisableMC() != HAL_OK) {
+    HAL_StatusTypeDef rc = sendDisableMC();
+    if (rc != HAL_OK) {
         ERROR_PRINT("Failed to shutdown motor controllers\n");
-        return HAL_ERROR;
+    } else {
+        rc = turnOffMotorControllers();
     }
 
-    if (turnOffMotorControllers() != HAL_OK) {
-        return HAL_ERROR;
-    }
-
-    // Change back timeout
+    // Change back timeout, on failure too
     watchdogTaskChangeTimeout(DRIVE_BY_WIRE_TASK_ID,
                               pdMS_TO_TICKS(DRIVE_BY_WIRE_WATCHDOG_TIMEOUT_MS));
-    return HAL_OK;
+    return rc;
 }
 
 /*********************  Dash button and HV state handling **********************/
@@ -485,14 +482,6 @@ static uint32_t sendHvToggle(uint32_t event)
 
     switch (current_state)
     {
-        case STATE_Failure_Fatal:
-        {
-            DEBUG_PRINT("Fault: Shouldn't toggle HV while faulted\r\n");
-            sentFatalDTC = true;
-            sendDTC_WARNING_VCU_SM_ERROR(2);
-            new_state = STATE_Failure_Fatal;
-            break;
-        }
         case STATE_HV_Disable:  // fall through to STATE_EM_ENABLE
         case STATE_HV_Enable:
         case STATE_EM_Enable:
@@ -581,7 +570,6 @@ static uint32_t sendEmToggle(uint32_t event)
 
     if (current_state == STATE_HV_Disable || current_state == STATE_Failure_Fatal)
     {
-        sentFatalDTC = true;
         DEBUG_PRINT("Cant EM while in state %d\r\n", current_state);
 
         sendDTC_WARNING_VCU_SM_ERROR(3);

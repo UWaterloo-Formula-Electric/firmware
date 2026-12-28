@@ -89,8 +89,15 @@ void CAN_Msg_PDU_ChannelStatus_Callback()
 
 void DTC_Fatal_Callback(BoardIDs board)
 {
-    DEBUG_PRINT_ISR("DTC Receieved from board %lu \n", board);
-    fsmSendEventUrgentISR(&VCUFsmHandle, EV_Fatal);
+    // Runs in the CAN interrupt for a received DTC, but in whichever context failed when called by Error_Handler
+    if (xPortIsInsideInterrupt()) {
+        DEBUG_PRINT_ISR("DTC Received from board %lu\n", (uint32_t)board);
+        fsmSendEventUrgentISR(&VCUFsmHandle, EV_Fatal);
+    } else {
+        // Send before printing, so a full print queue can't delay it. Never wait for space in the error path
+        fsmSendEventUrgent(&VCUFsmHandle, EV_Fatal, 0);
+        DEBUG_PRINT("Fatal error on board %lu\n", (uint32_t)board);
+    }
 }
 
 /**
