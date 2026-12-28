@@ -384,12 +384,15 @@ HAL_StatusTypeDef turnOnMotorController() {
     EM_Power_State_Request = EM_Power_State_Request_On;
     sendCAN_VCU_EM_Power_State_Request();
 
-    // Wait for PDU to turn on MCs
-    BaseType_t rc = xTaskNotifyWait( 0x00,      /* Don't clear any notification bits on entry. */
+    // Wait for PDU to turn on MCs. An "off" here is a late reply to an earlier off request, so skip it
+    BaseType_t rc;
+    do {
+        rc = xTaskNotifyWait( 0x00,      /* Don't clear any notification bits on entry. */
                      UINT32_MAX, /* Reset the notification value to 0 on exit. */
                      &dbwTaskNotifications, /* Notified value pass out in
                                           dbwTaskNotifications. */
                      pdMS_TO_TICKS(MOTOR_CONTROLLER_PDU_PowerOnOff_Timeout_MS));  /* Timeout */
+    } while (rc != pdFALSE && dbwTaskNotifications == (1<<NTFY_MCs_OFF));
 
     if (rc == pdFALSE) {
         DEBUG_PRINT("Timed out waiting for mc on\n");
@@ -444,6 +447,12 @@ HAL_StatusTypeDef MotorStart(EM_Enable_Fail_t *failReason)
     if (rc == HAL_OK) {
         rc = mcInit();
         *failReason = EM_FAIL_INVERTER_LOCKOUT;
+
+        // The PDU ignores an on request while the inverter is already on, so if it was left on every later EM enable
+        // would time out waiting for the PDU
+        if (rc != HAL_OK && turnOffMotorControllers() != HAL_OK) {
+            ERROR_PRINT("Failed to turn the inverter back off, next EM enable may fail\n");
+        }
     } else {
         *failReason = (rc == HAL_TIMEOUT) ? EM_FAIL_PDU_NO_RESPONSE : EM_FAIL_PDU_UNEXPECTED_REPLY;
     }
