@@ -51,6 +51,10 @@ typedef struct {
 // While set, torque is held at 0 and HV off is requested once
 static bool invCommandFaultLatched = false;
 
+// Set when the inverter stops responding in EM Enable. Torque is held at 0 until it is back and the driver has let off
+// the throttle, so torque can't jump back in. Not a fault: the PDU power cycles the inverter to clear its faults
+static bool inverterQuiet = false;
+
 // HV off request for invCommandFaultLatched. It goes out as the HV toggle (same as the dash button), so it must reach
 // the BMU once, and only while HV is on: a toggle arriving after the BMU has discharged would start a precharge
 static OneShotFsmEvent_t hvOffRequest = {0};
@@ -663,11 +667,30 @@ static void latchInvCommandFault(const char *reason)
                 getHvEnableState() ? " and requesting HV off" : ", HV already off");
 }
 
+// @ret True while torque must be held at 0 because the inverter stopped responding, see inverterQuiet
+static bool updateInverterQuiet(void)
+{
+    if (!isInverterResponding()) {
+        if (!inverterQuiet) {
+            inverterQuiet = true;
+            sendDTC_WARNING_VCU_Inverter_Timeout();
+            ERROR_PRINT("Inverter stopped responding, holding 0 torque until it is back and throttle is released\n");
+        }
+    } else if (inverterQuiet && throttlePercentReading < MAX_ZERO_THROTTLE_VAL_PERCENT) {
+        inverterQuiet = false;
+        DEBUG_PRINT("Inverter is back and throttle released, torque allowed\n");
+    }
+
+    return inverterQuiet;
+}
+
 // Called while the VCU is out of EM Enable, so the next EM Enable starts with no faults latched
 static void clearEmEnableFaults(void)
 {
     // Restart the implausibility timer so a stale start time can't fault on next enable
     tpsImplausible = false;
+
+    inverterQuiet = false;
 
     invCommandFaultLatched = false;
     resetFsmEventOnce(&hvOffRequest);
@@ -749,8 +772,11 @@ void InvCommandTask(void)
                 float brakePercent = getBrakePositionPercent();
                 float kph = INV_Motor_Speed * RPM_TO_KPH;
 
+                if (updateInverterQuiet()) {
+                    // No regen either, the speed it depends on is stale
+                    commandMode = MOTORING;
                 // EV.3.3.3 < 5kmh = no regen
-                if (kph > MIN_KPH_FOR_REGEN && isRegenEnabled() && brakePercent > MIN_BRAKE_PERCENT_FOR_REGEN_TORQUE) {
+                } else if (kph > MIN_KPH_FOR_REGEN && isRegenEnabled() && brakePercent > MIN_BRAKE_PERCENT_FOR_REGEN_TORQUE) {
                     requestTorque = mapBrakeToRegenTorque(brakePercent);
                     commandMode = REGEN;
                 } else {

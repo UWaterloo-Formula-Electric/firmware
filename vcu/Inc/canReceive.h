@@ -6,6 +6,7 @@
 
 bool getHvEnableState();
 bool isLockoutDisabled();
+bool isInverterResponding(void);
 bool getHVState();
 uint8_t getInverterVSMState();
 

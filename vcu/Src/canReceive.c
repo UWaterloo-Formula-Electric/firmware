@@ -35,6 +35,8 @@
 volatile bool motorControllersStatus = false;
 volatile bool inverterLockoutDisabled = false;
 volatile uint8_t inverterVSMState;
+// When the last MC_Internal_States arrived, see isInverterResponding
+static volatile TickType_t lastInverterMsgTick = 0;
 
 /*
  * Functions to get external board status
@@ -52,6 +54,17 @@ bool isLockoutDisabled()
 void resetMCLockout()
 {
     inverterLockoutDisabled = false;
+}
+
+/*
+ * If the inverter stops sending, its last speed, voltage and state stay in memory and still look valid.
+ * @ret False if no MC_Internal_States has arrived in the last INVERTER_MSG_TIMEOUT_MS
+ */
+bool isInverterResponding(void)
+{
+    // Read before the current tick: a message landing in between would otherwise make the age wrap to a huge number
+    TickType_t lastMsg = lastInverterMsgTick;
+    return (xTaskGetTickCount() - lastMsg) <= pdMS_TO_TICKS(INVERTER_MSG_TIMEOUT_MS);
 }
 
 uint8_t getInverterVSMState()
@@ -163,6 +176,7 @@ void CAN_Msg_TractionControlConfig_Callback()
 
 void CAN_Msg_MC_Internal_States_Callback() // 100 hz
 {
+    lastInverterMsgTick = xTaskGetTickCountFromISR();
     inverterLockoutDisabled = INV_Inverter_Enable_Lockout == 0;
     inverterVSMState = INV_VSM_State;
 } 

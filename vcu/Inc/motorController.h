@@ -23,6 +23,9 @@
 #define DISCHARGE_CURRENT_LIMIT_DEFAULT     250
 #define CHARGE_CURRENT_LIMIT_DEFAULT        0
 
+// MC_Internal_States comes every 10 ms, so this is ~10 missed in a row. TODO: tune on the car
+#define INVERTER_MSG_TIMEOUT_MS         100
+
 #define INVERTER_DIRECTION_FORWARD      0x1
 #define INVERTER_DIRECTION_REVERSE      0x0
 #define INVERTER_ON                     0x1

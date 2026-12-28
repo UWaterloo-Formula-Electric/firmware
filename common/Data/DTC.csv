@@ -73,5 +73,6 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 72,Brake_Position_FAIL,VCU_F7,1,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,Brake position sensor detected a failure
 95,VCU_EEPROM_Failure,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE",Reason,"VCU EEPROM failure: #data {1: ""read failed at boot"", 2: ""saving the throttle calibration failed""}"
 96,VCU_Calibration_Invalid,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE",Reason,"VCU throttle calibration invalid, EM is blocked: #data {1: ""none saved"", 2: ""corrupted"", 3: ""limits out of range""}"
+97,VCU_Inverter_Timeout,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE",NA,"VCU: inverter stopped responding, torque held at 0 until it is back and the throttle is released"
 73,AMS_Chip_Reset,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Device,"AMS chip #data power cycled or slept, BMU restored its settings"
 74,AMS_Chip_Thermal_Shutdown,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Device,"AMS chip #data thermal shutdown, its balancing is off for 5 min"
