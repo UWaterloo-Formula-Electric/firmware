@@ -11,6 +11,7 @@
 #include "bsp.h"
 #include "bmu_can.h"
 #include "debug.h"
+#include "mathUtils.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "watchdog.h"
@@ -38,10 +39,19 @@ HAL_StatusTypeDef sensorTaskInit()
     }
 #else
     // Init to full brake
-    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE] = 100*BRAKE_ADC_DIVIDER;
+    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE] = BRAKE_ADC_MAX;
 #endif
 
     return HAL_OK;
+}
+
+/**
+ * Rear brake pressure in psi. Clamped to the sensor range, so a disconnected sensor reads 0 psi
+ */
+float getBrakePressurePsi(void)
+{
+    return map_range_float(brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE], BRAKE_ADC_MIN, BRAKE_ADC_MAX,
+                           BRAKE_PSI_MIN, BRAKE_PSI_MAX);
 }
 
 /**
@@ -64,7 +74,7 @@ void sensorTask(void *pvParameters)
    TickType_t xLastWakeTime = xTaskGetTickCount();
    while (1)
    {
-      BrakePressureBMU = brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE] / BRAKE_ADC_DIVIDER;
+      BrakePressureBMU = getBrakePressurePsi();
       if (sendCAN_BMU_BrakePressure() != HAL_OK) {
          ERROR_PRINT("Failed to send brake value over CAN\n");
       }

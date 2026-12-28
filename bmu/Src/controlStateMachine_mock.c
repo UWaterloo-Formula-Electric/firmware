@@ -23,6 +23,7 @@
 #include "testData.h"
 #include "filters.h"
 #include "sense.h"
+#include "mathUtils.h"
 #include "chargerControl.h"
 #include "userCan.h"
 #include "canHeartbeat.h"
@@ -59,8 +60,8 @@ static const CLI_Command_Definition_t debugUartOverCanCommandDefinition =
 BaseType_t getBrakePressure(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    COMMAND_OUTPUT("Brake %f %%, (adcVal: %lu)\n",
-                   ((float)brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]) / BRAKE_ADC_DIVIDER,
+    COMMAND_OUTPUT("Brake %f psi, (adcVal: %lu)\n",
+                   getBrakePressurePsi(),
                    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]);
 
     return pdFALSE;
@@ -158,15 +159,16 @@ BaseType_t setBrakePressure(char *writeBuffer, size_t writeBufferLength,
     const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
 
     sscanf(param, "%f", &brakePressure);
-    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE] = brakePressure * BRAKE_ADC_DIVIDER;
-    COMMAND_OUTPUT("Setting brake to %f %%, (adcVal: %lu)\n", brakePressure, brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]);
+    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE] =
+        map_range_float(brakePressure, BRAKE_PSI_MIN, BRAKE_PSI_MAX, BRAKE_ADC_MIN, BRAKE_ADC_MAX);
+    COMMAND_OUTPUT("Setting brake to %f psi, (adcVal: %lu)\n", brakePressure, brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]);
 
     return pdFALSE;
 }
 static const CLI_Command_Definition_t brakePressureCommandDefinition =
 {
     "brake",
-    "brake <val>:\r\n Set brake pressure to val \r\n",
+    "brake <val>:\r\n Set brake pressure to val (psi)\r\n",
     setBrakePressure,
     1 /* Number of parameters */
 };
@@ -631,8 +633,8 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
             break;
         }
         case 1:
-            COMMAND_OUTPUT("IL: BOTS %s, EBOX %s, BSPD %s, HVD %s, AMS %s\r\n",
-                           CAR_IL_OK_DOWN(getBOTS_Status()), OK_DOWN(getEbox_Il_Status()),
+            COMMAND_OUTPUT("IL: BOTS %s, ACC %s, BSPD %s, HVD %s, AMS %s\r\n",
+                           CAR_IL_OK_DOWN(getBOTS_Status()), OK_DOWN(getACC_Status()),
                            CAR_IL_OK_DOWN(getBSPD_Status()), OK_DOWN(getHVD_Status()), OK_DOWN(getAMS_Status()));
             break;
         case 2:

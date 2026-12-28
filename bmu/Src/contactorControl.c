@@ -132,7 +132,9 @@ void contCurrentSenseTask(void *pvParameters) {
     while (1) {
         getContactorCurrent(&posCurrent, &negCurrent);
 
-        // DEBUG_PRINT("Pos Neg cont current: %f %f\n", posCurrent, negCurrent);
+        posContCurrent = posCurrent;
+        negContCurrent = negCurrent;
+        sendCAN_BMU_contactorCurrent(); // Prints its own error if it fails
 
         watchdogTaskCheckIn(CONT_CURRENT_SENSE_TASK_ID);
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(CONTACTOR_SENSE_PERIOD));

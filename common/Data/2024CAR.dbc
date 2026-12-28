@@ -34,7 +34,7 @@ NS_ :
 BS_:
 
 BU_: IMD IVT VCU_BeagleBone DCU PDU BMU VCU_F7 WSBFL WSBFR WSBRL WSBRR ChargeCart INV
-VAL_TABLE_ BMU_Interlock_State 512 "FSM_STATE_FAILED" 256 "HW_CHECK_FAILED" 128 "TSMS_FAILED" 64 "CBRB_FAILED" 32 "IMD_FAILED" 16 "AMS_FAILED" 8 "HVD_FAILED" 4 "BSPD_FAILED" 2 "EBOX_FAILED" 1 "BOTS_FAILED" 0 "No Fault" ;
+VAL_TABLE_ BMU_Interlock_State 512 "FSM_STATE_FAILED" 256 "HW_CHECK_FAILED" 128 "TSMS_FAILED" 64 "CBRB_FAILED" 32 "IMD_FAILED" 16 "AMS_FAILED" 8 "HVD_FAILED" 4 "BSPD_FAILED" 2 "ACC_FAILED" 1 "BOTS_FAILED" 0 "No Fault" ;
 VAL_TABLE_ BMS_State 7 "Failure_Fatal" 6 "Charging" 5 "Discharge" 4 "Precharge" 3 "HV_Enable" 2 "HV_Disable" 1 "Wait_System_Up" 0 "Self_Check" ;
 VAL_TABLE_ Contactor 4 "CONTACTOR_FAULT_CLOSED" 3 "CONTACTOR_FAULT_OPEN" 2 "CONTACTOR_CLOSED" 1 "CONTACTOR_OPEN" 0 "INVALID" ;
 VAL_TABLE_ DCDC_State 3 "Error" 2 "On" 1 "Off" 0 "Invalid" ;
@@ -111,8 +111,8 @@ BO_ 2565800436 IMD_Response: 8 IMD
  SG_ IMD_Response_Index : 0|8@1+ (1,0) [0|255] "" BMU
 
 BO_ 2282360577 BMU_contactorCurrent: 2 BMU
- SG_ negContCurrent : 8|8@1+ (1,0) [0|0] "" Vector__XXX
- SG_ posContCurrent : 0|8@1+ (1,0) [0|0] "" Vector__XXX
+ SG_ negContCurrent : 8|8@1+ (0.01,0) [0|2.55] "A" Vector__XXX
+ SG_ posContCurrent : 0|8@1+ (0.01,0) [0|2.55] "A" Vector__XXX
 
 BO_ 1320 IVT_Result_Wh: 6 IVT
  SG_ IVT_Wh : 16|32@1- (1,0) [0|0] ""  BMU
@@ -329,7 +329,7 @@ BO_ 2281769985 BMU_AmsVBatt: 8 BMU
  SG_ AMS_PackVoltage : 0|16@1+ (0.01,0) [0|655.35] ""  VCU_BeagleBone
 
 BO_ 2282884097 BMU_FanPeriod: 8 BMU
- SG_ FanPeriod : 0|8@1- (1,0) [0|0] ""  VCU_BeagleBone
+ SG_ FanPeriod : 0|8@1- (1,0) [0|100] "%"  VCU_BeagleBone
 
 BO_ 2295660289 PrechargeState: 8 BMU
  SG_ PrechargeState : 0|8@1+ (1,0) [0|0] ""  VCU_BeagleBone,VCU_F7
@@ -405,7 +405,7 @@ BO_ 2214919937 BMU_Heartbeat: 1 BMU
  SG_ BMU_Heartbeat_dummydata : 0|1@1- (1,0) [0|0] ""  ChargeCart,VCU_F7,PDU,DCU
 
 BO_ 2282689025 BMU_BrakePressure: 4 BMU
- SG_ BrakePressureBMU : 0|32@1+ (0.1,0) [0|0] ""  VCU_BeagleBone
+ SG_ BrakePressureBMU : 0|32@1+ (0.1,0) [0|5000] "psi"  VCU_BeagleBone
 
 BO_ 2217082625 BMU_HV_Power_State: 1 BMU
  SG_ HV_Power_State : 0|1@1+ (1,0) [0|0] ""  ChargeCart,DCU,VCU_BeagleBone,VCU_F7,PDU
@@ -1339,7 +1339,7 @@ BA_ "GenMsgCycleTime" BO_ 2365562881 100;
 BA_ "GenMsgCycleTime" BO_ 2365566977 3;
 VAL_ 2147483648 StateContactorPositive 0 "INVALID" 1 "CONTACTOR_OPEN" 2 "CONTACTOR_CLOSED" 3 "CONTACTOR_FAULT_OPEN" 4 "CONTACTOR_FAULT_CLOSED" ;
 VAL_ 2147483648 StateContactorNegative 0 "INVALID" 1 "CONTACTOR_OPEN" 2 "CONTACTOR_CLOSED" 3 "CONTACTOR_FAULT_OPEN" 4 "CONTACTOR_FAULT_CLOSED" ;
-VAL_ 2297236481 BMU_checkFailed 512 "FSM_STATE_FAILED" 256 "HW_CHECK_FAILED" 128 "TSMS_FAILED" 64 "CBRB_FAILED" 32 "IMD_FAILED" 16 "AMS_FAILED" 8 "HVD_FAILED" 4 "BSPD_FAILED" 2 "EBOX_FAILED" 1 "BOTS_FAILED" 0 "No Fault" ;
+VAL_ 2297236481 BMU_checkFailed 512 "FSM_STATE_FAILED" 256 "HW_CHECK_FAILED" 128 "TSMS_FAILED" 64 "CBRB_FAILED" 32 "IMD_FAILED" 16 "AMS_FAILED" 8 "HVD_FAILED" 4 "BSPD_FAILED" 2 "ACC_FAILED" 1 "BOTS_FAILED" 0 "No Fault" ;
 VAL_ 2226717697 ChargeEN_State 0 "Off" 1 "On" ;
 VAL_ 2214987522 EM_State 0 "Off" 1 "On" ;
 VAL_ 2217082625 HV_Power_State 0 "Off" 1 "On" ;

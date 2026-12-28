@@ -44,9 +44,9 @@ bool getBOTS_Status() {
 }
 
 // IL B
-// EBOX connectors
-bool getEbox_Il_Status() {
-    return (HAL_GPIO_ReadPin(IL_EBOX_SENSE_GPIO_Port, IL_EBOX_SENSE_Pin) == GPIO_PIN_SET);
+// ACC interlock, out on BMU_TO_ACC_IL and back on ACC_TO_BMU_IL
+bool getACC_Status() {
+    return (HAL_GPIO_ReadPin(ACC_SENSE_GPIO_Port, ACC_SENSE_Pin) == GPIO_PIN_SET);
 }
 
 // IL C
@@ -93,7 +93,7 @@ bool getHwCheck_Status() {
 }
 
 // In faultMonitorBits_e order
-static const char *const IL_POINT_NAMES[] = {"BOTS", "EBOX", "BSPD", "HVD", "AMS", "IMD", "CBRB", "TSMS", "HW"};
+static const char *const IL_POINT_NAMES[] = {"BOTS", "ACC", "BSPD", "HVD", "AMS", "IMD", "CBRB", "TSMS", "HW"};
 #define NUM_IL_POINTS (sizeof(IL_POINT_NAMES) / sizeof(IL_POINT_NAMES[0]))
 // The fewest ms between two "IL pins" prints, so a chattering pin can't fill the print queue
 #define IL_PINS_PRINT_MIN_PERIOD_MS 500
@@ -102,7 +102,7 @@ static const char *const IL_POINT_NAMES[] = {"BOTS", "EBOX", "BSPD", "HVD", "AMS
 
 uint16_t getIlRawPins(void) {
     return IL_PIN_BIT(BOTS_SENSE_GPIO_Port, BOTS_SENSE_Pin, BOTS_FAILED_BIT)
-         | IL_PIN_BIT(IL_EBOX_SENSE_GPIO_Port, IL_EBOX_SENSE_Pin, EBOX_FAILED_BIT)
+         | IL_PIN_BIT(ACC_SENSE_GPIO_Port, ACC_SENSE_Pin, ACC_FAILED_BIT)
          | IL_PIN_BIT(BSPD_SENSE_GPIO_Port, BSPD_SENSE_Pin, BSPD_FAILED_BIT)
          | IL_PIN_BIT(HVD_SENSE_GPIO_Port, HVD_SENSE_Pin, HVD_FAILED_BIT)
          | IL_PIN_BIT(AMS_SENSE_GPIO_Port, AMS_SENSE_Pin, AMS_FAILED_BIT)
@@ -138,8 +138,8 @@ void faultMonitorSendStatusTask(void *pvParameters) {
         BMU_InterlockInitialized = isInitialized;
         sendCAN_BMU_Interlock_Loop_Status();
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(FAULT_MEASURE_TASK_PERIOD));
-        // DEBUG_PRINT("BOTS: %d, EBOX: %d, BSPD: %d, HVD: %d, AMS: %d, IMD: %d, CBRB: %d, TSMS: %d, HW_CHECK: %d\n",
-        //             getBOTS_Status(), getEbox_Il_Status(), getBSPD_Status(), getHVD_Status(),
+        // DEBUG_PRINT("BOTS: %d, ACC: %d, BSPD: %d, HVD: %d, AMS: %d, IMD: %d, CBRB: %d, TSMS: %d, HW_CHECK: %d\n",
+        //             getBOTS_Status(), getACC_Status(), getBSPD_Status(), getHVD_Status(),
         //             getAMS_Status(), getIMD_Status(), getCBRB_Status(), getTSMS_Status(),
         //             getHwCheck_Status());
         BMU_checkFailed = NO_FAULTS;
@@ -149,9 +149,9 @@ void faultMonitorSendStatusTask(void *pvParameters) {
             continue;
         }
 
-        if (getEbox_Il_Status() == false) {
-            // DEBUG_PRINT("FIM: EBOX\n");
-            BMU_checkFailed = EBOX_FAILED;
+        if (getACC_Status() == false) {
+            // DEBUG_PRINT("FIM: ACC\n");
+            BMU_checkFailed = ACC_FAILED;
             continue;
         }
 
@@ -214,7 +214,7 @@ void faultMonitorTask(void *pvParameters) {
     if (getBOTS_Status() == false) {
         DEBUG_PRINT("Fault Monitor: BOTS is down!\r\n");
         DEBUG_PRINT("Fault Monitor: -- help --\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL_A in 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is BOTS_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: Check BOTS is flipped towards pedal.\r\n");
     }
 
@@ -224,24 +224,24 @@ void faultMonitorTask(void *pvParameters) {
 
     DEBUG_PRINT("Fault Monitor: BOTS OK.\n");
 
-    if (getEbox_Il_Status() == false) {
-        DEBUG_PRINT("Fault Monitor: Ebox conectors are down!\r\n");
+    if (getACC_Status() == false) {
+        DEBUG_PRINT("Fault Monitor: ACC interlock is down!\r\n");
         DEBUG_PRINT("Fault Monitor: -- help --\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL_B in 2025 BMU schematic.\r\n");
-        DEBUG_PRINT("Fault Monitor: Check connectors are pushed all the way.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is ACC_SENSE in the 2027 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: Check the accumulator connectors are pushed all the way in.\r\n");
     }
 
-    while (getEbox_Il_Status() == false) {
+    while (getACC_Status() == false) {
         vTaskDelay(10);
     }
 
-    DEBUG_PRINT("Fault Monitor: EBOX connections OK.\n");
+    DEBUG_PRINT("Fault Monitor: ACC OK.\n");
 
     /* BSPD Status */
     if (getBSPD_Status() == false) {
         DEBUG_PRINT("Fault Monitor: BSPD is down!\r\n");
         DEBUG_PRINT("Fault Monitor: Waiting for BSPD OK.\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL_C in the 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is BSPD_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: -- help --\r\n");
         DEBUG_PRINT("Fault Monitor: Make sure reset buttons are pressed\r\n");
     }
@@ -257,7 +257,7 @@ void faultMonitorTask(void *pvParameters) {
     if (getHVD_Status() == false) {
         DEBUG_PRINT("Fault Monitor: HVD is down!\r\n");
         DEBUG_PRINT("Fault Monitor: Waiting for HVD OK.\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL D in the 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is HVD_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: -- help --\r\n");
         DEBUG_PRINT("Fault Monitor: Things to check:\r\n");
         DEBUG_PRINT("Fault Monitor:  * HVD is plugged in.\r\n");
@@ -275,7 +275,7 @@ void faultMonitorTask(void *pvParameters) {
 
     if (getAMS_Status() == false) {
         DEBUG_PRINT("Fault Monitor: AMS is down!\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL E in 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is AMS_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: -- help --\r\n");
         DEBUG_PRINT("Fault Monitor: Things to check:\r\n");
         DEBUG_PRINT("Fault Monitor: * AMS reset button was pressed\r\n");
@@ -290,7 +290,7 @@ void faultMonitorTask(void *pvParameters) {
 
     if (getIMD_Status() == false) {
         DEBUG_PRINT("Fault Monitor: IMD is down!\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL F in 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is IMD_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: -- help --\r\n");
         DEBUG_PRINT("Fault Monitor: IMD is returning a fault!.\r\n");
         DEBUG_PRINT("Fault Monitor: Things to check:\n");
@@ -309,7 +309,7 @@ void faultMonitorTask(void *pvParameters) {
     // even if CBRB is not pressed in
     if (getCBRB_Status() == false) {
         DEBUG_PRINT("Fault Monitor: CBRB is down!\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL G in 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is CBRB_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: Things to check:\n");
         DEBUG_PRINT("Fault Monitor: * CBRB is not pressed in\r\n");
         DEBUG_PRINT("Fault Monitor: * IMD reset button was pressed\r\n");
@@ -327,7 +327,7 @@ void faultMonitorTask(void *pvParameters) {
 
     if (getTSMS_Status() == false) {
         DEBUG_PRINT("Fault Monitor: TSMS is down!\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL H in 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is TSMS_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: Things to check:\n");
         DEBUG_PRINT("Fault Monitor: * TSMS is switched on\r\n");
     }
@@ -341,7 +341,7 @@ void faultMonitorTask(void *pvParameters) {
 
     if (getHwCheck_Status() == false) {
         DEBUG_PRINT("Fault Monitor: HW check is down!\r\n");
-        DEBUG_PRINT("Fault Monitor: This is IL I in 2025 BMU schematic.\r\n");
+        DEBUG_PRINT("Fault Monitor: This is TSMS_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: This is power going to contactors\r\n");
     }
 
@@ -406,10 +406,10 @@ void faultMonitorTask(void *pvParameters) {
             continue;
         }
 
-        if (getEbox_Il_Status() == false && sentEvent > EBOX_FAILED) {
-            ERROR_PRINT("Fault Monitor: EBOX connector disconnected!\n");
+        if (getACC_Status() == false && sentEvent > ACC_FAILED) {
+            ERROR_PRINT("Fault Monitor: ACC interlock opened!\n");
             fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = EBOX_FAILED;
+            sentEvent = ACC_FAILED;
             continue;
         }
 

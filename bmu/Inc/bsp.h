@@ -46,8 +46,6 @@
 #define TSSI_GREEN_EN_GPIO_Port         TSSIG_EN_GPIO_Port
 #define TSSI_RED_EN_Pin                 TSSIR_EN_Pin
 #define TSSI_RED_EN_GPIO_Port           TSSIR_EN_GPIO_Port
-#define IL_EBOX_SENSE_Pin               ACC_SENSE_Pin
-#define IL_EBOX_SENSE_GPIO_Port         ACC_SENSE_GPIO_Port
 #define COCKPIT_BRB_SENSE_Pin           CBRB_SENSE_Pin
 #define COCKPIT_BRB_SENSE_GPIO_Port     CBRB_SENSE_GPIO_Port
 /* No separate HW check input anymore. TSMS_SENSE taps ILPWR, the contactor coil power the HW check used to sense */
@@ -102,6 +100,7 @@
 /* Analog scaling */
 #define CONT_SENSE_VOLTS_PER_AMP 2.0f   // 10 mR shunt x INA180A4 (200 V/V), tops out at 1.65 A
 #define V_GLV_DIVIDER_RATIO 6.0f        // R159/R160 100k/20k, 12 V reads as 2.0 V
+#define BRAKE_SENSE_DIVIDER_RATIO 2.0f  // 220k/220k between the brake pressure sensor and BRK_MCU
 
 typedef enum taskId_e{
     FSM_TASK_ID = 1,                // 1

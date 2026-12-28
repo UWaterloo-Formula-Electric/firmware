@@ -38,7 +38,6 @@ void fanToggleForcedOnISR(void)
 
 uint32_t calculateFanPeriod()
 {
-  // PWM Output is inverted from what we generate from PROC
   // Full fan while charging
   if (fsmGetState(&fsmHandle) == STATE_Charging || fsmGetState(&fsmHandle) == STATE_Balancing) {
     /*DEBUG_PRINT("Charging fans\n");*/
@@ -77,7 +76,7 @@ HAL_StatusTypeDef setFan()
 
   __HAL_TIM_SET_COMPARE(&FAN_HANDLE, TIM_CHANNEL_1, duty);
   
-  FanPeriod = duty;
+  FanPeriod = duty * 100 / FAN_PERIOD_COUNT; // Percent, the CAN signal is only 8 bits
   sendCAN_BMU_FanPeriod();
   return HAL_OK;
 }
