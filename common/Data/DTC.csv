@@ -62,7 +62,7 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 61,PDU_Inverter_Run_Fault,PDU,4,"VCU_BEAGLEBONE",Fault,"Inverter has run faulted #data"
 62,MC_Temp_Reading_Lost,PDU,4,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,No longer reading motor temp
 63,VCU_F7_MC_DISABLE_ERROR,VCU_F7,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"MC disable request failed"
-64,VCU_SM_ERROR,VCU_F7,4,"PDU,VCU_BEAGLEBONE,BMU",code,"VCU State Machine: #data {0: ""event received while already fatal"", 1: ""BMU said HV on while already in HV, went fatal"", 2: ""HV pressed while fatal"", 3: ""EM pressed while HV is off"", 6: ""HV pressed during self check, went fatal""}"
+64,VCU_SM_ERROR,VCU_F7,4,"PDU,VCU_BEAGLEBONE,BMU",code,"VCU State Machine: #data {0: ""event received while already fatal"", 1: ""BMU said HV on while already in HV, went fatal"", 2: ""HV pressed while fatal"", 3: ""EM pressed while HV is off"", 6: ""HV pressed during self check, went fatal"", 7: ""motors failed to stop or PDU did not turn the inverter off in time, went fatal""}"
 65,VCU_NoTransition,VCU_F7,1,"PDU,VCU_BEAGLEBONE,BMU",NA,VCU: No state machine transition found
 66,PDU_Inverter_Overheat,PDU,4,VCU_BEAGLEBONE,NA,"INV: HotSpot > 45C, power derating in 30s"
 67,PDU_Inverter_Derating_Power,PDU,4,VCU_BEAGLEBONE,NA,"INV: HotSpot > 45C, power derating in 30s"

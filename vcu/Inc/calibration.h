@@ -25,6 +25,7 @@ bool isCalibrationValid(void);
 
 // These return NULL on success, otherwise the reason it failed (the limits in use are then unchanged)
 const char *calibrationSave(const Calibration_t *newCalibration);
+const char *calibrationErase(void);
 const char *calibrationCaptureReleased(void);
 const char *calibrationCapturePressed(void);
 

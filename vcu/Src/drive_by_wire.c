@@ -354,6 +354,8 @@ uint32_t EM_Fault(uint32_t event)
     if (fsmGetState(&VCUFsmHandle) == STATE_EM_Enable) {
         if (MotorStop() != HAL_OK) {
             ERROR_PRINT("Failed to stop motors\n");
+            sentFatalDTC = true;
+            sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_MOTOR_STOP_FAILED);
             newState = STATE_Failure_Fatal;
         }
 

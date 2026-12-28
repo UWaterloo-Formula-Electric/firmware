@@ -9,6 +9,8 @@
 #include "vcu_F7_can.h"
 #include "brakeAndThrottle.h"
 #include "calibration.h"
+#include "canReceive.h"
+#include "endurance_mode.h"
 #include "bsp.h"
 #include "motorController.h"
 #include "traction_control.h"
@@ -165,18 +167,88 @@ static const CLI_Command_Definition_t getADCInputsCommandDefinition =
     0 /* Number of parameters */
 };
 
-BaseType_t fakeHvToggle(char *writeBuffer, size_t writeBufferLength,
+BaseType_t fakeButton(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-	fsmSendEvent(&VCUFsmHandle, EV_BTN_HV_Toggle, portMAX_DELAY);
-	return pdFALSE;
+    static const struct {
+        const char *name;
+        VCU_Events_t event;
+    } buttons[] = {
+        { "hv", EV_BTN_HV_Toggle },
+        { "em", EV_BTN_EM_Toggle },
+        { "tc", EV_BTN_TC_Toggle },
+        { "endurance", EV_BTN_Endurance_Mode_Toggle },
+        { "regen", EV_BTN_Regen_Toggle },
+        { "cooling", EV_BTN_Cooling_Toggle },
+    };
+
+    BaseType_t paramLen;
+    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+
+    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) {
+        if (strlen(buttons[i].name) == (size_t)paramLen && STR_EQ(param, buttons[i].name, paramLen)) {
+            fsmSendEvent(&VCUFsmHandle, buttons[i].event, portMAX_DELAY);
+            COMMAND_OUTPUT("Sent %s button press\n", buttons[i].name);
+            return pdFALSE;
+        }
+    }
+
+    COMMAND_OUTPUT("Usage: btn <hv|em|tc|endurance|regen|cooling>\n");
+    return pdFALSE;
 }
-static const CLI_Command_Definition_t fakeHvToggleCommandDefinition =
+static const CLI_Command_Definition_t fakeButtonCommandDefinition =
 {
-	"hv",
-	"hv \r\n fake press of HV Toggle\r\n",
-	fakeHvToggle,
-	0 /*Number of parameters*/
+    "btn",
+    "btn <hv|em|tc|endurance|regen|cooling>:\r\n Fake a dash button press\r\n",
+    fakeButton,
+    1 /* Number of parameters */
+};
+
+// Prints one line per call, returning pdTRUE while there are more
+BaseType_t vcuStatus(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    static uint8_t line = 0;
+
+    if (line == 0) {
+        uint32_t state = fsmGetState(&VCUFsmHandle);
+        COMMAND_OUTPUT("State: %s | regen %s, TC %s, endurance %s | calibration %s\n",
+                       state < STATE_ANY ? VCU_States_String[state] : "unknown",
+                       isRegenEnabled() ? "ON" : "off",
+                       is_TC_enabled() ? "ON" : "off",
+                       is_endurance_mode_enabled() ? "ON" : "off",
+                       isCalibrationValid() ? "OK" : "INVALID");
+    } else if (line == 1) {
+        uint32_t ageMs;
+        if (getInverterMsgAgeMs(&ageMs)) {
+            COMMAND_OUTPUT("Inverter: %s (last msg %lu ms ago), lockout %s\n",
+                           isInverterResponding() ? "responding" : "NOT RESPONDING", ageMs,
+                           isLockoutDisabled() ? "released" : "on");
+        } else {
+            COMMAND_OUTPUT("Inverter: no message since boot\n");
+        }
+    } else {
+        const char *holdReason = getTorqueHoldReason();
+        if (fsmGetState(&VCUFsmHandle) != STATE_EM_Enable) {
+            COMMAND_OUTPUT("Torque: off, not in EM\n");
+        } else if (holdReason != NULL) {
+            COMMAND_OUTPUT("Torque: held at 0 (%s)\n", holdReason);
+        } else {
+            COMMAND_OUTPUT("Torque: allowed\n");
+        }
+        line = 0;
+        return pdFALSE;
+    }
+
+    line++;
+    return pdTRUE;
+}
+static const CLI_Command_Definition_t vcuStatusCommandDefinition =
+{
+    "vcuStatus",
+    "vcuStatus:\r\n Show state, modes, calibration, inverter link and torque hold\r\n",
+    vcuStatus,
+    0 /* Number of parameters */
 };
 
 BaseType_t fakeEM_Toggle(char *writeBuffer, size_t writeBufferLength,
@@ -204,27 +276,28 @@ BaseType_t fakeHVStateChange(char *writeBuffer, size_t writeBufferLength,
         newHVState = true;
     } else if (STR_EQ(param, "disable", paramLen)) {
         newHVState = false;
-        fsmSendEventISR(&VCUFsmHandle, EV_Hv_Disable);
     } else {
         COMMAND_OUTPUT("Unknown parameter\n");
         return pdFALSE;
     }
-    if (HV_Power_State == HV_Power_State_On && !newHVState) {
-        fsmSendEventISR(&VCUFsmHandle, EV_Hv_Disable);
+
+    // The FSM goes fatal if it is told HV is on twice
+    if (newHVState == (HV_Power_State == HV_Power_State_On)) {
+        COMMAND_OUTPUT("HV state is already %s\n", newHVState ? "enabled" : "disabled");
+        return pdFALSE;
     }
 
-    if (newHVState) {
-        HV_Power_State = HV_Power_State_On;
-    } else{
-        HV_Power_State = HV_Power_State_Off;
-    }
+    // Same as CAN_Msg_BMU_HV_Power_State_Callback: set the state, then tell the FSM
+    HV_Power_State = newHVState ? HV_Power_State_On : HV_Power_State_Off;
+    fsmSendEvent(&VCUFsmHandle, newHVState ? EV_CAN_Receive_HV : EV_Hv_Disable, portMAX_DELAY);
+    COMMAND_OUTPUT("HV state set to %s\n", newHVState ? "enabled" : "disabled");
 
     return pdFALSE;
 }
 static const CLI_Command_Definition_t hvStateCommandDefinition =
 {
-    "hv",
-    "hv <enable|disable>:\r\n Send hv state change event, and set hv state\r\n",
+    "hvState",
+    "hvState <enable|disable>:\r\n Fake the BMU saying HV is on|off\r\n",
     fakeHVStateChange,
     1 /* Number of parameters */
 };
@@ -488,6 +561,26 @@ static const CLI_Command_Definition_t calSetCommandDefinition =
     4 /* Number of parameters */
 };
 
+BaseType_t calErase(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    const char *error = calibrationErase();
+    if (error != NULL) {
+        COMMAND_OUTPUT("Failed: %s\n", error);
+    } else {
+        COMMAND_OUTPUT("Throttle calibration erased, EM is blocked until calThrottle or calSet is run\n");
+    }
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calEraseCommandDefinition =
+{
+    "calErase",
+    "calErase:\r\n Erase the saved throttle calibration, EM off\r\n",
+    calErase,
+    0 /* Number of parameters */
+};
+
 HAL_StatusTypeDef stateMachineMockInit()
 {
     if (FreeRTOS_CLIRegisterCommand(&calShowCommandDefinition) != pdPASS) {
@@ -499,7 +592,13 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&calSetCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
-    if (FreeRTOS_CLIRegisterCommand(&fakeHvToggleCommandDefinition) != pdPASS) {
+    if (FreeRTOS_CLIRegisterCommand(&calEraseCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&fakeButtonCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&vcuStatusCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&emToggleCommandDefinition) != pdPASS) {

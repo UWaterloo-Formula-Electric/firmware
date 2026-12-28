@@ -684,6 +684,18 @@ static bool updateInverterQuiet(void)
     return inverterQuiet;
 }
 
+// @ret Why torque is being held at 0 in EM Enable, or NULL if it isn't
+const char *getTorqueHoldReason(void)
+{
+    if (invCommandFaultLatched) {
+        return "throttle or torque request fault";
+    }
+    if (inverterQuiet) {
+        return "inverter stopped responding, release throttle";
+    }
+    return NULL;
+}
+
 // Called while the VCU is out of EM Enable, so the next EM Enable starts with no faults latched
 static void clearEmEnableFaults(void)
 {

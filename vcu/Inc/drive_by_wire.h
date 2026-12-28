@@ -28,7 +28,7 @@ typedef enum VCU_States_t {
 char VCU_States_String[][20]={
     "Self Check", 
     "HV Disable",
-    "HV Enable" 
+    "HV Enable",
     "Em Enable", 
     "Failure Fatal"
 };
@@ -73,6 +73,7 @@ typedef enum VCU_SM_Error_t {
     SM_ERROR_HV_ON_TWICE = 1,
     SM_ERROR_EM_PRESSED_HV_OFF = 3,
     SM_ERROR_HV_PRESSED_SELF_CHECK = 6,
+    SM_ERROR_MOTOR_STOP_FAILED = 7,
 } VCU_SM_Error_t;
 
 // VCU_F7_EV_FATAL (code 58). Old firmware always sent 0

@@ -67,6 +67,15 @@ bool isInverterResponding(void)
     return (xTaskGetTickCount() - lastMsg) <= pdMS_TO_TICKS(INVERTER_MSG_TIMEOUT_MS);
 }
 
+// How long ago the last MC_Internal_States arrived
+// @ret False if none has arrived since boot
+bool getInverterMsgAgeMs(uint32_t *ageOut)
+{
+    TickType_t lastMsg = lastInverterMsgTick;
+    *ageOut = (xTaskGetTickCount() - lastMsg) * portTICK_PERIOD_MS;
+    return lastMsg != 0;
+}
+
 uint8_t getInverterVSMState()
 {
     return inverterVSMState;

@@ -69,6 +69,11 @@ void toggle_TC(void)
 	tc_on = !tc_on;
 }
 
+bool is_TC_enabled(void)
+{
+	return tc_on;
+}
+
 static void publish_can_data(WheelSpeeds_t* wheel_data, TCData_S* tc_data)
 {	
 	if(NULL == wheel_data || NULL == tc_data)

@@ -168,6 +168,7 @@ float getBrakePotentiometerPercent();
 
 extern uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS];
 bool isAdcDataFresh(void);
+const char *getTorqueHoldReason(void);
 
 float getThrottleAFiltered();
 float getThrottleBFiltered();

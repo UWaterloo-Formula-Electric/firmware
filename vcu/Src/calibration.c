@@ -155,6 +155,35 @@ const char *calibrationSave(const Calibration_t *newCalibration)
     return error;
 }
 
+// Clears the saved calibration, like a board that was never calibrated. EM is refused straight away, not only after a
+// reboot. The limits in use stay as they are, for display and logging
+const char *calibrationErase(void)
+{
+    if (!THROTTLE_CALIBRATION_USE_EEPROM) {
+        return "EEPROM calibration is compiled out";
+    }
+
+    taskENTER_CRITICAL();
+    bool emEnabled = isEmEnabled();
+    if (!emEnabled) {
+        calibrationValid = false;
+    }
+    taskEXIT_CRITICAL();
+    if (emEnabled) {
+        return "EM is enabled";
+    }
+
+    // Only this record, not EEPROM_Erase, so anything else stored later is kept
+    const StoredCalibration_t blank = { 0 };
+    StoredCalibration_t readBack;
+    if (EEPROM_Write(CALIBRATION_EEPROM_ADDRESS, (const uint8_t *)&blank, sizeof(blank)) != HAL_OK
+        || EEPROM_Read(CALIBRATION_EEPROM_ADDRESS, (uint8_t *)&readBack, sizeof(readBack)) != HAL_OK
+        || memcmp(&blank, &readBack, sizeof(blank)) != 0) {
+        return "EEPROM write failed, saved copy may still be there";
+    }
+    return NULL;
+}
+
 // Averages both pots over CAPTURE_SAMPLES. Blocks the calling task for ~0.5 s
 static const char *capturePedal(PedalCapture_t *capture)
 {
