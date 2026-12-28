@@ -40,18 +40,12 @@ FSM_Handle_Struct VCUFsmHandle;
 uint32_t runSelfTests(uint32_t event);
 uint32_t EM_Enable(uint32_t event);
 uint32_t EM_Fault(uint32_t event);
-uint32_t EM_Update_Throttle(uint32_t event);
 static uint32_t DefaultTransition(uint32_t event);
 
-void throttleTimerCallback(TimerHandle_t timer);
 HAL_StatusTypeDef MotorStart();
 HAL_StatusTypeDef MotorStop();
 
-extern osThreadId throttlePollingHandle;
-
-/* From the DCU */
 #define BUZZER_LENGTH_MS 2000
-#define DEBOUNCE_WAIT_MS 50
 #define EM_BUTTON_RATE_LIMIT_MS 1000  // prevents multiple button presses within this duration
 
 
@@ -60,14 +54,12 @@ static uint32_t sendHvToggle(uint32_t event);
 static uint32_t sendHvOffAfterFault(uint32_t event);
 static uint32_t sendEmToggle(uint32_t event);
 static uint32_t processHvState(uint32_t event);
-// static uint32_t processEmState(uint32_t event);
 static uint32_t fatalTransition(uint32_t event);
 static uint32_t toggleTC(uint32_t event);
 static uint32_t toggleEnduranceMode(uint32_t event);
 static uint32_t toggleRegenMode(uint32_t event);
 static uint32_t toggleCooling(uint32_t event);
 static uint32_t ignoreButton(uint32_t event);
-// static void debounceTimerCallback(TimerHandle_t timer);
 static void buzzerTimerCallback(TimerHandle_t timer);
 static int sendHVToggleMsg(void);
 static int sendEMToggleMsg(void);
@@ -76,13 +68,10 @@ static int sendTCToggleMsg(void);
 static int sendCoolingToggleMsg(void);
 
 static TimerHandle_t buzzerSoundTimer;
-// static TimerHandle_t debounceTimer;
 static bool TC_on = false;
 static bool endurance_on = false;
 static bool sentFatalDTC = false;
 static bool buzzerTimerStarted = false;
-// static bool alreadyDebouncing = false;
-// static uint16_t debouncingPin = 0;
 static bool isPendingHvResponse = false;
 
 // TODO: clean up this state machine
@@ -154,18 +143,6 @@ HAL_StatusTypeDef driveByWireInit()
         ERROR_PRINT("Failed to create buzzer timer!\n");
         Error_Handler();
     }
-
-    // debounceTimer = xTimerCreate("DebounceTimer",
-    //                              pdMS_TO_TICKS(DEBOUNCE_WAIT_MS),
-    //                              pdFALSE /* Auto Reload */,
-    //                              0,
-    //                              debounceTimerCallback);
-
-    // if (debounceTimer == NULL) 
-    // {
-    //     ERROR_PRINT("Failed to create debounce timer!\n");
-    //     Error_Handler();
-    // }
 
     if (registerTaskToWatch(DRIVE_BY_WIRE_TASK_ID, pdMS_TO_TICKS(DRIVE_BY_WIRE_WATCHDOG_TIMEOUT_MS),
                             true, &VCUFsmHandle) != HAL_OK)
@@ -500,7 +477,7 @@ HAL_StatusTypeDef MotorStop()
     return HAL_OK;
 }
 
-/*********************  DCU's functions **********************/
+/*********************  Dash button and HV state handling **********************/
 static uint32_t sendHvToggle(uint32_t event)
 {
     const VCU_States_t current_state = fsmGetState(&VCUFsmHandle);

@@ -7,14 +7,11 @@
 
 #define ADC_RESOLUTION_BITS 12
 #define ADC_MAX_COUNT 4095
-#define ADC_MIN_VALUE 0.0f
 #define ADC_MAX_VALUE ((float)ADC_MAX_COUNT)
 #define ADC_12_BIT_2_12_BIT(x) ((x) >> (ADC_RESOLUTION_BITS - ADC_RESOLUTION_BITS))
 
 #define PERCENT_MIN 0.0f
 #define PERCENT_MAX 100.0f
-#define PERCENT_MIN_INT 0
-#define PERCENT_MAX_INT 100
 #define TPS_SENSOR_COUNT 2.0f
 #define BRAKE_SENSOR_COUNT 2.0f
 #define THROTTLE_FAILURE_DTC_DETAIL 0
@@ -31,7 +28,6 @@
 #define BRAKE_PRESSURE_SENSOR_MAX_PSI 5000.0f
 #define BRAKE_PRESSURE_ADC_REF_V 2.5f  // 2027 VCU: REF3425 on VREF+
 #define BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE 2.0f  // 2027 VCU: 100k/100k divider
-#define MOCK_BRAKE_PRESSURE_PERCENT 95
 #define BRAKE_POSITION_PRESSURE_TOLERANCE_PERCENT 10.0f
 
 #define BRAKE_PERCENT_USE_PRESSURE 1
@@ -114,7 +110,6 @@
 #define FSM_EVENT_RETRY_MS 100
 
 #define INV_COMMAND_TASK_ID 4
-#define INV_COMMAND_FLAG_BIT (0)
 #define VCU_DATA_PUBLISH_TIME_MS 10
 #define INV_COMMAND_TASK_PERIOD_MS 4
 #define VCU_DATA_STARTUP_DELAY_MS 500
@@ -140,21 +135,6 @@ typedef enum ADC_Indices_t {
     GLV_VOLTAGE_INDEX,      // Rank 11, ADC_V_GLV (PB1)
     NUM_ADC_CHANNELS
 } ADC_Indices_t;
-
-#define TPS_MULTPLIER PERCENT_MAX_INT
-#define TPS_DIVISOR ADC_MAX_COUNT
-#define TPS_MAX ADC_MAX_COUNT
-
-#define BRAKE_POSITION_DIVIDER ADC_MAX_COUNT
-#define BRAKE_POSITION_MULTIPLIER PERCENT_MAX_INT
-
-#define BRAKE_PRESSURE_DIVIDER ADC_MAX_COUNT
-#define BRAKE_PRESSURE_MULTIPLIER PERCENT_MAX_INT
-
-#define STEERING_DIVIDER ADC_MAX_COUNT
-#define STEERING_MULTIPLIER PERCENT_MAX_INT
-#define STEERING_CENTRE_OFFSET_PERCENT 50
-
 
 bool isRegenEnabled();
 void toggleRegen();
@@ -182,10 +162,6 @@ bool isAdcDataFresh(void);
 float getThrottleAFiltered();
 float getThrottleBFiltered();
 
-// For testing
-uint16_t calculate_throttle_adc_from_percent1(uint16_t percent);
-uint16_t calculate_throttle_adc_from_percent2(uint16_t percent);
-uint16_t calculate_brake_pressure_adc_from_psi(float psi);
 float calculate_throttle_percent1(uint16_t tps_value);
 float calculate_throttle_percent2(uint16_t tps_value);
 ThrottleStatus_t getNewThrottle(float *throttleOut);

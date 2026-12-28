@@ -15,7 +15,6 @@
 #include "vcu_F7_can.h"
 #include "debug.h"
 #include "task.h"
-#include "string.h"
 #include "inttypes.h"
 #include "drive_by_wire.h"
 #include "vcu_F7_dtc.h"
@@ -33,23 +32,15 @@ MotorControllerSettings mcSettings = {0};
 
 HAL_StatusTypeDef initMotorControllerSettings()
 {
-    mcSettings.InverterMode = 0;
     mcSettings.DriveTorqueLimit = MAX_TORQUE_DEMAND_DEFAULT_NM; 
     mcSettings.MaxTorqueDemand = MAX_MOTOR_TORQUE_NM;
     mcSettings.BrakeRegenTorqueDemand = MAX_REGEN_TORQUE_DEMAND_DEFAULT_NM;
     mcSettings.MaxRegenTorqueDemand = MAX_REGEN_TORQUE_NM;
-    mcSettings.DirectionCommand = INVERTER_DIRECTION_FORWARD;
 
     // TODO - legacy settings - do we still need?
     mcSettings.ForwardSpeedLimit = SPEED_LIMIT_DEFAULT;
     mcSettings.DischargeCurrentLimit = DISCHARGE_CURRENT_LIMIT_DEFAULT;
     mcSettings.ChargeCurrentLimit = CHARGE_CURRENT_LIMIT_DEFAULT;
-    return HAL_OK;
-}
-
-HAL_StatusTypeDef setMotorControllerSettings(MotorControllerSettings settings)
-{
-    memcpy(&mcSettings, &settings, sizeof(MotorControllerSettings));
     return HAL_OK;
 }
 
@@ -62,12 +53,6 @@ HAL_StatusTypeDef setForwardSpeedLimit(float limit)
 HAL_StatusTypeDef setTorqueLimit(float limit)
 {
     mcSettings.DriveTorqueLimit = limit;
-    return HAL_OK;
-}
-
-HAL_StatusTypeDef setRegenTorqueLimit(float limit)
-{
-    mcSettings.MaxRegenTorqueDemand = limit;
     return HAL_OK;
 }
 

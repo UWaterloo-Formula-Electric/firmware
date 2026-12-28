@@ -18,15 +18,10 @@
 #include "vcu_F7_dtc.h"
 #include "drive_by_wire.h"
 #include "state_machine.h"
-#include "drive_by_wire.h"
 #include "canReceive.h"
 #include "wheelConstants.h"
 #include "mathUtils.h"
 #include "calibration.h"
-
-#if IS_BOARD_NUCLEO_F7
-#define MOCK_ADC_READINGS
-#endif
 
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
@@ -38,10 +33,8 @@ bool appsBrakePedalPlausibilityCheckFail(float throttle);
 uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS] = {0};
 static float throttlePercentReading = 0.0f;
 
-#ifndef MOCK_ADC_READINGS
 // When the last full ADC scan landed in brakeThrottleSteeringADCVals, see isAdcDataFresh
 static volatile TickType_t lastAdcScanTick = 0;
-#endif
 
 // Throttle pots currently disagree, and when that started
 static bool tpsImplausible = false;
@@ -110,7 +103,6 @@ static void resetFsmEventOnce(OneShotFsmEvent_t *req)
     req->lastTryTick = 0;
 }
 
-#ifndef MOCK_ADC_READINGS
 // Called from the DMA interrupt each time all NUM_ADC_CHANNELS readings have been written
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
@@ -118,7 +110,6 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
         lastAdcScanTick = xTaskGetTickCountFromISR();
     }
 }
-#endif
 
 /*
  * If the ADC or its DMA stops (e.g. an overrun), the last pedal readings stay in memory and still look valid.
@@ -126,19 +117,13 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
  */
 bool isAdcDataFresh(void)
 {
-#ifndef MOCK_ADC_READINGS
     // Read before the current tick: a scan landing in between would otherwise make the age wrap to a huge number
     TickType_t lastScan = lastAdcScanTick;
     return (xTaskGetTickCount() - lastScan) <= pdMS_TO_TICKS(ADC_STALE_TIMEOUT_MS);
-#else
-    return true;
-#endif
 }
 
 HAL_StatusTypeDef startADCConversions()
 {
-#ifndef MOCK_ADC_READINGS
-    /*DEBUG_PRINT("Starting adc readings for %d channels\n", NUM_ADC_CHANNELS);*/
     // If these differ, the circular DMA wraps mid-scan and readings land in the wrong slots
     if (ADC_HANDLE.Init.NbrOfConversion != NUM_ADC_CHANNELS)
     {
@@ -160,18 +145,6 @@ HAL_StatusTypeDef startADCConversions()
       Error_Handler();
       return HAL_ERROR;
     }
-#else
-    for (int i=0; i < NUM_ADC_CHANNELS; i++) {
-        if (i == BRAKE_PRES_INDEX) {
-            brakeThrottleSteeringADCVals[i] = MOCK_BRAKE_PRESSURE_PERCENT * BRAKE_PRESSURE_DIVIDER / BRAKE_PRESSURE_MULTIPLIER;
-        } else {
-            brakeThrottleSteeringADCVals[i] = 0;
-        }
-
-        brakeThrottleSteeringADCVals[THROTTLE_A_INDEX] = calculate_throttle_adc_from_percent1(PERCENT_MIN_INT);
-        brakeThrottleSteeringADCVals[THROTTLE_B_INDEX] = calculate_throttle_adc_from_percent2(PERCENT_MIN_INT);
-    }
-#endif
 
     return HAL_OK;
 }
@@ -285,27 +258,6 @@ static bool are_throttles_in_range(float thA, float thB)
     return true;
 }
 
-// These are for testing
-uint16_t calculate_throttle_adc_from_percent1(uint16_t percent)
-{
-  // Throttle A is inverted, 0% is throttleAHigh
-  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, calibration.throttleAHigh, calibration.throttleALow);
-}
-uint16_t calculate_throttle_adc_from_percent2(uint16_t percent)
-{
-  return map_range(percent, PERCENT_MIN_INT, PERCENT_MAX_INT, calibration.throttleBLow, calibration.throttleBHigh);
-}
-uint16_t calculate_brake_pressure_adc_from_psi(float psi)
-{
-    float sensor_v = map_range_float(psi,
-                                     BRAKE_PRESSURE_SENSOR_MIN_PSI,
-                                     BRAKE_PRESSURE_SENSOR_MAX_PSI,
-                                     BRAKE_PRESSURE_SENSOR_MIN_V,
-                                     BRAKE_PRESSURE_SENSOR_MAX_V);
-    float pin_v = sensor_v / BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE;
-    return (uint16_t)((pin_v / BRAKE_PRESSURE_ADC_REF_V) * ADC_MAX_VALUE);
-}
-
 bool is_tps_within_tolerance(float throttle1_percent, float throttle2_percent)
 {
     if (throttle1_percent == throttle2_percent
@@ -349,7 +301,6 @@ static bool getThrottlePercents(float *throttle1_percent, float *throttle2_perce
     ThrottleAReading = thA;
     ThrottleBReading = thB;
     BrakeReading = brake;
-    // DEBUG_PRINT("ThA: %u, ThB: %u, Brake: %u\n", (uint16_t)ThrottleAReading >> 3, (uint16_t)ThrottleBReading >> 3, (uint16_t)BrakeReading >> 3);
     sendCAN_VCU_ADCReadings();
 
     if (!isAdcDataFresh()) {
@@ -390,7 +341,6 @@ bool getThrottlePositionPercent(float *throttleOut)
         ERROR_PRINT("implausible pedal! difference: %f %%\r\n", throttle1_percent - throttle2_percent);
         return false;
     } else {
-        /*DEBUG_PRINT("t1 %ld, t2 %ld\n", throttle1_percent, throttle2_percent);*/
         throttle = (throttle1_percent + throttle2_percent) / TPS_SENSOR_COUNT;
     }
 
@@ -488,8 +438,6 @@ ThrottleStatus_t getNewThrottle(float *throttleOut)
 /* Public Functions */
 bool isBrakePressed()
 {
-    /*DEBUG_PRINT("Brake %f\n", getBrakePositionPercent());*/
-
     if (getBrakePositionPercent() > MIN_BRAKE_PRESSED_VAL_PERCENT) {
         return true;
     } else {
@@ -508,7 +456,6 @@ bool appsBrakePedalPlausibilityCheckFail(float throttle)
             BrakeWhileThrottle = 0;
             sendDTC_WARNING_BrakeWhileThrottleError_Enabled();
         } else {
-            // DEBUG_PRINT("Throttle disabled, brake was pressed and throttle still not zero\n");
             return true;
         }
     } else if (getBrakePressurePercent() >= APPS_BRAKE_PLAUSIBILITY_THRESHOLD && throttle > TPS_MAX_WHILE_BRAKE_PRESSED_PERCENT) {
@@ -648,7 +595,6 @@ bool isRegenEnabled() {
 
 void disableRegen() {
     regenEnabled = false;
-    // DEBUG_PRINT("Regen disabled\n");
     REGEN_LED_OFF;
 }
 
@@ -667,7 +613,6 @@ static void updateThrottleReadingsForLogging(void)
     ThrottleAReading = thA;
     ThrottleBReading = thB;
     BrakeReading = brake;
-    // DEBUG_PRINT("ThA: %u, ThB: %u, Brake: %u\n", (uint16_t)ThrottleAReading >> 3, (uint16_t)ThrottleBReading >> 3, (uint16_t)BrakeReading >> 3);
     sendCAN_VCU_ADCReadings();
 
     float throttleA = calculate_throttle_percent1(thA);
@@ -738,7 +683,6 @@ void canPublishTask(void *pvParameters)
         FrontBrakePressure = getBrakePressure();
         SteeringAngle = getSteeringAngle();
         BrakePercent = getBrakePositionPercent();
-        // DEBUG_PRINT("Pres: %d\n",(int) brakePressure);
 
         if (sendCAN_VCU_Data() != HAL_OK) {
             ERROR_PRINT("Failed to send vcu can data\n");
@@ -805,7 +749,6 @@ void InvCommandTask(void)
                     requestTorque = mapThrottleToTorque(throttlePercentReading);
                     commandMode = MOTORING;
                 }
-                // DEBUG_PRINT("A: %.2f, B: %.2f, T: %.1f, M: %d\n", throttlePercentReading, brakePercent, requestTorque, commandMode);
                 if (requestTorqueFromMC(requestTorque, commandMode) != HAL_OK) {
                     latchInvCommandFault("Failed to request torque from MC");
                 }

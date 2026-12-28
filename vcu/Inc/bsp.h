@@ -106,12 +106,6 @@
 #define AMS_FAIL_LED_ON HAL_GPIO_WritePin(AMS_FAULT_LED_GPIO_Port, AMS_FAULT_LED_Pin, GPIO_PIN_SET);
 #define AMS_FAIL_LED_OFF HAL_GPIO_WritePin(AMS_FAULT_LED_GPIO_Port, AMS_FAULT_LED_Pin, GPIO_PIN_RESET);
 
-/* MC / motor fault LEDs do not exist on the 2027 board (old PD10/PD11). No-op until the callers are removed. */
-#define MC_FAIL_LED_ON
-#define MC_FAIL_LED_OFF
-#define MOT_FAIL_LED_ON
-#define MOT_FAIL_LED_OFF
-
 /* ---------------------------------------------------------------- Buzzer (Q17/Q18 drive BUZ1 & BUZ2 together) */
 #define BUZZER_ENABLE   HAL_GPIO_WritePin(BUZZER_EN_GPIO_Port, BUZZER_EN_Pin, GPIO_PIN_SET)
 #define BUZZER_DISABLE  HAL_GPIO_WritePin(BUZZER_EN_GPIO_Port, BUZZER_EN_Pin, GPIO_PIN_RESET)
@@ -138,34 +132,10 @@
 /* PI_PGOOD_MCU: pulled up to the Pi's 3V3, high = Pi 3V3 rail up */
 #define READ_PI_PGOOD       (HAL_GPIO_ReadPin(PI_PGOOD_MCU_GPIO_Port, PI_PGOOD_MCU_Pin))
 
-/* ---------------------------------------------------------------- EEPROM */
-/* AT24C16C: 7-bit base address 0x50, block (256 B) select in the low 3 address bits */
-#define EEPROM_I2C_ADDR_BASE 0x50
-
 /* J5 expansion header EXP_* pins (PA11 PA12 PA15 PB5 PB6 PB7 PB13 PB14 PB15 PC12 PD6 PD7 PE10) are left unconfigured. */
-
-/* Below is for Nucleo!! */
-#elif IS_BOARD_NUCLEO_F7
-#include "stm32f7xx_hal.h"
-
-
-#define STATS_TIM_HANDLE htim3
-#define DEBUG_UART_HANDLE huart3
-#define ADC_HANDLE hadc1
-#define CAN_HANDLE hcan1
-#define IWDG_HANDLE hiwdg
-#define DEBUG_LED_PIN LD2_Pin
-#define DEBUG_LED_PORT LD2_GPIO_Port
-#define ERROR_LED_PIN LD3_Pin
-#define ERROR_LED_PORT LD3_GPIO_Port
-
-
 
 #else
 
-#define STR_HELPER(x) #x
-#define STR(x) STR_HELPER(x)
-#pragma message "BOARD_TYPE_NUCLEO_F7: " #BOARD_TYPE_NUCLEO_F7
 #error Compiling for unknown board type
 
 #endif

@@ -11,7 +11,6 @@
   *****************************************************************************
   */
 #include "bsp.h"
-// #include "mainTaskEntry.h"
 #include "canReceive.h"
 
 #include "FreeRTOS.h"

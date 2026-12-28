@@ -26,7 +26,6 @@
 
 #include "endurance_mode.h"
 #include "traction_control.h"
-#include "motorController.h"
 
 /*
  * External Board Statuses:
@@ -36,7 +35,6 @@
 volatile bool motorControllersStatus = false;
 volatile bool inverterLockoutDisabled = false;
 volatile uint8_t inverterVSMState;
-volatile uint8_t inverterInternalState;
 
 /*
  * Functions to get external board status
@@ -44,11 +42,6 @@ volatile uint8_t inverterInternalState;
 bool getHvEnableState()
 {
     return HV_Power_State == HV_Power_State_On;
-}
-
-bool getMotorControllersStatus()
-{
-    return motorControllersStatus;
 }
 
 bool isLockoutDisabled()
@@ -68,27 +61,6 @@ uint8_t getInverterVSMState()
 
 extern osThreadId driveByWireHandle;
 
-
-// TODO: remove. This is happening locally now
-// void CAN_Msg_VCU_buttonEvents_Callback()
-// {
-//     DEBUG_PRINT_ISR("Received button event\n");
-//     if (ButtonEMEnabled) {
-//         fsmSendEventISR(&VCUFsmHandle, EV_EM_Toggle);
-//     }
-//     else if(ButtonEnduranceToggleEnabled) 
-//     {
-// 		toggle_endurance_mode();
-// 	}
-// 	else if(ButtonEnduranceLapEnabled)
-// 	{
-// 		trigger_lap();
-// 	}
-// 	else if(ButtonTCEnabled)
-// 	{
-// 		toggle_TC();
-// 	}
-// }
 
 void CAN_Msg_PDU_ChannelStatus_Callback()
 {
@@ -156,10 +128,6 @@ void CAN_Msg_BMU_DTC_Callback(int DTC_CODE, int DTC_Severity, int DTC_Data) {
             IMD_FAIL_LED_ON
             break;
         case FATAL_AMS_Failure: // Only turn on when tssi goes red
-        // case CRITICAL_CELL_VOLTAGE_LOW: // All 4 cases fall through
-        // case CRITICAL_CELL_VOLTAGE_HIGH:
-        // case CRITICAL_CELL_TEMP_HIGH:
-        // case ERROR_CELL_TEMP_LOW:
             ERROR_PRINT_ISR("Got AMS failure\n");
             AMS_FAIL_LED_ON
             break;
@@ -189,7 +157,6 @@ void CAN_Msg_TractionControlConfig_Callback()
 void CAN_Msg_MC_Internal_States_Callback() // 100 hz
 {
     inverterLockoutDisabled = INV_Inverter_Enable_Lockout == 0;
-    inverterInternalState = INV_Inverter_State;
     inverterVSMState = INV_VSM_State;
 } 
 
@@ -207,19 +174,10 @@ void CAN_Msg_MC_Current_Info_Callback(void)
     }
 }
 
-/* PORTED FROM THE DCU!!! */
 /**
  * Get current HV power state, updated from BMU CAN messages
  */
 bool getHVState()
 {
     return HV_Power_State;
-}
-
-/**
- * Get current EM enabled state, updated from VCU CAN messages
- */
-bool getEMState()
-{
-    return EM_State;
 }

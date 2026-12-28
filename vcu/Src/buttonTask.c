@@ -45,15 +45,12 @@ void buttonTask(void *pvParameters) {
         // Debounce the buttons
         debouncedState = 0xFF;  // Start with all bits set
         for (int i = 0; i < NUM_DEBOUNCE_CHECKS; i++) {
-            // DEBUG_PRINT("state[%d]: %d\n", i, state[i]);
             debouncedState &= state[i];
         }
 
-        // DEBUG_PRINT("raw: %d, deb: %d\n", state[index], debouncedState);
         index = (index + 1) % NUM_DEBOUNCE_CHECKS;
 
         uint8_t changed = debouncedState ^ lastDebouncedState;
-        // DEBUG_PRINT("changed: %d, last: %d, debounced: %d\n", changed, lastDebouncedState, debouncedState);
         switch (changed & debouncedState) {
             case 1u << HV_TOGGLE_OFFSET:
                 DEBUG_PRINT("received HV button\n");

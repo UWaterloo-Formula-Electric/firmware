@@ -12,7 +12,6 @@
 #include "bsp.h"
 #include "motorController.h"
 #include "traction_control.h"
-#include "motorController.h"
 
 extern osThreadId driveByWireHandle;
 extern uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS];
@@ -30,27 +29,6 @@ static const CLI_Command_Definition_t debugUartOverCanCommandDefinition =
     "isUartOverCanEnabled help string",
     debugUartOverCan,
     0 /* Number of parameters */
-};
-
-BaseType_t setBrakePosition(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    float brakePosition;
-    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    sscanf(param, "%f", &brakePosition);
-    brakeThrottleSteeringADCVals[BRAKE_POS_INDEX] = brakePosition * TPS_DIVISOR / TPS_MULTPLIER;
-    COMMAND_OUTPUT("Setting brake to %f %%, (adcVal: %lu)\n", brakePosition, brakeThrottleSteeringADCVals[BRAKE_POS_INDEX]);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t brakePositionCommandDefinition =
-{
-    "brake",
-    "brake <val>:\r\n Set brake Position to val %\r\n",
-    setBrakePosition,
-    1 /* Number of parameters */
 };
 
 BaseType_t pduMCsOnOffMock(char *writeBuffer, size_t writeBufferLength,
@@ -82,55 +60,6 @@ static const CLI_Command_Definition_t mcOnOffCommandDefinition =
     1 /* Number of parameters */
 };
 
-BaseType_t setFakeThrottle(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    float throttlePercent;
-    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    sscanf(param, "%f", &throttlePercent);
-    brakeThrottleSteeringADCVals[THROTTLE_A_INDEX] = calculate_throttle_adc_from_percent1(throttlePercent);
-    brakeThrottleSteeringADCVals[THROTTLE_B_INDEX] = calculate_throttle_adc_from_percent2(throttlePercent);
-    COMMAND_OUTPUT("Setting throttle %f (ADC A: %lu, ADC B: %lu)\n", throttlePercent, brakeThrottleSteeringADCVals[THROTTLE_A_INDEX], brakeThrottleSteeringADCVals[THROTTLE_B_INDEX]);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t throttleCommandDefinition =
-{
-    "throttle",
-    "throttle <val>:\r\n Set throttle to val (sets both throttle pots to same val)\r\n",
-    setFakeThrottle,
-    1 /* Number of parameters */
-};
-
-BaseType_t setFakeThrottleAB(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    float throttlePercent1, throttlePercent2;
-    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    sscanf(param, "%f", &throttlePercent1);
-    brakeThrottleSteeringADCVals[THROTTLE_A_INDEX] = calculate_throttle_adc_from_percent1(throttlePercent1);
-
-    param = FreeRTOS_CLIGetParameter(commandString, 2, &paramLen);
-
-    sscanf(param, "%f", &throttlePercent2);
-    brakeThrottleSteeringADCVals[THROTTLE_B_INDEX] = calculate_throttle_adc_from_percent2(throttlePercent2);
-
-    COMMAND_OUTPUT("Setting throttle A %f (ADC: %lu), B %f (ADC: %lu)\n", throttlePercent1, brakeThrottleSteeringADCVals[THROTTLE_A_INDEX], throttlePercent2, brakeThrottleSteeringADCVals[THROTTLE_B_INDEX]);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t throttleABCommandDefinition =
-{
-    "throttleAB",
-    "throttleAB <A Val> <B Val>:\r\n Set throttle pots A and B seperately\r\n",
-    setFakeThrottleAB,
-    2 /* Number of parameters */
-};
-
 BaseType_t getThrottle(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
@@ -138,9 +67,6 @@ BaseType_t getThrottle(char *writeBuffer, size_t writeBufferLength,
     ThrottleStatus_t rc = getNewThrottle(&throttle);
     COMMAND_OUTPUT("Throttle %f, status (%s)\n", throttle, rc==THROTTLE_OK?"OK":"FAIL");
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 static const CLI_Command_Definition_t getThrottleCommandDefinition =
@@ -178,9 +104,6 @@ BaseType_t getBrake(char *writeBuffer, size_t writeBufferLength,
                    brakePressure,
                    brakePosition);
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 static const CLI_Command_Definition_t getBrakeCommandDefinition =
@@ -203,9 +126,6 @@ BaseType_t getFakeThrottleAB(char *writeBuffer, size_t writeBufferLength,
                    calculate_throttle_percent2(thB),
                    thB);
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 
@@ -234,9 +154,6 @@ BaseType_t getADCInputs(char *writeBuffer, size_t writeBufferLength,
                 brakeThrottleSteeringADCVals[BRAKE_PRES_INDEX],
                 brakeThrottleSteeringADCVals[STEERING_INDEX]);
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 static const CLI_Command_Definition_t getADCInputsCommandDefinition =
@@ -245,31 +162,6 @@ static const CLI_Command_Definition_t getADCInputsCommandDefinition =
     "adcInputs:\r\n Get adc input values\r\n",
     getADCInputs,
     0 /* Number of parameters */
-};
-
-BaseType_t setFakeBrakePressure(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    uint32_t pressure;
-    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    sscanf(param, "%lu", &pressure);
-
-    COMMAND_OUTPUT("setting brake pressure %lu PSI\n", pressure);
-    if (pressure < MIN_BRAKE_PRESSURE_PSI) {
-        fsmSendEventISR(&VCUFsmHandle, EV_Brake_Pressure_Fault);
-    }
-    brakeThrottleSteeringADCVals[BRAKE_PRES_INDEX] = calculate_brake_pressure_adc_from_psi((float)pressure);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t brakePressureCommandDefinition =
-{
-    "brakePressure",
-    "brakePressure <val>:\r\n Set brake pressure to val\r\n",
-    setFakeBrakePressure,
-    1 /* Number of parameters */
 };
 
 BaseType_t fakeHvToggle(char *writeBuffer, size_t writeBufferLength,
@@ -606,15 +498,6 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&calSetCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
-    if (FreeRTOS_CLIRegisterCommand(&throttleABCommandDefinition) != pdPASS) {
-        return HAL_ERROR;
-    }
-    if (FreeRTOS_CLIRegisterCommand(&brakePressureCommandDefinition) != pdPASS) {
-        return HAL_ERROR;
-    }
-    if (FreeRTOS_CLIRegisterCommand(&throttleCommandDefinition) != pdPASS) {
-        return HAL_ERROR;
-    }
     if (FreeRTOS_CLIRegisterCommand(&fakeHvToggleCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
@@ -628,9 +511,6 @@ HAL_StatusTypeDef stateMachineMockInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&mcOnOffCommandDefinition) != pdPASS) {
-        return HAL_ERROR;
-    }
-    if (FreeRTOS_CLIRegisterCommand(&brakePositionCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&debugUartOverCanCommandDefinition) != pdPASS) {
