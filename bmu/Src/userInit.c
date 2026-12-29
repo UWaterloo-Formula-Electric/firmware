@@ -24,6 +24,7 @@
 
 #if IS_BOARD_F7
 #include "imdDriver.h"
+#include "linDriver.h"
 #endif
 
 void vApplicationStackOverflowHook( TaskHandle_t xTask,
@@ -80,6 +81,12 @@ void userInit()
     if (initSOC() != HAL_OK) {
         Error_Handler();
     }
+
+#if IS_BOARD_F7
+    if (linInit() != HAL_OK) {
+        Error_Handler();
+    }
+#endif
 
     initTSSI();
 

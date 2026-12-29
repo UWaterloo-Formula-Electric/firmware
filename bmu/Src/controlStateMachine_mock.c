@@ -35,6 +35,7 @@
 #include "imdDriver.h"
 #include "bmu_dtc.h"
 #include "canReceive.h"
+#include "linDriver.h"
 
 
 extern bool HITL_Precharge_Mode;
@@ -2482,6 +2483,92 @@ static const CLI_Command_Definition_t calcDataPecCommandDefinition =
     6 /* Number of parameters */
 };
 
+#if IS_BOARD_F7
+BaseType_t linPublishCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    unsigned int id;
+    unsigned int val;
+    uint8_t data[LIN_MAX_DATA_SIZE];
+    uint8_t dataLength = 0;
+
+    const char *param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+    if (param == NULL || sscanf(param, "%x", &id) != 1 || id > LIN_MAX_FRAME_ID) {
+        COMMAND_OUTPUT("Error: ID must be hex, 0 to %X\n", LIN_MAX_FRAME_ID);
+        return pdFALSE;
+    }
+
+    // The rest of the parameters are the data, one hex byte each
+    while ((param = FreeRTOS_CLIGetParameter(commandString, dataLength + 2, &paramLen)) != NULL) {
+        if (dataLength >= LIN_MAX_DATA_SIZE || sscanf(param, "%x", &val) != 1 || val > 0xFF) {
+            COMMAND_OUTPUT("Error: Data must be 1 to %u hex bytes\n", LIN_MAX_DATA_SIZE);
+            return pdFALSE;
+        }
+        data[dataLength++] = (uint8_t)val;
+    }
+    if (dataLength == 0) {
+        COMMAND_OUTPUT("Error: Data must be 1 to %u hex bytes\n", LIN_MAX_DATA_SIZE);
+        return pdFALSE;
+    }
+
+    HAL_StatusTypeDef status = linPublish((uint8_t)id, data, dataLength);
+    if (status == HAL_OK) {
+        COMMAND_OUTPUT("Sent %u bytes to LIN ID %02X\n", dataLength, id);
+    } else {
+        COMMAND_OUTPUT("LIN publish failed (HAL status %d)\n", status);
+    }
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t linPublishCommandDefinition =
+{
+    "linPublish",
+    "linPublish <id> <b0> ... <b7>:\r\n Send 1 to 8 bytes on the LIN bus, all in hex\r\n",
+    linPublishCommand,
+    -1 /* Number of parameters, -1 = varies */
+};
+
+BaseType_t linRequestCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    unsigned int id;
+    unsigned int dataLength;
+    uint8_t data[LIN_MAX_DATA_SIZE] = {0};
+
+    const char *idParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+    const char *lengthParam = FreeRTOS_CLIGetParameter(commandString, 2, &paramLen);
+    if (idParam == NULL || sscanf(idParam, "%x", &id) != 1 || id > LIN_MAX_FRAME_ID) {
+        COMMAND_OUTPUT("Error: ID must be hex, 0 to %X\n", LIN_MAX_FRAME_ID);
+        return pdFALSE;
+    }
+    if (lengthParam == NULL || sscanf(lengthParam, "%u", &dataLength) != 1 ||
+        dataLength == 0 || dataLength > LIN_MAX_DATA_SIZE) {
+        COMMAND_OUTPUT("Error: Length must be 1 to %u\n", LIN_MAX_DATA_SIZE);
+        return pdFALSE;
+    }
+
+    HAL_StatusTypeDef status = linRequest((uint8_t)id, data, (uint8_t)dataLength);
+    if (status != HAL_OK) {
+        COMMAND_OUTPUT("LIN request failed (HAL status %d)\n", status);
+        return pdFALSE;
+    }
+
+    char dataStr[3 * LIN_MAX_DATA_SIZE + 1] = "";    // "XX " per byte
+    for (unsigned int i = 0; i < dataLength; i++) {
+        snprintf(&dataStr[3 * i], sizeof(dataStr) - 3 * i, "%02X ", data[i]);
+    }
+    COMMAND_OUTPUT("LIN ID %02X: %s\n", id, dataStr);
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t linRequestCommandDefinition =
+{
+    "linRequest",
+    "linRequest <id> <length>:\r\n Ask a LIN device for 1 to 8 bytes, ID in hex\r\n",
+    linRequestCommand,
+    2 /* Number of parameters */
+};
+#endif
 
 HAL_StatusTypeDef stateMachineMockInit()
 {
@@ -2699,6 +2786,14 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&calcDataPecCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
+#if IS_BOARD_F7
+    if (FreeRTOS_CLIRegisterCommand(&linPublishCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&linRequestCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+#endif
 
     return HAL_OK;
 }
