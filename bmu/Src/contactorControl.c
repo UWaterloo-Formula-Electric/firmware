@@ -113,6 +113,13 @@ void getContactorCurrent(float *posContCurrent, float *negContCurrent) {
     *negContCurrent = contactorThermistorADCValues[CONT_NEG_SENSE_INDEX] * ADC_TO_CURRENT;
 }
 
+/**
+ * @brief The BMU's own 12V supply. Reads 0 V until contCurrentSenseTask starts the ADC
+ */
+float getLvSupplyVolts(void) {
+    return contactorThermistorADCValues[V_GLV_SENSE_INDEX] * (ADC_LSB) * V_GLV_DIVIDER_RATIO;
+}
+
 void contCurrentSenseTask(void *pvParameters) {
     static float posCurrent = 0.0f;
     static float negCurrent = 0.0f;

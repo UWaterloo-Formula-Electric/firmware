@@ -75,3 +75,5 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 74,AMS_Chip_Thermal_Shutdown,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Device,"AMS chip #data thermal shutdown, its balancing is off for 5 min"
 98,AMS_Link_Broken,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Device,"AMS isoSPI link before chip #data broken (10 = return link), cells still read from the other end"
 99,BMU_BSPD_Current_Mismatch,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",BspdMilliamps,"BSPD current sensor reads #data mA, which does not match the IVT. The BSPD may not trip, or trip for no reason"
+100,BMU_LV_Supply_Low,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Millivolts,"BMU 12V supply low, #data mV"
+101,BMU_LV_Supply_Very_Low,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Millivolts,"BMU 12V supply very low, #data mV. Relays and contactors may not close"

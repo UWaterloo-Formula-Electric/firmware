@@ -686,9 +686,12 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
             COMMAND_OUTPUT("Brake %.0f psi | BSPD sees %.2f A (0 to 12 A only, compare with IBUS)\r\n",
                            getBrakePressurePsi(), getBspdCurrentAmps());
             break;
+        case 9: // The BMU's own 12V now, and the lowest since boot
+            COMMAND_OUTPUT("BMU 12V supply %.1f V (lowest %.1f V)\r\n", getLvSupplyVolts(), getLvSupplyMinVolts());
+            break;
 // Keep the AMS chain last. Without it, its number falls through to the default line, which ends the output
 #if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
-        case 9: { // Which end the AMS chain is read from, and where it's broken
+        case 10: { // Which end the AMS chain is read from, and where it's broken
             char chainText[112];
             chain_format_status(chainText, sizeof(chainText));
             COMMAND_OUTPUT("AMS chain: %s\r\n", chainText);

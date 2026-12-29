@@ -17,5 +17,6 @@ typedef enum {
 
 float getBrakePressurePsi(void);
 float getBspdCurrentAmps(void);
+float getLvSupplyMinVolts(void);
 
 #endif /* end of include guard: SENSE_H */

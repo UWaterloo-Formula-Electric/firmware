@@ -3,7 +3,7 @@
   * @file    sense.c
   * @author  Richard Matthews
   * @brief   Module containing task to monitor ADC values: the rear brake
-  * pressure and the BSPD current sensor
+  * pressure, the BSPD current sensor and the BMU's 12V supply
   *****************************************************************************
   */
 
@@ -12,6 +12,7 @@
 #include "bmu_can.h"
 #include "bmu_dtc.h"
 #include "canReceive.h"
+#include "contactorControl.h"
 #include "debug.h"
 #include "mathUtils.h"
 #include "FreeRTOS.h"
@@ -33,7 +34,23 @@
 #define BSPD_MISMATCH_COUNT 3       // Averages in a row that have to be off before the warning
 #define IVT_CURRENT_MAX_AGE_MS 500  // Don't compare with an older IVT reading
 
+// The BMU's own 12V, which comes from a PDU load channel. Warnings only
+// TODO: tune on the car. The contactors and fans pull the supply down when they turn on
+// - Low: the IMD needs 10 V, and the accumulator fans need 10.8 V
+// - Very low: the BMU's relays and an LEV200 contactor may not close below 9 V
+#define LV_LOW_VOLTS 10.5f
+#define LV_LOW_CLEAR_VOLTS 11.0f
+#define LV_LOW_SAMPLES 10       // 1 s
+#define LV_VERY_LOW_VOLTS 9.0f
+#define LV_VERY_LOW_CLEAR_VOLTS 9.5f
+#define LV_VERY_LOW_SAMPLES 3   // 0.3 s
+// The MCU can't run from a supply this low, so the ADC hasn't started yet or the board is powered by the debugger
+#define LV_NOT_MEASURED_VOLTS 3.0f
+
 volatile uint32_t brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_NUM] = {0};
+
+/// Lowest 12V supply reading since boot, 0 if there's none yet
+static float lvSupplyMinVolts = 0.0f;
 
 HAL_StatusTypeDef sensorTaskInit()
 {
@@ -131,8 +148,56 @@ static void checkBspdCurrentSensor(void)
     }
 }
 
+float getLvSupplyMinVolts(void)
+{
+    return lvSupplyMinVolts;
+}
+
 /**
- * Task to monitor ADC values: the rear brake pressure and the BSPD current sensor
+ * Warn if the BMU's 12V supply is low. Each warning is sent once, until the supply recovers past its clear voltage.
+ * Call every SENSOR_TASK_PERIOD
+ */
+static void checkLvSupply(void)
+{
+    static int lowSamples = 0; // Low samples in a row
+    static int veryLowSamples = 0;
+    static bool lowWarned = false; // Already sent, and the supply hasn't recovered yet
+    static bool veryLowWarned = false;
+
+    const float volts = getLvSupplyVolts();
+    if (volts < LV_NOT_MEASURED_VOLTS) {
+        return;
+    }
+
+    if (lvSupplyMinVolts == 0.0f || volts < lvSupplyMinVolts) { // First reading, or a new lowest one
+        lvSupplyMinVolts = volts;
+    }
+
+    lowSamples = (volts < LV_LOW_VOLTS) ? lowSamples + 1 : 0; // One good sample restarts the count
+    veryLowSamples = (volts < LV_VERY_LOW_VOLTS) ? veryLowSamples + 1 : 0;
+
+    if (volts > LV_LOW_CLEAR_VOLTS) { // Recovered, so the warning can be sent again
+        lowWarned = false;
+    }
+    if (volts > LV_VERY_LOW_CLEAR_VOLTS) {
+        veryLowWarned = false;
+    }
+
+    if (veryLowSamples >= LV_VERY_LOW_SAMPLES && !veryLowWarned) { // Below 9 V for 0.3 s
+        veryLowWarned = true;
+        lowWarned = true; // No need for the milder warning as well
+        ERROR_PRINT("BMU 12V supply very low: %.1f V\n", volts);
+        sendDTC_WARNING_BMU_LV_Supply_Very_Low((uint32_t)(volts * 1000.0f));
+    }
+    if (lowSamples >= LV_LOW_SAMPLES && !lowWarned) { // Below 10.5 V for 1 s
+        lowWarned = true;
+        ERROR_PRINT("BMU 12V supply low: %.1f V\n", volts);
+        sendDTC_WARNING_BMU_LV_Supply_Low((uint32_t)(volts * 1000.0f));
+    }
+}
+
+/**
+ * Task to monitor ADC values: the rear brake pressure, the BSPD current sensor and the BMU's 12V supply
  */
 void sensorTask(void *pvParameters)
 {
@@ -162,6 +227,7 @@ void sensorTask(void *pvParameters)
       msSinceBrakeSend += SENSOR_TASK_PERIOD;
 
       checkBspdCurrentSensor(); // Warns if the BSPD's current sensor disagrees with the IVT
+      checkLvSupply(); // Warns if the BMU's 12V is low
       watchdogTaskCheckIn(3);
       vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(SENSOR_TASK_PERIOD));
    }

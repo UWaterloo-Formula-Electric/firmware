@@ -25,5 +25,6 @@ void setPosContactor(ContactorState_t state);
 void setPrechargeContactor(ContactorState_t state);
 void openAllContactors();
 void latchContactorsOpen(void);
+float getLvSupplyVolts(void);
 
 #endif
