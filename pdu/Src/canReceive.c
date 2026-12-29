@@ -22,6 +22,15 @@ void CAN_Msg_VCU_EM_Power_State_Request_Callback() {
     }
 }
 
+// The DCDC only runs while HV is on, so its fans (stage 1 and 2 share one channel) follow HV
+void CAN_Msg_BMU_HV_Power_State_Callback() {
+    if (HV_Power_State == HV_Power_State_On) {
+        DCDC_FANS_EN;
+    } else {
+        DCDC_FANS_DISABLE;
+    }
+}
+
 // Sent once per press of any VCU button that uses this message, with only that button's signal set
 void CAN_Msg_VCU_buttonEvents_Callback() {
     if (Cooling) {

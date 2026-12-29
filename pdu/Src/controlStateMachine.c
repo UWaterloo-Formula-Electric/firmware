@@ -317,7 +317,6 @@ HAL_StatusTypeDef turnBoardsOn()
     BMU_EN;
     TRANSPONDER_EN;
     MOTEC_EN;
-    DCDC_FANS_EN;
     // The lap beacon (LC3) and the radio board (LC4) were not switched on by anything but the CLI. They are wired to
     // these channels on the 2027 car, so they come on with the boards. Delete these two lines if that is not wanted.
     LAP_BEACON_EN;

@@ -86,7 +86,7 @@
 #define RADIATOR_1_DISABLE      LOAD_OFF(Radiator_Channel_1)
 #define RADIATOR_2_EN           LOAD_ON(Radiator_Channel_2)     // enabled in cooling.c coolingOn()
 #define RADIATOR_2_DISABLE      LOAD_OFF(Radiator_Channel_2)
-#define DCDC_FANS_EN            LOAD_ON(DCDC_Fans_Channel)      // enabled in controlStateMachine.c turnBoardsOn()
+#define DCDC_FANS_EN            LOAD_ON(DCDC_Fans_Channel)      // enabled in canReceive.c when the BMU says HV is on
 #define DCDC_FANS_DISABLE       LOAD_OFF(DCDC_Fans_Channel)
 #define ACC_FANS_1_EN           LOAD_ON(ACC_Fans_Channel_1)     // enabled in cooling.c coolingOn()
 #define ACC_FANS_1_DISABLE      LOAD_OFF(ACC_Fans_Channel_1)
