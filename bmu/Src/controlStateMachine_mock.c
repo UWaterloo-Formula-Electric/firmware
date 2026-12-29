@@ -626,30 +626,30 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
     BaseType_t more = pdTRUE;
 
     switch (line) {
-        case 0: {
+        case 0: { // State machine state, and whether we're in charge mode
             uint32_t state = fsmGetState(&fsmHandle);
             COMMAND_OUTPUT("State: %s | charge mode %s\r\n",
                            state < STATE_ANY ? BMU_states_string[state] : "unknown", ON_OFF(gChargeMode));
             break;
         }
-        case 1:
+        case 1: // First half of the shutdown loop, in loop order
             COMMAND_OUTPUT("IL: BOTS %s, ACC %s, BSPD %s, HVD %s, AMS %s\r\n",
                            CAR_IL_OK_DOWN(getBOTS_Status()), OK_DOWN(getACC_Status()),
                            CAR_IL_OK_DOWN(getBSPD_Status()), OK_DOWN(getHVD_Status()), OK_DOWN(getAMS_Status()));
             break;
-        case 2:
+        case 2: // Second half of the shutdown loop, up to the contactor coil power
             COMMAND_OUTPUT("IL: IMD %s, CBRB %s, TSMS %s, HW check %s\r\n",
                            OK_DOWN(getIMD_Status()), OK_DOWN(getCBRB_Status()), OK_DOWN(getTSMS_Status()),
                            OK_DOWN(getHwCheck_Status()));
             break;
-        case 3: {
+        case 3: { // Same loop, but the raw pins
             // The raw pins, which charge cart mode doesn't skip. 1 = loop powered at that point
             char pinsText[80];
             formatIlRawPins(getIlRawPins(), pinsText, sizeof(pinsText));
             COMMAND_OUTPUT("IL pins: %s\r\n", pinsText);
             break;
         }
-        case 4:
+        case 4: // What we're telling the contactors, AMS relay and DCDC to do, not what they actually did
 #if IS_BOARD_F7
             COMMAND_OUTPUT("Commanded: POS %s, NEG %s, PRE %s, AMS relay %s, DCDC %s\r\n",
                            PIN_SET(CONT_POS_GPIO_Port, CONT_POS_Pin) ? "closed" : "open",
@@ -661,7 +661,7 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
             COMMAND_OUTPUT("Contactors: F7 only\r\n");
 #endif
             break;
-        case 5: {
+        case 5: { // Pack voltage is the sum of the cells, the rest comes from the IVT shunt
             float IBus = 0, VBus = 0, VBatt = 0, packVoltage = 0;
             getIBus(&IBus);
             getVBus(&VBus);
@@ -671,26 +671,31 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
                            packVoltage, VBatt, VBus, IBus);
             break;
         }
-        case 6:
+        case 6: // Lowest and highest cell voltage and temperature
             COMMAND_OUTPUT("Cells %.3f to %.3f V | Temps %.1f to %.1f C\r\n",
                            VoltageCellMin, VoltageCellMax, TempCellMin, TempCellMax);
             break;
-        case 7: {
+        case 7: { // Why the battery task failed, and its error counters
             uint32_t errors = 0, redErrors = 0;
             getBatteryErrorCounts(&errors, &redErrors);
             COMMAND_OUTPUT("Battery task: fail bits 0x%lX | errors %lu | red errors %lu\r\n",
                            (unsigned long)BatteryTaskFailure, (unsigned long)errors, (unsigned long)redErrors);
             break;
         }
+        case 8: // The two BSPD inputs: brake pressure and its own current sensor
+            COMMAND_OUTPUT("Brake %.0f psi | BSPD sees %.2f A (0 to 12 A only, compare with IBUS)\r\n",
+                           getBrakePressurePsi(), getBspdCurrentAmps());
+            break;
+// Keep the AMS chain last. Without it, its number falls through to the default line, which ends the output
 #if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
-        case 8: {
+        case 9: { // Which end the AMS chain is read from, and where it's broken
             char chainText[112];
             chain_format_status(chainText, sizeof(chainText));
             COMMAND_OUTPUT("AMS chain: %s\r\n", chainText);
             break;
         }
 #endif
-        default:
+        default: // Last line: which boards' heartbeats we're checking
             COMMAND_OUTPUT("Heartbeat checks %s | PDU %s, VCU %s, DCU %s\r\n",
                            ON_OFF(heartbeatEnabled), ON_OFF(PDU_heartbeatEnabled),
                            ON_OFF(VCU_F7_heartbeatEnabled), ON_OFF(DCU_heartbeatEnabled));

@@ -9,7 +9,6 @@
 #define BRAKE_PSI_MIN 0.0f
 #define BRAKE_PSI_MAX 5000.0f
 
-// Only used by CLI
 typedef enum {
     BRAKE_HALL_ADC_CHANNEL_HALL = 0U,
     BRAKE_HALL_ADC_CHANNEL_BRAKE,
@@ -17,5 +16,6 @@ typedef enum {
 } BrakeHallAdc_Channel_E;
 
 float getBrakePressurePsi(void);
+float getBspdCurrentAmps(void);
 
 #endif /* end of include guard: SENSE_H */
