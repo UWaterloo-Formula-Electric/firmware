@@ -5,6 +5,7 @@
 #include "FreeRTOS.h"
 #include "bmu_can.h"
 #include "bsp.h"
+#include "coilMonitor.h"
 #include "debug.h"
 #include "task.h"
 #include "watchdog.h"
@@ -18,6 +19,18 @@ uint32_t contactorThermistorADCValues[NUM_CONT_THERMISTOR_INDEX] = {0};
 
 /// Set on a fatal fault. Contactors can still be opened, but nothing can close them until the BMU resets
 static volatile bool contactorsLatchedOpen = false;
+
+/// What each contactor was last told to do
+static volatile ContactorState_t posCommand = CONTACTOR_OPEN;
+static volatile ContactorState_t negCommand = CONTACTOR_OPEN;
+
+bool isPosContactorCommandedClosed(void) {
+    return posCommand == CONTACTOR_CLOSED;
+}
+
+bool isNegContactorCommandedClosed(void) {
+    return negCommand == CONTACTOR_CLOSED;
+}
 
 /**
  * @brief Stop any contactor from closing until reset. Doesn't open them itself, so a discharge can still wait
@@ -45,6 +58,7 @@ void setNegContactor(ContactorState_t state) {
         return;
     }
     DEBUG_PRINT("%s negative contactor\n", state == CONTACTOR_CLOSED ? "Closing" : "Opening");
+    negCommand = state;
     if (state == CONTACTOR_CLOSED)
         CONT_NEG_CLOSE;
     else if (state == CONTACTOR_OPEN)
@@ -61,6 +75,7 @@ void setPosContactor(ContactorState_t state) {
         return;
     }
     DEBUG_PRINT("%s positive contactor\n", state == CONTACTOR_CLOSED ? "Closing" : "Opening");
+    posCommand = state;
 
     if (state == CONTACTOR_CLOSED)
         CONT_POS_CLOSE;
@@ -143,6 +158,7 @@ void contCurrentSenseTask(void *pvParameters) {
         negContCurrent = negCurrent;
         sendCAN_BMU_contactorCurrent(); // Prints its own error if it fails
 
+        checkContactorCoils(posCurrent, negCurrent); // Takes HV down by itself if a coil fails
         watchdogTaskCheckIn(CONT_CURRENT_SENSE_TASK_ID);
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(CONTACTOR_SENSE_PERIOD));
     }

@@ -689,9 +689,15 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
         case 9: // The BMU's own 12V now, and the lowest since boot
             COMMAND_OUTPUT("BMU 12V supply %.1f V (lowest %.1f V)\r\n", getLvSupplyVolts(), getLvSupplyMinVolts());
             break;
+        case 10: { // Measured coil currents, about 1.1 A each when closed (LEV200)
+            float posAmps = 0, negAmps = 0;
+            getContactorCurrent(&posAmps, &negAmps);
+            COMMAND_OUTPUT("Contactor coils: POS %.2f A, NEG %.2f A\r\n", posAmps, negAmps);
+            break;
+        }
 // Keep the AMS chain last. Without it, its number falls through to the default line, which ends the output
 #if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
-        case 10: { // Which end the AMS chain is read from, and where it's broken
+        case 11: { // Which end the AMS chain is read from, and where it's broken
             char chainText[112];
             chain_format_status(chainText, sizeof(chainText));
             COMMAND_OUTPUT("AMS chain: %s\r\n", chainText);

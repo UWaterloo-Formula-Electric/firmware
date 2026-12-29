@@ -1,6 +1,8 @@
 #ifndef CONTACTOR_CONTROL_H
 #define CONTACTOR_CONTROL_H
 
+#include <stdbool.h>
+
 #include "controlStateMachine.h"
 
 #define CONTACTOR_SENSE_PERIOD 100 // ms
@@ -25,6 +27,9 @@ void setPosContactor(ContactorState_t state);
 void setPrechargeContactor(ContactorState_t state);
 void openAllContactors();
 void latchContactorsOpen(void);
+bool isPosContactorCommandedClosed(void);
+bool isNegContactorCommandedClosed(void);
+void getContactorCurrent(float *posContCurrent, float *negContCurrent);
 float getLvSupplyVolts(void);
 
 #endif
