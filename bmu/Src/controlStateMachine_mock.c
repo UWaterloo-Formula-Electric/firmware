@@ -682,6 +682,14 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
                            (unsigned long)BatteryTaskFailure, (unsigned long)errors, (unsigned long)redErrors);
             break;
         }
+#if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
+        case 8: {
+            char chainText[112];
+            chain_format_status(chainText, sizeof(chainText));
+            COMMAND_OUTPUT("AMS chain: %s\r\n", chainText);
+            break;
+        }
+#endif
         default:
             COMMAND_OUTPUT("Heartbeat checks %s | PDU %s, VCU %s, DCU %s\r\n",
                            ON_OFF(heartbeatEnabled), ON_OFF(PDU_heartbeatEnabled),

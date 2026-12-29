@@ -557,6 +557,9 @@ void BatteryTaskError()
 }
 
 
+/// Battery task watchdog outside of charging. A pass takes about 200 ms, or 300 ms with the AMS chain read from both ends
+#define BATTERY_TASK_WATCHDOG_MS 500
+
 /// Maximum number of errors battery task can encounter before reporting error
 #define MAX_ERROR_COUNT 5
 
@@ -648,6 +651,31 @@ static void recoverResetAmsChips(void)
         AmsChipResetCount = (totalResets > UINT8_MAX) ? UINT8_MAX : totalResets;
         sendCAN_BMU_BatteryChecks();
     }
+}
+
+/// How often to repeat the broken link warning, so it isn't missed if it broke before the other boards were up
+#define AMS_CHAIN_BREAK_DTC_PERIOD_MS 10000
+
+/**
+ * @brief Picks the end(s) of the AMS isoSPI ring to use for this pass, and warns over CAN while a link is broken. Not a
+ * fault: every cell is still read, from the other end of the ring. A break that leaves a chip unreachable fails the
+ * reads that follow instead, and faults the AMS
+ */
+static void rollCallAmsChips(void)
+{
+    batt_roll_call();
+
+    static int lastBreak = CHAIN_NOT_BROKEN;
+    static TickType_t lastSendTick = 0;
+    const int chainBreak = chain_get_break();
+    const TickType_t now = xTaskGetTickCount();
+
+    if (chainBreak != CHAIN_NOT_BROKEN
+        && (chainBreak != lastBreak || now - lastSendTick >= pdMS_TO_TICKS(AMS_CHAIN_BREAK_DTC_PERIOD_MS))) {
+        sendDTC_WARNING_AMS_Link_Broken(chainBreak);
+        lastSendTick = now;
+    }
+    lastBreak = chainBreak;
 }
 #endif
 
@@ -1554,6 +1582,10 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
 #endif
 
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        // Before anything else in the pass, so all of it goes through the right end(s) of the chain
+        rollCallAmsChips();
+        // Finding a break can take as long as the rest of the pass
+        watchdogTaskCheckIn(BATTERY_TASK_ID);
         // Restore any chip that reset, before this pass's conversions
         recoverResetAmsChips();
 #endif
@@ -1865,7 +1897,7 @@ void batteryTask(void *pvParameter)
     }
 #endif
 
-    if (registerTaskToWatch(BATTERY_TASK_ID, 5*pdMS_TO_TICKS(BATTERY_TASK_PERIOD_MS), false, NULL) != HAL_OK)
+    if (registerTaskToWatch(BATTERY_TASK_ID, pdMS_TO_TICKS(BATTERY_TASK_WATCHDOG_MS), false, NULL) != HAL_OK)
     {
         ERROR_PRINT("Failed to register battery task with watchdog!\n");
         Error_Handler();
@@ -1924,7 +1956,7 @@ void batteryTask(void *pvParameter)
                     setBalanceNow(false);
 
                     if (HAL_OK != watchdogTaskChangeTimeout(BATTERY_TASK_ID,
-                                                            2*BATTERY_TASK_PERIOD_MS))
+                                                            pdMS_TO_TICKS(BATTERY_TASK_WATCHDOG_MS)))
                     {
                         ERROR_PRINT("Failed to change watchdog timeout for battery task\n");
                     }
@@ -1961,6 +1993,10 @@ void batteryTask(void *pvParameter)
 #endif
 
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
+        // Before anything else in the pass, so all of it goes through the right end(s) of the chain
+        rollCallAmsChips();
+        // Finding a break can take as long as the rest of the pass
+        watchdogTaskCheckIn(BATTERY_TASK_ID);
         // Restore any chip that reset, before this pass's conversions
         recoverResetAmsChips();
 #endif

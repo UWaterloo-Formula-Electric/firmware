@@ -7,6 +7,7 @@
 #ifndef LTC_CHIP_INTERFACE_H
 #define LTC_CHIP_INTERFACE_H
 #include "ltc_common.h"
+#include "ams_chain.h"
 #include "ltc_chip.h"
 
 typedef enum ltc_command_t {

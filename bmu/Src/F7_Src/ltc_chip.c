@@ -209,21 +209,38 @@ static bool isBalanceHeldOff(int board, int chip)
 }
 #endif
 
+#if LTC_CHIP == ADBMS_CHIP_6830B
+void batt_roll_call(void)
+{
+    const bool endsChanged = chain_roll_call();
+    if (endsChanged) {
+        // The chips past the break have missed every write since it broke, so send them their settings again
+        if (batt_write_config() != HAL_OK || batt_write_config_pwm() != HAL_OK) {
+            ERROR_PRINT("Failed to write the AMS config after a link broke\n");
+        }
+    }
+}
+#endif
+
 HAL_StatusTypeDef batt_init()
 {
 
     batt_init_chip_configs();
     batt_init_chip_configs_pwm();
-    if (batt_spi_wakeup(true) != HAL_OK) {
-        ERROR_PRINT("Failed to wake up boards\n");
-        return HAL_ERROR;
+
+    // If the BMU reset while the ring was split at a broken link, the two chips at the break may still be set not to pass
+    // traffic on. Each write only gets as far as the next one of them and clears it, so it takes three to reach every chip,
+    // waking the chips the last one opened up each time
+    for (int write = 0; write < 3; write++) {
+        if (batt_spi_wakeup(true) != HAL_OK || batt_write_config() != HAL_OK) {
+            ERROR_PRINT("Failed to write batt config to boards\n");
+            return HAL_ERROR;
+        }
     }
 
-    if(batt_write_config() != HAL_OK) {
-    	ERROR_PRINT("Failed to write batt config to boards\n");
-        return HAL_ERROR;
-    }
-    
+#if LTC_CHIP == ADBMS_CHIP_6830B
+    batt_roll_call();
+#endif
     batt_spi_wakeup(false);
 
 	if(batt_verify_config() != HAL_OK){
@@ -239,6 +256,9 @@ HAL_StatusTypeDef batt_init()
         ERROR_PRINT("Failed to clear the AMS diagnostic flags\n");
         return HAL_ERROR;
     }
+
+    // Only a warning: every chip can still be read without the return link (rollCallAmsChips)
+    (void)chain_check_return_link();
 #endif
 
     if(batt_start_ADC_conversion() != HAL_OK){

@@ -51,9 +51,12 @@
 /* No separate HW check input anymore. TSMS_SENSE taps ILPWR, the contactor coil power the HW check used to sense */
 #define HW_CHECK_SENSE_Pin              TSMS_SENSE_Pin
 #define HW_CHECK_SENSE_GPIO_Port        TSMS_SENSE_GPIO_Port
-/* isoSPI channel 1. Channel 2 shares the bus, so ADBMS_CS2 must stay high while it's unused (set in the .ioc) */
+/* The two ends of the isoSPI ring: channel 1 goes to the first chip, channel 2 to the last. They share the SPI bus, so
+ * only one can be low at a time */
 #define ISO_SPI_NSS_Pin                 ADBMS_CS1_Pin
 #define ISO_SPI_NSS_GPIO_Port           ADBMS_CS1_GPIO_Port
+#define ISO_SPI_FAR_NSS_Pin             ADBMS_CS2_Pin
+#define ISO_SPI_FAR_NSS_GPIO_Port       ADBMS_CS2_GPIO_Port
 
 #define CONT_POS_CLOSE	    HAL_GPIO_WritePin(CONT_POS_GPIO_Port,CONT_POS_Pin,GPIO_PIN_SET)
 #define CONT_POS_OPEN	    HAL_GPIO_WritePin(CONT_POS_GPIO_Port,CONT_POS_Pin,GPIO_PIN_RESET)

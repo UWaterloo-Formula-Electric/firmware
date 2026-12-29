@@ -139,12 +139,24 @@ HAL_StatusTypeDef batt_format_command(uint8_t cmdByteLow, uint8_t cmdByteHigh, u
 HAL_StatusTypeDef batt_format_write_config_command(uint8_t cmdByteLow, uint8_t cmdByteHigh, uint8_t *txBuffer, uint8_t writeData[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE], uint8_t writeDataSize);
 void batt_gen_pec(uint8_t * arrdata, unsigned int num_bytes, uint8_t * pecAddr);
 void batt_gen_pec_data(uint8_t * arrdata, unsigned int num_bytes, uint8_t * pecAddr, uint8_t cmd_counter);
-HAL_StatusTypeDef batt_spi_tx(uint8_t *txBuffer, size_t len);
+
+/* The two ends the chips' isoSPI ring can be reached from. ams_chain.c decides which are used */
+typedef enum {
+    CHAIN_CS1 = 0, // Device 0 answers first
+    CHAIN_CS2,     // The last device answers first
+    NUM_CHAIN_SIDES
+} ChainSide_t;
+
+/* Transfers through one end */
+HAL_StatusTypeDef batt_spi_tx_side(ChainSide_t side, uint8_t *txBuffer, size_t len);
+HAL_StatusTypeDef spi_tx_rx_side(ChainSide_t side, uint8_t *tdata, uint8_t *rbuffer, unsigned int len);
+/* CS1 only, for the older chips */
 HAL_StatusTypeDef spi_tx_rx(uint8_t * tdata, uint8_t * rbuffer, unsigned int len);
 void fillDummyBytes(uint8_t * buf, uint32_t length);
 HAL_StatusTypeDef checkPEC(uint8_t *rxBuffer, size_t dataSize);
 HAL_StatusTypeDef checkPECData(uint8_t *rxBuffer, size_t dataSize);
-int batt_spi_wakeup(bool sleeping);
+/* Wakes the chips through one end */
+void batt_spi_wakeup_side(ChainSide_t side, bool sleeping);
 float batt_convert_voltage_to_temp(float voltage);
 /** When global mock is on, all channels get this °C in @ref batt_thermistor_adc_to_temp; else polynomial from @a voltageThermistor. */
 float batt_thermistor_adc_to_temp(int tempIdx, float voltageThermistor);
