@@ -88,6 +88,11 @@ BO_ 2285112323 PDU_Lipo_Info: 6 PDU
 BO_ 2287930371 PDU_Temperature: 2 PDU
  SG_ PDU_Temp : 0|16@1+ (0.01,-100) [-100|555.35] "C" Vector__XXX
 
+BO_ 2288126979 PDU_Channel_Diag: 8 PDU
+ SG_ PDU_Channel_On_Mask : 0|24@1+ (1,0) [0|16777215] "" BMU
+ SG_ PDU_Channel_Fault_Mask : 24|24@1+ (1,0) [0|16777215] "" Vector__XXX
+ SG_ PDU_Channel_Open_Load_Count : 48|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ PDU_Channel_Last_Fault : 56|8@1+ (1,0) [0|255] "" Vector__XXX
 BO_ 2566849012 IMD_Info_General: 7 Vector__XXX
  SG_ IMD_Device_activity : 48|8@1- (1,0) [0|0] ""  BMU
  SG_ IMD_Faults : 32|16@1+ (1,0) [0|0] ""  BMU

@@ -16,6 +16,7 @@
 #include "debug.h"
 #include "userCan.h"
 #include "canHeartbeat.h"
+#include "canReceive.h"
 #include "controlStateMachine_mock.h"
 #include "controlStateMachine.h"
 #include "batteries.h"
@@ -57,6 +58,9 @@ void userInit()
         Error_Handler();
     }
 
+    if (canAcceptPduChannelDiag() != HAL_OK) {
+        Error_Handler();
+    }
     if (initBusVoltagesAndCurrentQueues() != HAL_OK) {
         Error_Handler();
     }
