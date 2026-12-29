@@ -64,6 +64,7 @@
 #include "stdio.h"
 #include "generalErrorHandler.h"
 #include "watchdog.h"
+#include "bootSafety.h"
 #include "stm32f7xx_hal_timebase_tim.c"
 /* USER CODE END Includes */
 
@@ -108,6 +109,7 @@ __weak void userInit() {}
 int main(void)
 {
   /* USER CODE BEGIN 1 */
+  bootSafetyCheckReset();   // has to run before checkForWDReset() clears the reset flags
   checkForWDReset();
   /* USER CODE END 1 */
 
@@ -124,7 +126,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+  bootSafetyCheckClock();   // uses the internal oscillator if the crystal didn't start
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -139,10 +141,10 @@ int main(void)
   MX_I2C1_Init();
   MX_ADC3_Init();
   MX_TIM9_Init();
+  MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
   userInit();
-  printWDResetState();
-  handleWatchdogReset();
+  // No handleWatchdogReset() like the other boards, that stops the PDU for good after a crash. See bootSafety.h
   /* USER CODE END 2 */
 
   /* Call init function for freertos objects (in freertos.c) */
@@ -212,9 +214,11 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
-  PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_UART4|RCC_PERIPHCLK_I2C1;
+  PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_UART4|RCC_PERIPHCLK_I2C1
+                              |RCC_PERIPHCLK_I2C2;
   PeriphClkInitStruct.Uart4ClockSelection = RCC_UART4CLKSOURCE_PCLK1;
   PeriphClkInitStruct.I2c1ClockSelection = RCC_I2C1CLKSOURCE_PCLK1;
+  PeriphClkInitStruct.I2c2ClockSelection = RCC_I2C2CLKSOURCE_PCLK1;
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -254,7 +258,12 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
-  	handleError();
+  if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED)
+  {
+    bootSafetyEarlyError();   // handleError() needs the RTOS, so this is reported once it is running
+    return;
+  }
+  handleError();
   /* USER CODE END Error_Handler_Debug */
 }
 

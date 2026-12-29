@@ -21,17 +21,19 @@ jobs:
 
       - name: Build all firmware code
         run: |
+          TARGET=all
+          if [ "${{ github.ref_name }}" == "PDU_2027" ]; then TARGET=pdu; fi
           docker run --rm \
             -v "${{ github.workspace }}":/workspace \
             -w /workspace \
             addis0n/arm-none-eabi-gcc-plus-python:wfe2022 \
             bash -c "pip install -r common/requirements.txt && \
                      git config --global --add safe.directory /workspace && \
-                     make all"
+                     make $TARGET"
 
       # Upload binaries as artifacts (now runs on host with modern glibc)
       - name: Upload build artifacts
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || contains(fromJSON('["PDU_2027"]'), github.ref_name))
         uses: actions/upload-artifact@v4
         with:
           name: firmware-binaries
@@ -46,27 +48,64 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || contains(fromJSON('["PDU_2027"]'), github.ref_name))
     
     steps:
+      # Checkout first, it cleans untracked files so it must run before the artifact download
+      - name: Checkout code
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           name: firmware-binaries
           path: Bin
 
-      # Determine tag based on branch (stable for main, latest for develop)
+      # Determine tag based on branch (stable for main, latest for develop, dev-<branch> for dev branches)
       - name: Set release tag
         id: set_tag
         run: |
           if [ "${{ github.ref }}" == "refs/heads/main" ]; then
             echo "tag=stable" >> $GITHUB_OUTPUT
+            echo "dev=false" >> $GITHUB_OUTPUT
           elif [ "${{ github.ref }}" == "refs/heads/develop" ]; then
             echo "tag=latest" >> $GITHUB_OUTPUT
+            echo "dev=false" >> $GITHUB_OUTPUT
+          else
+            echo "tag=dev-${{ github.ref_name }}" >> $GITHUB_OUTPUT
+            echo "dev=true" >> $GITHUB_OUTPUT
           fi
+
+      # Dev branches get their own prerelease with only the PDU binaries, tag moved to the latest commit
+      - name: Move dev branch tag to this commit
+        if: steps.set_tag.outputs.dev == 'true'
+        run: |
+          git tag -f "${{ steps.set_tag.outputs.tag }}" "${{ github.sha }}"
+          git push -f origin "refs/tags/${{ steps.set_tag.outputs.tag }}"
+
+      - name: Upload PDU binaries to dev branch Release
+        if: steps.set_tag.outputs.dev == 'true'
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.set_tag.outputs.tag }}
+          name: PDU Dev Build - ${{ github.ref_name }}
+          body: |
+            PDU binaries built from branch ${{ github.ref_name }}
+
+            **Commit:** ${{ github.sha }}
+            **Date:** ${{ github.event.head_commit.timestamp }}
+          files: |
+            Bin/**/pdu.bin
+            Bin/**/pdu.elf
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # Upload binaries to GitHub Release (runs on host with modern glibc)
       - name: Upload binaries to GitHub Release
+        if: steps.set_tag.outputs.dev != 'true'
         uses: softprops/action-gh-release@v1
         with:
           tag_name: ${{ steps.set_tag.outputs.tag }}
