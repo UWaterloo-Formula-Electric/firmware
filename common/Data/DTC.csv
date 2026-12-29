@@ -71,4 +71,4 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 70,AMS_Failure,BMU,1,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"AMS failed"
 71, BMU_Close_To_Edge, BMU, 1, "PDU,DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"BMU close to edge, going hv down"
 72,Brake_Position_FAIL,VCU_F7,2,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,Brake position sensor detected a failure
-73,HIL_ERROR,HIL,1,VCU_BEAGLEBONE,NA,HIL: unknown error occured
+110,HIL_ERROR,HIL,1,VCU_BEAGLEBONE,NA,HIL: unknown error occured

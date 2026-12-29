@@ -83,7 +83,7 @@ the file name.
 Every DTC goes out on the bus in the `HIL_DTC` frame through the generated
 `sendCAN_HIL_DTC()`, the same as the vehicle boards. A `handleError()` sends
 `ERROR_HANDLER` (code 53, data = the line `handleError()` was called from)
-and then `HIL_ERROR` (code 73). No board lists itself as a receiver of
+and then `HIL_ERROR` (code 110). No board lists itself as a receiver of
 `HIL_DTC`, so boards under test ignore it. Watch for it on a CAN logger.
 
 **Not used, on purpose:**
