@@ -20,6 +20,13 @@
 
 volatile uint8_t acc_fan_command_override = 0;
 
+// Set by the VCU cooling button, forces cooling on even when the motors are off
+static volatile bool manualCoolingOverride = false;
+
+void toggleCooling(void) {
+    manualCoolingOverride = !manualCoolingOverride;
+}
+
 void coolingOff(void) {
     DEBUG_PRINT("Turning cooling off\n");
     PUMP_1_DISABLE;
@@ -118,7 +125,15 @@ void coolingTask(void *pvParameters) {
                 sendDTC_FATAL_PDU_Motor_Overheat();
             }
         }
-        else 
+        else if (manualCoolingOverride)
+        {
+            // Button can only force cooling on, never off while the motors run
+            if (!isCoolingEnabled) {
+                isCoolingEnabled = true;
+                coolingOn();
+            }
+        }
+        else
         {
             if (!acc_fan_command_override) {
                 if (isCoolingEnabled) {

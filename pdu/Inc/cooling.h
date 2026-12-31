@@ -20,5 +20,6 @@ typedef enum Cooling_States_t {
 
 void coolingOff(void);
 void coolingOn(void);
+void toggleCooling(void);
 
 #endif /* end of include guard: COOLING_H */
