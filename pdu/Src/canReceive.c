@@ -6,6 +6,7 @@
 #include "debug.h"
 #include "boardTypes.h"
 #include "canReceive.h"
+#include "cooling.h"
 
 void CAN_Msg_UartOverCanConfig_Callback() {
     isUartOverCanEnabled = UartOverCanConfigSignal & 0x4;
@@ -16,6 +17,13 @@ void CAN_Msg_VCU_EM_Power_State_Request_Callback() {
         fsmSendEventISR(&mainFsmHandle, EV_EM_Enable);
     } else {
         fsmSendEventISR(&mainFsmHandle, EV_EM_Disable);
+    }
+}
+
+void CAN_Msg_VCU_buttonEvents_Callback() {
+    if (Cooling) {
+        DEBUG_PRINT_ISR("Cooling button toggle\n");
+        toggleCooling();
     }
 }
 

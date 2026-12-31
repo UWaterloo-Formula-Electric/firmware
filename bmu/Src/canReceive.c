@@ -38,6 +38,7 @@ void CAN_Msg_VCU_buttonEvents_Callback()
         fsmSendEventISR(&fsmHandle, EV_HV_Toggle);
     }
     if(Cooling){
+        DEBUG_PRINT_ISR("Fan Toggle\n");
         static bool fanState = false;
         fanState = !fanState;
         setManualFanOverride(fanState);
