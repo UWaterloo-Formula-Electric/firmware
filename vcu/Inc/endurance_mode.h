@@ -12,6 +12,7 @@ void endurance_mode_EM_callback(void);
 void set_lap_limit(uint32_t laps);
 void trigger_lap(void);
 void toggle_endurance_mode(void);
+void disable_endurance_mode(void);
 bool is_endurance_mode_enabled(void);
 
 #endif
