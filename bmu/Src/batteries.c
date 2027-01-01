@@ -2147,7 +2147,7 @@ void batteryTask(void *pvParameter)
             released_soc = true;
         }
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
-\        if (amsChecksPassed && isThermistorSweepComplete()) {
+        if (amsChecksPassed && isThermistorSweepComplete()) {
             amsRelayClose();
         }
 #else
