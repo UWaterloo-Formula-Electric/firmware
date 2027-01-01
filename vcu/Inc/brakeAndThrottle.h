@@ -22,7 +22,8 @@
 #define BRAKE_PRESSURE_SENSOR_MIN_V 0.5f
 #define BRAKE_PRESSURE_SENSOR_MAX_V 4.5f
 #define BRAKE_PRESSURE_SENSOR_OPEN_CIRCUIT_V 0.25f
-#define BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V 4.75f
+// Above sensor full scale, below open wire from the pullup resistor
+#define BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V 4.6f
 #define BRAKE_PRESSURE_SENSOR_MIN_PSI 0.0f
 #define BRAKE_PRESSURE_SENSOR_MAX_PSI 5000.0f
 #define BRAKE_PRESSURE_ADC_REF_V 2.5f  // 2027 VCU: REF3425 on VREF+
@@ -40,12 +41,16 @@
 #define TPS_TOLERANCE_PERCENT 15  // Should be 10 but pots are noisy
 #define TPS_IMPLAUSIBILITY_PERSIST_MS 50  // T.4.2.5 allows 100 ms, rest is margin for median filter delay
 #define ADC_STALE_TIMEOUT_MS 50  // No new ADC scan for this long is a fault. Scans are ~10 ms apart, T.4.2.5 allows 100 ms
+#define SENSOR_FAULT_PERSIST_MS 50  // Pot supplies and the brake pressure sensor. T.4.3.3 allows 100 ms, rest is margin as above
+#define MC_COMMAND_FAIL_PERSIST_MS 20  // No torque command sent for this long is a fault (5 loops)
 #define TPS_MAX_WHILE_BRAKE_PRESSED_PERCENT 25
 #define TPS_WHILE_BRAKE_PRESSED_RESET_PERCENT 5
 
 // TODO: 2027 VCU: recalibrate all the raw ADC limits below (throttle A/B, brake position, brake pressure, steering) on
-// the real board. They were measured on the old board, the new one has a 2.5V ADC reference, a 1/2 divider and a 4.7k
-// pull-up to 5V on each sensor signal. Also unplug each sensor and check it reads outside its valid range (expect ~4000)
+// the real board. They were measured on the old board. On the new one 0 to 5V at the connector reads 0 to 4095 (1/2
+// divider, 2.5V ADC reference), the old one read 4095 at 4.95V, so they should be within ~1%. An unplugged sensor reads
+// ~0, or ~4000 if its 4.7k pull-up (R318) is fitted: unplug each one and check it reads outside its valid range.
+// T.4.2.3 wants an unplugged pot to end up at its 0% end, so R318 belongs on the one that falls when pressed, A
 // The throttle limits are only the backup: the ones in use come from the EEPROM, see THROTTLE_CALIBRATION_USE_EEPROM in
 // calibration.h
 #define THROTT_A_LOW (380)
@@ -84,6 +89,8 @@
 
 #define SNS_MON_NOMINAL   1741   // 5 V supply
 #define SNS_MON_TOLERANCE 87    // 5%
+#define SNS_MON_DIVIDER_SCALE 4.70f  // 100k/27k
+#define GLV_DIVIDER_SCALE 7.99f      // 100k/14.3k
 
 // Past its 0% end a pot reads 0%, but A and B slope opposite ways, so a ground shift, supply droop or slipped pot
 // pushes one past zero while the other reads above 0%, and their average could drive a few Nm with the pedal
@@ -154,6 +161,7 @@ typedef enum ThrottleFailure_t {
     THROTTLE_FAIL_ADC_START = 3,
     THROTTLE_FAIL_POT_A_RANGE = 4,
     THROTTLE_FAIL_POT_B_RANGE = 5,
+    THROTTLE_FAIL_POT_SUPPLY = 6,
 } ThrottleFailure_t;
 
 bool isBrakePressed();
@@ -165,6 +173,9 @@ HAL_StatusTypeDef brakeAndThrottleStart();
 int getSteeringAngle();
 float getBrakePositionPercent();
 float getBrakePotentiometerPercent();
+bool isSensorSupplyOk(ADC_Indices_t snsMonIndex);
+float getSensorSupplyVoltage(ADC_Indices_t snsMonIndex);
+float getGlvVoltage(void);
 
 extern uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS];
 bool isAdcDataFresh(void);
@@ -176,5 +187,6 @@ float getThrottleBFiltered();
 float calculate_throttle_percent1(uint16_t tps_value);
 float calculate_throttle_percent2(uint16_t tps_value);
 ThrottleStatus_t getNewThrottle(float *throttleOut, ThrottleFailure_t *failureOut);
+ThrottleFailure_t getThrottlePositionPercent(float *throttleOut);
 
 #endif /* end of include guard: BRAKEANDTHROTTLE_H */

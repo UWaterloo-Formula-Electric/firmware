@@ -15,6 +15,7 @@
 #include "cmsis_os.h"
 #include "watchdog.h"
 #include "motorController.h"
+#include "bsp.h"
 #include "debug.h"
 
 /*********************************************************************************************************************/
@@ -66,6 +67,12 @@ void trigger_lap(void)
 void toggle_endurance_mode(void)
 {
 	in_endurance_mode = !in_endurance_mode;
+}
+
+void disable_endurance_mode(void)
+{
+	in_endurance_mode = false;
+	ENDURANCE_LED_OFF;
 }
 
 bool is_endurance_mode_enabled(void)

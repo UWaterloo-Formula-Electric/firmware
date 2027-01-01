@@ -15,6 +15,8 @@
 #include "vcu_F7_can.h"
 #include "debug.h"
 #include "task.h"
+#include "queue.h"
+#include "semphr.h"
 #include "inttypes.h"
 #include "drive_by_wire.h"
 #include "vcu_F7_dtc.h"
@@ -27,32 +29,84 @@
 
 #define USE_BRAKE_ANGLE_FOR_REGEN
 
+extern xQueueHandle CAN_Priority0_Queue;
+extern xQueueHandle CAN_Priority2_Queue;
 
 MotorControllerSettings mcSettings = {0};
 
+static SemaphoreHandle_t mcCommandMutex = NULL;
+
+/*
+ * Torque gate: no enable command goes to the inverter while this is closed
+ */
+static volatile bool torqueAllowed = false;
+static volatile uint32_t torqueBlockCount = 0;
+
+void blockTorque(void)
+{
+    UBaseType_t savedMask = taskENTER_CRITICAL_FROM_ISR();
+    torqueAllowed = false;
+    torqueBlockCount++;
+    taskEXIT_CRITICAL_FROM_ISR(savedMask);
+}
+
+uint32_t getTorqueBlockCount(void)
+{
+    return torqueBlockCount;
+}
+
+/*
+ * @param torqueBlocksAtStart getTorqueBlockCount() from before the checks that led to this
+ * @ret False, with the gate still closed, if torque was blocked since then
+ */
+bool allowTorque(uint32_t torqueBlocksAtStart)
+{
+    bool allowed = false;
+
+    taskENTER_CRITICAL();
+    if (torqueBlockCount == torqueBlocksAtStart) {
+        torqueAllowed = true;
+        allowed = true;
+    }
+    taskEXIT_CRITICAL();
+
+    return allowed;
+}
+
+bool isTorqueAllowed(void)
+{
+    return torqueAllowed;
+}
+
 HAL_StatusTypeDef initMotorControllerSettings()
 {
+    mcCommandMutex = xSemaphoreCreateMutex();
+    if (mcCommandMutex == NULL) {
+        ERROR_PRINT("Failed to create MC command mutex\n");
+        return HAL_ERROR;
+    }
+
     mcSettings.DriveTorqueLimit = MAX_TORQUE_DEMAND_DEFAULT_NM; 
+    mcSettings.UserTorqueLimit = MAX_MOTOR_TORQUE_NM;
     mcSettings.MaxTorqueDemand = MAX_MOTOR_TORQUE_NM;
     mcSettings.BrakeRegenTorqueDemand = MAX_REGEN_TORQUE_DEMAND_DEFAULT_NM;
     mcSettings.MaxRegenTorqueDemand = MAX_REGEN_TORQUE_NM;
 
     // TODO - legacy settings - do we still need?
-    mcSettings.ForwardSpeedLimit = SPEED_LIMIT_DEFAULT;
     mcSettings.DischargeCurrentLimit = DISCHARGE_CURRENT_LIMIT_DEFAULT;
     mcSettings.ChargeCurrentLimit = CHARGE_CURRENT_LIMIT_DEFAULT;
-    return HAL_OK;
-}
-
-HAL_StatusTypeDef setForwardSpeedLimit(float limit)
-{
-    mcSettings.ForwardSpeedLimit = limit;
     return HAL_OK;
 }
 
 HAL_StatusTypeDef setTorqueLimit(float limit)
 {
     mcSettings.DriveTorqueLimit = limit;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef setUserTorqueLimit(float limit)
+{
+    mcSettings.UserTorqueLimit = limit;
     return HAL_OK;
 }
 
@@ -90,46 +144,56 @@ HAL_StatusTypeDef mcClearFaults() {
     return mcWriteParamCommand(INVERTER_FAULT_CLEAR_ADDRESS, 0);
 }
 
-HAL_StatusTypeDef mcInit() {
+/*
+ * Waits for the inverter to boot and release its lockout. It releases it on a disable command.
+ */
+HAL_StatusTypeDef mcInit(uint32_t torqueBlocksAtStart) {
     DEBUG_PRINT("Waiting for MC to complete startup checks\n");
     // Todo - Read and check EEPROM values
 
-    DEBUG_PRINT("Starting MC ..\n");
+    const TickType_t startTick = xTaskGetTickCount();
 
-    uint32_t startTick = xTaskGetTickCount();
-
-    // Attempt to disable the lockout
-    while ((xTaskGetTickCount() - startTick < (INVERTER_ON_TIMEOUT_MS)) && 
-           (isLockoutDisabled() == false))
-    {
-        sendLockoutReleaseToMC();
+    while (!isInverterResponding() || !isLockoutDisabled() || getInverterVSMState() == INV_VSM_State_FAULT_STATE) {
+        if (getTorqueBlockCount() != torqueBlocksAtStart) {
+            ERROR_PRINT("HV went off or a fault came in while the inverter was starting\n");
+            return HAL_ERROR;
+        }
+        if (xTaskGetTickCount() - startTick >= pdMS_TO_TICKS(INVERTER_ON_TIMEOUT_MS)) {
+            ERROR_PRINT("Inverter lockout could not be released\n");
+            return HAL_TIMEOUT;
+        }
         vTaskDelay(pdMS_TO_TICKS(THROTTLE_POLL_TIME_MS));
     }
 
-
-    if ((isLockoutDisabled() == false) ||
-        (getInverterVSMState() == INV_VSM_State_FAULT_STATE)) {
-        ERROR_PRINT("Inverter lockout could not be released\n");
-        return HAL_TIMEOUT;
-    }
-
     DEBUG_PRINT("Motor controller ready.\n");
-
-    // This isn't really used, but may have future use?
-    initMotorControllerSettings();
-
-    requestTorqueFromMC(0, MOTORING);
-
     return HAL_OK;
 }
 
-HAL_StatusTypeDef sendDisableMC(void) {
-    VCU_INV_Inverter_Enable = INVERTER_OFF;
+static HAL_StatusTypeDef sendCommandToMC(bool enable, float torque, float torqueLimit, uint32_t lockTimeoutMs)
+{
+    if (xSemaphoreTake(mcCommandMutex, pdMS_TO_TICKS(lockTimeoutMs)) != pdTRUE) {
+        return HAL_BUSY;
+    }
+
+    if (!isTorqueAllowed()) {
+        enable = false;
+    }
+
+    VCU_INV_Torque_Command = enable ? torque : 0;
+    VCU_INV_Speed_Command = TORQUE_MODE_SPEED_REQUEST;
+    VCU_INV_Direction_Command = INVERTER_DIRECTION_FORWARD;
+    VCU_INV_Inverter_Enable = enable ? INVERTER_ON : INVERTER_OFF;
     VCU_INV_Inverter_Discharge = INVERTER_DISCHARGE_DISABLE;
     VCU_INV_Speed_Mode_Enable = SPEED_MODE_OVERRIDE_FALSE;
-    VCU_INV_Torque_Limit_Command = TORQUE_LIMIT_OVERRIDE_FALSE;
+    VCU_INV_Torque_Limit_Command = torqueLimit;
+    HAL_StatusTypeDef rc = sendCAN_MC_Command_Message();
 
-    if (sendCAN_MC_Command_Message() != HAL_OK) {
+    xSemaphoreGive(mcCommandMutex);
+    return rc;
+}
+
+HAL_StatusTypeDef sendDisableMC(void) {
+    if (sendCommandToMC(false, 0, TORQUE_LIMIT_OVERRIDE_FALSE, MC_DISABLE_LOCK_TIMEOUT_MS) != HAL_OK) {
         ERROR_PRINT("Failed to send disable message to MC\n");
         sendDTC_FATAL_VCU_F7_MC_DISABLE_ERROR();
         return HAL_ERROR;
@@ -138,18 +202,20 @@ HAL_StatusTypeDef sendDisableMC(void) {
     return HAL_OK;
 }
 
-
 HAL_StatusTypeDef sendLockoutReleaseToMC() {
-    // Based on Cascadia Motion documentation, need to send an inverter disable command to release lockout
-    // Note - lockout will not disable if inverter is faulted
-
-    return sendDisableMC();
+    if (uxQueueSpacesAvailable(CAN_Priority0_Queue) == 0) {
+        return HAL_BUSY;
+    }
+    return sendCommandToMC(false, 0, TORQUE_LIMIT_OVERRIDE_FALSE, MC_COMMAND_LOCK_TIMEOUT_MS);
 }
 
 float maxMotoringTorque(){
-    float maxTorqueDemand = min(mcSettings.MaxTorqueDemand, mcSettings.DriveTorqueLimit);
+    float maxTorqueDemand = min(mcSettings.MaxTorqueDemand, min(mcSettings.DriveTorqueLimit, mcSettings.UserTorqueLimit));
     #ifdef ENABLE_POWER_LIMIT
-    maxTorqueDemand = min(maxTorqueDemand, max(0, INV_POWER_LIMIT/(INV_Motor_Speed*RPM_TO_RAD))); // P=Tω 
+    // P=Tω. Not when stopped or rolling backwards (+ive torque no pwr andm akes ts is negative)
+    if (INV_Motor_Speed > 0) {
+        maxTorqueDemand = min(maxTorqueDemand, INV_POWER_LIMIT/(INV_Motor_Speed*RPM_TO_RAD));
+    }
     #endif
     return maxTorqueDemand;
 }
@@ -209,9 +275,10 @@ float mapBrakeToRegenTorque(float brake_percent) {
 }
 
 /**
- * @brief Requests positive or negative torque from the motor controller
+ * @brief Requests positive or negative torque from the motor controller. Goes out as a disable if torque is blocked
  * @param requestTorque The requested torque in Nm (this must be positive)
  * @param commandMode The command mode (MOTORING or REGEN)
+ * @ret HAL_BUSY if it wasn't sent because the CAN queue is full, without waiting for it
  */
 HAL_StatusTypeDef requestTorqueFromMC(float requestTorque, InvCommandMode_t commandMode) {
     if (requestTorque < 0) {
@@ -235,22 +302,15 @@ HAL_StatusTypeDef requestTorqueFromMC(float requestTorque, InvCommandMode_t comm
     }
 
     INV_Tractive_Power_kW = INV_DC_Bus_Voltage*INV_DC_Bus_Current*W_TO_KW; //V and I values are sent as V*10 and A*10
-    sendCAN_VCU_INV_Power();
-
-    VCU_INV_Torque_Command = requestTorque;
-    VCU_INV_Speed_Command = TORQUE_MODE_SPEED_REQUEST;
-    VCU_INV_Direction_Command = INVERTER_DIRECTION_FORWARD;
-    VCU_INV_Inverter_Enable = INVERTER_ON;
-    VCU_INV_Inverter_Discharge = INVERTER_DISCHARGE_DISABLE;
-    VCU_INV_Speed_Mode_Enable = SPEED_MODE_OVERRIDE_FALSE;
-
-    // if torque limit is set to 0 then we use the default limits from the CM200DZ eeprom
-    VCU_INV_Torque_Limit_Command = USE_INV_LIMITS ? INV_TORQUE_REGEN_LIMIT_ENABLED_VALUE: maxTorqueDemand;
-
-    if (sendCAN_MC_Command_Message() != HAL_OK) {
-        ERROR_PRINT("Failed to send command message to MC\n");
-        return HAL_ERROR;
+    if (uxQueueSpacesAvailable(CAN_Priority2_Queue) > 0) {
+        sendCAN_VCU_INV_Power();
     }
 
-    return HAL_OK;
+    if (uxQueueSpacesAvailable(CAN_Priority0_Queue) == 0) {
+        return HAL_BUSY;
+    }
+
+    // if torque limit is set to 0 then we use the default limits from the CM200DZ eeprom
+    return sendCommandToMC(true, requestTorque, USE_INV_LIMITS ? INV_TORQUE_REGEN_LIMIT_ENABLED_VALUE: maxTorqueDemand,
+                           MC_COMMAND_LOCK_TIMEOUT_MS);
 }

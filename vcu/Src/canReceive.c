@@ -32,18 +32,27 @@
  * Variables for keeping track of external board statuses that get updated by
  * Can messages
  */
-volatile bool motorControllersStatus = false;
-volatile bool inverterLockoutDisabled = false;
-volatile uint8_t inverterVSMState;
+static volatile bool motorControllersStatus = false;
+static volatile bool inverterLockoutDisabled = false;
+static volatile uint8_t inverterVSMState;
 // When the last MC_Internal_States arrived, see isInverterResponding
 static volatile TickType_t lastInverterMsgTick = 0;
+static volatile bool contactorsOpening = false;
+
+#define BMU_STATE_DISAGREE_MSGS 3
+static volatile bool hvStateFaked = false;
 
 /*
  * Functions to get external board status
  */
 bool getHvEnableState()
 {
-    return HV_Power_State == HV_Power_State_On;
+    return HV_Power_State == HV_Power_State_On && !contactorsOpening;
+}
+
+bool isInverterPowered(void)
+{
+    return motorControllersStatus;
 }
 
 bool isLockoutDisabled()
@@ -51,9 +60,11 @@ bool isLockoutDisabled()
     return inverterLockoutDisabled;
 }
 
-void resetMCLockout()
+void resetInverterStatus(void)
 {
     inverterLockoutDisabled = false;
+    inverterVSMState = 0;
+    lastInverterMsgTick = 0;
 }
 
 /*
@@ -68,7 +79,7 @@ bool isInverterResponding(void)
 }
 
 // How long ago the last MC_Internal_States arrived
-// @ret False if none has arrived since boot
+// @ret False if none has arrived since the inverter was last turned on
 bool getInverterMsgAgeMs(uint32_t *ageOut)
 {
     TickType_t lastMsg = lastInverterMsgTick;
@@ -92,18 +103,19 @@ void CAN_Msg_PDU_ChannelStatus_Callback()
     bool inverterOn = (StatusPowerInverter == StatusPowerInverter_CHANNEL_ON);
 
     if (!motorControllersStatus && inverterOn) {
+        motorControllersStatus = true;
         xTaskNotifyFromISR( driveByWireHandle,
                             (1<<NTFY_MCs_ON),
                             eSetBits,
                             &xHigherPriorityTaskWoken );
-        motorControllersStatus = true;
     } else if (motorControllersStatus && !inverterOn) {
         // Only send a notification if MCs turned off if MCs were already ON
+        motorControllersStatus = false;
+        resetInverterStatus();
         xTaskNotifyFromISR( driveByWireHandle,
                             (1<<NTFY_MCs_OFF),
                             eSetBits,
                             &xHigherPriorityTaskWoken );
-        motorControllersStatus = false;
     }
 
     portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
@@ -111,6 +123,8 @@ void CAN_Msg_PDU_ChannelStatus_Callback()
 
 void DTC_Fatal_Callback(BoardIDs board)
 {
+    blockTorque();
+
     // Runs in the CAN interrupt for a received DTC, but in whichever context failed when called by Error_Handler
     if (xPortIsInsideInterrupt()) {
         DEBUG_PRINT_ISR("DTC Received from board %lu\n", (uint32_t)board);
@@ -129,27 +143,82 @@ void DTC_Fatal_Callback(BoardIDs board)
 void CAN_Msg_PrechargeState_Callback() {
     DEBUG_PRINT_ISR("Received precharge state %u\n", (uint8_t)PrechargeState);
     if (PrechargeState < 5){
+        contactorsOpening = false;
         setPendingHvResponse();
     }
 }
+
+static void handleHvPowerStateISR(void)
+{
+    receivedHvResponse();
+    if (HV_Power_State != HV_Power_State_On) {
+        contactorsOpening = false;
+        blockTorque();
+        fsmSendEventISR(&VCUFsmHandle, EV_Hv_Disable);
+    } else if (!contactorsOpening) {    // Else it's the old state, a new HV on only comes after a precharge
+        fsmSendEventISR(&VCUFsmHandle, EV_CAN_Receive_HV);
+    }
+}
+
 /**
  * BMU Power state CAN message callback.
  * Signals to the main task the HV power state has changed
  */
 void CAN_Msg_BMU_HV_Power_State_Callback() {
     DEBUG_PRINT_ISR("Receive hv power state\n");
-    receivedHvResponse();
-    if (HV_Power_State != HV_Power_State_On) {
-        fsmSendEventISR(&VCUFsmHandle, EV_Hv_Disable);
-        resetMCLockout();
-    } else {
-        fsmSendEventISR(&VCUFsmHandle, EV_CAN_Receive_HV);
+    handleHvPowerStateISR();
+}
+
+void CAN_Msg_BMU_batteryStatusHV_Callback(void)
+{
+    static uint8_t disagreeCount = 0;
+    const bool hvOn = getHvEnableState();
+    const bool disagrees = hvOn ? (StateBMS == StateBMS_Self_Check || StateBMS == StateBMS_Wait_System_Up
+                                   || StateBMS == StateBMS_HV_Disable || StateBMS == StateBMS_Precharge)
+                                : (StateBMS == StateBMS_HV_Enable);
+
+    if (!disagrees || hvStateFaked) {
+        disagreeCount = 0;
+        return;
     }
+    if (++disagreeCount < BMU_STATE_DISAGREE_MSGS) {
+        return;
+    }
+
+    disagreeCount = 0;
+    ERROR_PRINT_ISR("BMU says HV is %s, going by that\n", hvOn ? "off" : "on");
+    contactorsOpening = false;
+    HV_Power_State = hvOn ? HV_Power_State_Off : HV_Power_State_On;
+    handleHvPowerStateISR();
+}
+
+void fakeHvState(bool on)
+{
+    hvStateFaked = true;
+    contactorsOpening = false;
+    HV_Power_State = on ? HV_Power_State_On : HV_Power_State_Off;
+    receivedHvResponse();
+    if (!on) {
+        blockTorque();
+    }
+    fsmSendEvent(&VCUFsmHandle, on ? EV_CAN_Receive_HV : EV_Hv_Disable, portMAX_DELAY);
+}
+
+void fakeInverterPower(bool on)
+{
+    motorControllersStatus = on;
+    if (!on) {
+        resetInverterStatus();
+    }
+    xTaskNotify(driveByWireHandle, on ? (1<<NTFY_MCs_ON) : (1<<NTFY_MCs_OFF), eSetBits);
 }
 
 void CAN_Msg_BMU_DTC_Callback(int DTC_CODE, int DTC_Severity, int DTC_Data) {
     switch (DTC_CODE) {
         case WARNING_CONTACTOR_OPEN_IMPENDING:
+            contactorsOpening = true;
+            blockTorque();
+            receivedHvResponse();
             fsmSendEventISR(&VCUFsmHandle, EV_Hv_Disable);
             break;
         case FATAL_IMD_Failure:
@@ -180,19 +249,20 @@ void CAN_Msg_TractionControlConfig_Callback()
 	tc_kI = TC_kI;
 	tc_kD = TC_kD;
 	desired_slip = TC_desiredSlipPercent;
-	DEBUG_PRINT_ISR("tc_kP is %f\n", tc_kP);
+	DEBUG_PRINT_ISR("TC config updated\n");
 }
 
-void CAN_Msg_MC_Internal_States_Callback() // 100 hz
+void CAN_Msg_MC_Internal_States_Callback() // 50 hz
 {
     lastInverterMsgTick = xTaskGetTickCountFromISR();
     inverterLockoutDisabled = INV_Inverter_Enable_Lockout == 0;
     inverterVSMState = INV_VSM_State;
 } 
 
-void CAN_Msg_MC_Read_Write_Param_Response_Callback()
+void CAN_Msg_MC_Read_Write_Param_Response_Callback(void)
 {
-    sendLockoutReleaseToMC();
+    DEBUG_PRINT_ISR("Inverter parameter %u: %d%s\n", (unsigned int)INV_Parameter_Response_Addr,
+                    (int)INV_Parameter_Response_Data, INV_Parameter_Response_Write_OK ? ", written" : "");
 }
 
 void CAN_Msg_MC_Current_Info_Callback(void)
@@ -202,12 +272,4 @@ void CAN_Msg_MC_Current_Info_Callback(void)
     {
         INV_Peak_Tractive_Power_kW = instPowerKw;
     }
-}
-
-/**
- * Get current HV power state, updated from BMU CAN messages
- */
-bool getHVState()
-{
-    return HV_Power_State;
 }

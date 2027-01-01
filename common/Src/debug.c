@@ -49,6 +49,8 @@ HAL_StatusTypeDef uartStartReceiving(UART_HandleTypeDef *huart) {
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
+    if (huart != &DEBUG_UART_HANDLE) { return; } // another UART (e.g. LIN) finished receiving, not the CLI
+
     BaseType_t xHigherPriorityTaskWoken;
 
     xHigherPriorityTaskWoken = pdFALSE;
@@ -160,7 +162,7 @@ void cliTask(void *pvParameters)
                 or carriage return, so it is accepted as part of the input and
                 placed into the input buffer.  When a \n is entered the complete
                 string will be passed to the command interpreter. */
-                if( rxIndex < INPUT_BUFFER_SIZE )
+                if( rxIndex < (INPUT_BUFFER_SIZE - 1) )
                 {
                     rxString[ rxIndex ] = rxBuffer;
                     rxIndex++;
@@ -516,7 +518,8 @@ void printTask(void *pvParameters)
     {
         if (xQueueReceive(printQueue, (uint8_t*) buffer, portMAX_DELAY) == pdTRUE)
         {
-            uint64_t len = strlen(buffer);
+            const char *end = memchr(buffer, '\0', sizeof(buffer));
+            uint64_t len = (end != NULL) ? (uint64_t)(end - buffer) : sizeof(buffer);
             HAL_UART_Transmit(&DEBUG_UART_HANDLE, (uint8_t*) buffer, len, UART_PRINT_TIMEOUT);
 
         #ifndef DISABLE_CAN_FEATURES

@@ -103,6 +103,7 @@ void _handleError(char *file, int line)
   }
 #else
   if (!errorOccured) {
+    errorOccured = true;
 #if !BOARD_IS_WSB(BOARD_ID)
     HAL_GPIO_WritePin(ERROR_LED_PORT, ERROR_LED_PIN, GPIO_PIN_SET);
 #endif
@@ -115,7 +116,6 @@ void _handleError(char *file, int line)
 #endif
     // Trigger whatever error handling this board has
     DTC_Fatal_Callback(BOARD_ID);
-    errorOccured = true;
   }
 #endif
 }

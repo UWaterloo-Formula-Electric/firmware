@@ -1,6 +1,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "boardMonitor.h"
 #include "bsp.h"
 #include "debug.h"
 
@@ -14,5 +15,7 @@ void mainTaskFunction(void const * argument)
         HAL_GPIO_TogglePin(DEBUG_LED_PORT, DEBUG_LED_PIN);
 
         vTaskDelayUntil(&xLastWakeTime, MAIN_TASK_PERIOD);
+
+        checkBoard();
     }
 }

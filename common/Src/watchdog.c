@@ -59,6 +59,8 @@ HAL_StatusTypeDef registerTaskToWatch(uint32_t id, uint32_t timeoutTicks,
     if (timeoutTicks == 0) return HAL_ERROR;
 
     TaskNode *node = (TaskNode *)pvPortMalloc(sizeof(TaskNode));
+    if (node == NULL) return HAL_ERROR;
+    node->next = NULL;
     node->id = id;
     node->timeoutTicks = timeoutTicks;
     node->lastCheckInTicks = xTaskGetTickCount();
@@ -71,6 +73,7 @@ HAL_StatusTypeDef registerTaskToWatch(uint32_t id, uint32_t timeoutTicks,
         node->fsmHandle = NULL;
     }
 
+    taskENTER_CRITICAL();
     if (tasksToWatchList == NULL) {
         tasksToWatchList = node;
     } else {
@@ -78,6 +81,7 @@ HAL_StatusTypeDef registerTaskToWatch(uint32_t id, uint32_t timeoutTicks,
         while (n->next != NULL) {n = n->next;}
         n->next = node;
     }
+    taskEXIT_CRITICAL();
 
     return HAL_OK;
 }
@@ -90,6 +94,7 @@ HAL_StatusTypeDef watchdogTaskChangeTimeout(uint32_t id, uint32_t timeoutTicks)
 
     while (node != NULL) {
         if (node->id == id) {
+            taskENTER_CRITICAL();
             node->timeoutTicks = timeoutTicks;
             // Treat this as a checkin as well
             // Otherwise changing timeout right before deadline might
@@ -101,6 +106,7 @@ HAL_StatusTypeDef watchdogTaskChangeTimeout(uint32_t id, uint32_t timeoutTicks)
             if (node->isFsmTask) {
                 node->fsmCheckInRequestTimeTicks = 0;
             }
+            taskEXIT_CRITICAL();
             return HAL_OK;
         }
         node = node->next;
@@ -140,6 +146,7 @@ void watchdogSignalError(uint32_t id)
 #ifndef DISABLE_CAN_FEATURES
         uint8_t data = id | (BOARD_ID << 4);
         sendDTC_FATAL_WatchdogTaskMissedCheckIn(data);
+        watchdogRefresh();
 #endif
 #if BOARD_TYPE != NUCLEO_F7
         handleError();
@@ -184,6 +191,8 @@ void watchdogTask(void *pvParameters)
 #endif
 #endif
 
+    watchdogRefresh();
+
 #ifndef DISABLE_CAN_FEATURES
     if (canStart(&CAN_HANDLE) != HAL_OK)
     {
@@ -203,34 +212,40 @@ void watchdogTask(void *pvParameters)
         node = tasksToWatchList;
         uint32_t curTick = xTaskGetTickCount();
         while (node != NULL) {
+            taskENTER_CRITICAL();
+            curTick = xTaskGetTickCount();
+            const uint32_t lastCheckInTicks = node->lastCheckInTicks;
+            const uint32_t requestTicks = node->fsmCheckInRequestTimeTicks;
+            const uint32_t timeoutTicks = node->timeoutTicks;
+            taskEXIT_CRITICAL();
+
             if (node->isFsmTask) {
-                if (node->fsmCheckInRequestTimeTicks == 0) {
+                if (requestTicks == 0) {
                     if (watchdogSendEventToFSM(node->fsmHandle) != HAL_OK)
                     {
-                        printFsmMissDetail(node, "queue full, last check in", curTick - node->lastCheckInTicks);
+                        printFsmMissDetail(node, "queue full, last check in", curTick - lastCheckInTicks);
                         watchdogSignalError(node->id);
                     }
                     node->fsmCheckInRequestTimeTicks = curTick;
                 } else {
                     // Check if we received a response to the check in request
-                    if (node->lastCheckInTicks >= node->fsmCheckInRequestTimeTicks) {
+                    if (lastCheckInTicks >= requestTicks) {
                         // Check if timeout occured
-                        if (node->lastCheckInTicks - node->fsmCheckInRequestTimeTicks > node->timeoutTicks) {
-                            printFsmMissDetail(node, "answered late, after",
-                                               node->lastCheckInTicks - node->fsmCheckInRequestTimeTicks);
+                        if (lastCheckInTicks - requestTicks > timeoutTicks) {
+                            printFsmMissDetail(node, "answered late, after", lastCheckInTicks - requestTicks);
                             watchdogSignalError(node->id);
                         }
                         node->fsmCheckInRequestTimeTicks = 0;
                     } else {
                         // We didn't receive a response, check timeout
-                        if (curTick - node->fsmCheckInRequestTimeTicks > node->timeoutTicks) {
-                            printFsmMissDetail(node, "no answer for", curTick - node->fsmCheckInRequestTimeTicks);
+                        if (curTick - requestTicks > timeoutTicks) {
+                            printFsmMissDetail(node, "no answer for", curTick - requestTicks);
                             watchdogSignalError(node->id);
                         }
                     }
                 }
             } else {
-                if (curTick - node->lastCheckInTicks > node->timeoutTicks) {
+                if (curTick - lastCheckInTicks > timeoutTicks) {
                     watchdogSignalError(node->id);
                 }
             }
@@ -242,6 +257,7 @@ void watchdogTask(void *pvParameters)
         if (!signaledError) {
             if (checkAllHeartbeats() != HAL_OK) {
                 // checkAllHeartbeats sends DTC, so don't need to do it here
+                watchdogRefresh();
                 ERROR_PRINT("Heartbeat missed!\n");
                 handleError();
                 signaledError = true;
@@ -257,10 +273,12 @@ void watchdogTask(void *pvParameters)
         if (curTick - lastHeartbeatTick >= HEARTBEAT_PERIOD_TICKS) {
             sendHeartbeat();
             lastHeartbeatTick = curTick;
+            watchdogRefresh();
         }
 #endif
 #endif
         vTaskDelay(WATCHDOGTASK_PERIOD_TICKS);
+        watchdogRefresh();
     }
 }
 
@@ -366,4 +384,3 @@ void handleWatchdogReset()
         }
     }
 }
-

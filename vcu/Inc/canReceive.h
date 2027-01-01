@@ -5,10 +5,13 @@
 #include "bsp.h"
 
 bool getHvEnableState();
+bool isInverterPowered(void);
+void resetInverterStatus(void);
 bool isLockoutDisabled();
 bool isInverterResponding(void);
 bool getInverterMsgAgeMs(uint32_t *ageOut);
-bool getHVState();
 uint8_t getInverterVSMState();
+void fakeHvState(bool on);
+void fakeInverterPower(bool on);
 
 #endif /* USER_CAN_H_ */

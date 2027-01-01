@@ -75,6 +75,13 @@ void enableHeartbeat()
     heartbeatEnabled = true;
 }
 
+// Reads last heartbeat before the current tick
+static bool heartbeatTimedOut(const volatile uint32_t *lastHeartbeat_ticks)
+{
+    const uint32_t lastTick = *lastHeartbeat_ticks;
+    return (xTaskGetTickCount() - lastTick) >= HEARTBEAT_TIMEOUT_TICKS;
+}
+
 HAL_StatusTypeDef checkAllHeartbeats()
 {
 #if IS_BOARD_NUCLEO_F7
@@ -83,10 +90,9 @@ HAL_StatusTypeDef checkAllHeartbeats()
 
     if (heartbeatEnabled)
     {
-        uint32_t curTick = xTaskGetTickCount();
 #if BOARD_ID != ID_DCU
         if (DCU_heartbeatEnabled) {
-            if (curTick - lastDCU_Heartbeat_ticks >= HEARTBEAT_TIMEOUT_TICKS)
+            if (heartbeatTimedOut(&lastDCU_Heartbeat_ticks))
             {
                 sendDTC_FATAL_DCU_MissedHeartbeat();
                 ERROR_PRINT("DCU Missed heartbeat check in\n");
@@ -97,7 +103,7 @@ HAL_StatusTypeDef checkAllHeartbeats()
 
 #if BOARD_ID != ID_PDU
         if (PDU_heartbeatEnabled) {
-            if (curTick - lastPDU_Heartbeat_ticks >= HEARTBEAT_TIMEOUT_TICKS)
+            if (heartbeatTimedOut(&lastPDU_Heartbeat_ticks))
             {
                 sendDTC_FATAL_PDU_MissedHeartbeat();
                 ERROR_PRINT("PDU Missed heartbeat check in\n");
@@ -108,7 +114,7 @@ HAL_StatusTypeDef checkAllHeartbeats()
 
 #if BOARD_ID != ID_BMU
         if (BMU_heartbeatEnabled) {
-            if (curTick - lastBMU_Heartbeat_ticks >= HEARTBEAT_TIMEOUT_TICKS)
+            if (heartbeatTimedOut(&lastBMU_Heartbeat_ticks))
             {
                 sendDTC_FATAL_BMU_MissedHeartbeat();
                 ERROR_PRINT("BMU Missed heartbeat check in\n");
@@ -119,7 +125,7 @@ HAL_StatusTypeDef checkAllHeartbeats()
 
 #if BOARD_ID != ID_VCU_F7
         if (VCU_F7_heartbeatEnabled) {
-            if (curTick - lastVCU_F7_Heartbeat_ticks >= HEARTBEAT_TIMEOUT_TICKS)
+            if (heartbeatTimedOut(&lastVCU_F7_Heartbeat_ticks))
             {
                 sendDTC_FATAL_VCU_F7_MissedHeartbeat();
                 ERROR_PRINT("VCU_F7 Missed heartbeat check in\n");
