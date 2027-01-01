@@ -114,7 +114,6 @@ int main(void)
   /* USER CODE BEGIN 2 */
   userInit();
   printWDResetState();
-  handleWatchdogReset();
   /* USER CODE END 2 */
 
   /* Call init function for freertos objects (in freertos.c) */

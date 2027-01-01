@@ -69,7 +69,7 @@ void ledTask(void *pvParameters)
                     already_errored = true;
                 }
 
-                HAL_GPIO_TogglePin(EM_LED_GPIO_Port, HV_LED_Pin);
+                HAL_GPIO_TogglePin(HV_LED_GPIO_Port, HV_LED_Pin);
                 HAL_GPIO_TogglePin(EM_LED_GPIO_Port, EM_LED_Pin);
                 break;
 
