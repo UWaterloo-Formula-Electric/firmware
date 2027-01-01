@@ -15,6 +15,7 @@
 
 #define OPEN_WIRE_IBUS_TOLERANCE_A (10.0f)
 #define OPEN_WIRE_MIN_DIVISOR_V (0.0002f)
+#define MAX_OPEN_WIRE_PRINTS (5)
 
 static StaticSemaphore_t amsLockBuffer;
 static SemaphoreHandle_t amsLock = NULL;
@@ -831,7 +832,7 @@ HAL_StatusTypeDef checkForOpenCircuit(bool *readFailed)
                     cell_voltages_pass[OPEN_WIRE_PASS_S_ODD]);
 #endif
 
-    HAL_StatusTypeDef ret = HAL_OK;
+    int numFailed = 0;
 
     for (int cell = 0; cell < NUM_VOLTAGE_CELLS; cell++)
     {
@@ -839,13 +840,19 @@ HAL_StatusTypeDef checkForOpenCircuit(bool *readFailed)
         const float sEvenOn = cell_voltages_pass[OPEN_WIRE_PASS_S_EVEN][cell];
         const float sOddOn = cell_voltages_pass[OPEN_WIRE_PASS_S_ODD][cell];
         const char *reason = batt_open_wire_reason(cell, c, sEvenOn, sOddOn);
-        if (reason != NULL) {
-            ERROR_PRINT("Cell %d open: %s (C %.4f, S even %.4f, S odd %.4f)\n", cell, reason, c, sEvenOn, sOddOn);
-            ret = HAL_ERROR;
+        if (reason == NULL) {
+            continue;
+        }
+        numFailed++;
+        if (numFailed <= MAX_OPEN_WIRE_PRINTS) {
+            ERROR_PRINT("Cell %d open wire: %s (C %.4f, S even %.4f, S odd %.4f)\n", cell, reason, c, sEvenOn, sOddOn);
         }
     }
+    if (numFailed > MAX_OPEN_WIRE_PRINTS) {
+        ERROR_PRINT("%d more cells failed the open wire test\n", numFailed - MAX_OPEN_WIRE_PRINTS);
+    }
 
-    return ret;
+    return numFailed > 0 ? HAL_ERROR : HAL_OK;
 }
 
 bool batt_open_wire_ratios(int cell, float c, float sEvenOn, float sOddOn, float *switchOn, float *switchOff)
@@ -870,12 +877,22 @@ const char *batt_open_wire_reason(int cell, float c, float sEvenOn, float sOddOn
     if (float_abs(c) < OPEN_WIRE_MIN_DIVISOR_V) {
         return "C at 0 V";
     }
+    if (c < OPEN_SUPPLY_TAP_MAX_V && cell % CELLS_PER_CHIP == 0) {
+        return "chip's ground tap is open";
+    }
+    if (c < OPEN_SUPPLY_TAP_MAX_V && cell % CELLS_PER_CHIP == CELLS_PER_CHIP - 1) {
+        return "chip's supply tap is open";
+    }
     if (!batt_cell_can_discharge(cell)) {
         return NULL;
     }
 
     float ratioSwitchOn, ratioSwitchOff;
     batt_open_wire_ratios(cell, c, sEvenOn, sOddOn, &ratioSwitchOn, &ratioSwitchOff);
+    if (c > STUCK_SWITCH_MIN_CELL_V && float_abs(ratioSwitchOn) < STUCK_SWITCH_MAX_RATIO
+        && float_abs(ratioSwitchOff) < STUCK_SWITCH_MAX_RATIO) {
+        return "switch stuck on, unplug the board";
+    }
     if (ratioSwitchOn < OPEN_WIRE_SWITCH_ON_RATIO_MIN || ratioSwitchOn > OPEN_WIRE_SWITCH_ON_RATIO_MAX) {
         return "switch-on S/C out of range";
     }
@@ -1263,42 +1280,3 @@ HAL_StatusTypeDef batt_set_disharge_timer(DischargeTimerLength length)
     return batt_config_discharge_timer(length);
 
 }
-
-HAL_StatusTypeDef balanceTest()
-{
-    if (batt_spi_wakeup(true) != HAL_OK)
-    {
-        return HAL_ERROR;
-    }
-
-    batt_init_chip_configs();
-    batt_init_chip_configs_pwm();
-    if (batt_balance_cell(0) != HAL_OK) {
-        return HAL_ERROR;
-    }
-
-    batt_set_disharge_timer(DT_30_SEC);
-
-    if (batt_write_balancing_config() != HAL_OK)
-    {
-        return HAL_ERROR;
-    }
-
-    vTaskDelay(40000);
-    if (batt_unset_balancing_all_cells() != HAL_OK) {
-        return HAL_ERROR;
-    }
-
-    if (batt_spi_wakeup(true) != HAL_OK)
-    {
-        return HAL_ERROR;
-    }
-    if (batt_write_balancing_config() != HAL_OK)
-    {
-        return HAL_ERROR;
-    }
-
-    return HAL_OK;
-}
-
-
