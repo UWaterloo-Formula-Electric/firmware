@@ -12,6 +12,7 @@
 #include "brakeAndThrottle.h"
 #include "debug.h"
 #include "FreeRTOS.h"
+#include "queue.h"
 #include "watchdog.h"
 #include "motorController.h"
 #include "vcu_F7_can.h"
@@ -30,15 +31,41 @@
 
 bool appsBrakePedalPlausibilityCheckFail(float throttle);
 
+extern xQueueHandle CAN_Priority2_Queue;
+
 uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS] = {0};
 static float throttlePercentReading = 0.0f;
 
 // When the last full ADC scan landed in brakeThrottleSteeringADCVals, see isAdcDataFresh
 static volatile TickType_t lastAdcScanTick = 0;
 
-// Throttle pots currently disagree, and when that started
-static bool tpsImplausible = false;
-static TickType_t tpsImplausibleStartTick = 0;
+/*
+ * Pedal readings with median filter. Only InvCommandTask adds samples
+ */
+typedef struct {
+    float samples[NUM_MEDIAN_FILTER_SAMPLES];
+    size_t index;
+    volatile float value;
+} MedianFilter_t;
+
+static MedianFilter_t throttleAFilter = {0};
+static MedianFilter_t throttleBFilter = {0};
+static MedianFilter_t brakePosFilter = {0};
+static MedianFilter_t brakePresFilter = {0};
+
+// A fault that only counts once it has been there for a while
+typedef struct {
+    bool present;
+    TickType_t startTick;
+} FaultTimer_t;
+
+static FaultTimer_t potsDisagree = {0};
+static FaultTimer_t potSupplyFault = {0};
+static FaultTimer_t brakeSensorFault = {0};
+static FaultTimer_t commandSendFault = {0};
+
+// Disable commands still to send in consecutive loops
+static uint32_t disableBurstLeft = INVERTER_DISABLE_BURST;
 
 // An FSM event that must be sent at most once. Only retried if it never made it into the FSM queue
 typedef struct {
@@ -47,12 +74,13 @@ typedef struct {
     TickType_t lastTryTick;
 } OneShotFsmEvent_t;
 
-// Set on the first throttle or torque request failure in EM Enable, cleared when the VCU leaves EM Enable.
-// While set, torque is held at 0 and HV off is requested once
+// Set on the first pedal sensor or torque request failure in EM Enable, cleared when the VCU leaves EM Enable.
+// While set, the inverter is kept disabled and HV off is requested once
 static bool invCommandFaultLatched = false;
 
-// Set when the inverter stops responding in EM Enable. Torque is held at 0 until it is back and the driver has let off
-// the throttle, so torque can't jump back in. Not a fault: the PDU power cycles the inverter to clear its faults
+// Set when the inverter stops responding or locks itself out in EM Enable. It is kept disabled until it is back and the
+// driver has let off the throttle, so torque can't jump back in. Not a fault: the PDU power cycles the inverter to clear
+// its faults
 static bool inverterQuiet = false;
 
 // HV off request for invCommandFaultLatched. It goes out as the HV toggle (same as the dash button), so it must reach
@@ -153,22 +181,71 @@ HAL_StatusTypeDef startADCConversions()
     return HAL_OK;
 }
 
+static void updateFilter(MedianFilter_t *filter, uint32_t raw)
+{
+    filter->samples[filter->index] = (float)raw;
+    filter->index = (filter->index + 1) % NUM_MEDIAN_FILTER_SAMPLES;
+    filter->value = get_median(filter->samples, NUM_MEDIAN_FILTER_SAMPLES);
+}
+
+static void samplePedals(void)
+{
+    updateFilter(&throttleAFilter, ADC_12_BIT_2_12_BIT(brakeThrottleSteeringADCVals[THROTTLE_A_INDEX]));
+    updateFilter(&throttleBFilter, ADC_12_BIT_2_12_BIT(brakeThrottleSteeringADCVals[THROTTLE_B_INDEX]));
+    updateFilter(&brakePosFilter, brakeThrottleSteeringADCVals[BRAKE_POS_INDEX]);
+    updateFilter(&brakePresFilter, brakeThrottleSteeringADCVals[BRAKE_PRES_INDEX]);
+
+    ThrottleAReading = throttleAFilter.value;
+    ThrottleBReading = throttleBFilter.value;
+    BrakeReading = brakeThrottleSteeringADCVals[BRAKE_POS_INDEX];
+    if (uxQueueSpacesAvailable(CAN_Priority2_Queue) > 0) {
+        sendCAN_VCU_ADCReadings();
+    }
+}
+
 static float getBrakePosFiltered()
 {
-    static float brakePosReadings[NUM_MEDIAN_FILTER_SAMPLES] = {0};
-    static size_t brakePosIndex = 0;
-    brakePosReadings[brakePosIndex] = (float)brakeThrottleSteeringADCVals[BRAKE_POS_INDEX];
-    brakePosIndex = (brakePosIndex + 1) % NUM_MEDIAN_FILTER_SAMPLES;
-    return get_median(brakePosReadings, NUM_MEDIAN_FILTER_SAMPLES);
+    return brakePosFilter.value;
 }
 
 static float getBrakePresFiltered()
 {
-    static float brakePresReadings[NUM_MEDIAN_FILTER_SAMPLES] = {0};
-    static size_t brakePresIndex = 0;
-    brakePresReadings[brakePresIndex] = (float)brakeThrottleSteeringADCVals[BRAKE_PRES_INDEX];
-    brakePresIndex = (brakePresIndex + 1) % NUM_MEDIAN_FILTER_SAMPLES;
-    return get_median(brakePresReadings, NUM_MEDIAN_FILTER_SAMPLES);
+    return brakePresFilter.value;
+}
+
+static bool faultPersists(FaultTimer_t *timer, bool fault, uint32_t persistMs)
+{
+    const TickType_t now = xTaskGetTickCount();
+
+    if (!fault) {
+        timer->present = false;
+        return false;
+    }
+    if (!timer->present) {
+        timer->present = true;
+        timer->startTick = now;
+    }
+    return now - timer->startTick >= pdMS_TO_TICKS(persistMs);
+}
+
+/*
+ * Board regulates 5 V for each sensor on its own and reads it back
+ */
+bool isSensorSupplyOk(ADC_Indices_t snsMonIndex)
+{
+    const uint32_t raw = brakeThrottleSteeringADCVals[snsMonIndex];
+    return raw >= SNS_MON_NOMINAL - SNS_MON_TOLERANCE && raw <= SNS_MON_NOMINAL + SNS_MON_TOLERANCE;
+}
+
+float getSensorSupplyVoltage(ADC_Indices_t snsMonIndex)
+{
+    return brakeThrottleSteeringADCVals[snsMonIndex] / ADC_MAX_VALUE * VCU_ADC_VREF_V * SNS_MON_DIVIDER_SCALE;
+}
+
+// GLV as it reaches this board
+float getGlvVoltage(void)
+{
+    return brakeThrottleSteeringADCVals[GLV_VOLTAGE_INDEX] / ADC_MAX_VALUE * VCU_ADC_VREF_V * GLV_DIVIDER_SCALE;
 }
 
 static bool isBrakePositionRawInRange(float brakePos)
@@ -178,7 +255,6 @@ static bool isBrakePositionRawInRange(float brakePos)
 
 static float getBrakePotentiometerPercentFromRaw(float brakePos)
 {
-    // TODO: 2027 VCU: check SNS_MON_3_INDEX (brake position 5V supply), this reading can't be trusted if it is out of range
     return map_range_float(brakePos, BRAKE_POS_LOW, BRAKE_POS_HIGH, PERCENT_MIN, PERCENT_MAX);
 }
 
@@ -280,22 +356,12 @@ bool is_tps_within_tolerance(float throttle1_percent, float throttle2_percent)
 
 
 float getThrottleAFiltered(){
-    static float throttleAReadings[NUM_MEDIAN_FILTER_SAMPLES] = {0};
-    static size_t throttleAIndex = 0;
-    // Store the current reading in the array
-    throttleAReadings[throttleAIndex] = ADC_12_BIT_2_12_BIT(brakeThrottleSteeringADCVals[THROTTLE_A_INDEX]);
-    throttleAIndex = (throttleAIndex + 1) % NUM_MEDIAN_FILTER_SAMPLES;
-    return get_median(throttleAReadings, NUM_MEDIAN_FILTER_SAMPLES);
+    return throttleAFilter.value;
 }
 
 float getThrottleBFiltered()
 {
-    static float throttleBReadings[NUM_MEDIAN_FILTER_SAMPLES] = {0};
-    static size_t throttleBIndex = 0;
-    // Store the current reading in the array
-    throttleBReadings[throttleBIndex] = ADC_12_BIT_2_12_BIT(brakeThrottleSteeringADCVals[THROTTLE_B_INDEX]);
-    throttleBIndex = (throttleBIndex + 1) % NUM_MEDIAN_FILTER_SAMPLES;
-    return get_median(throttleBReadings, NUM_MEDIAN_FILTER_SAMPLES);
+    return throttleBFilter.value;
 }
 
 // Read both throttle pots as percents
@@ -304,19 +370,11 @@ static ThrottleFailure_t getThrottlePercents(float *throttle1_percent, float *th
 {
     float thA = getThrottleAFiltered();
     float thB = getThrottleBFiltered();
-    float brake = brakeThrottleSteeringADCVals[BRAKE_POS_INDEX];
-
-    ThrottleAReading = thA;
-    ThrottleBReading = thB;
-    BrakeReading = brake;
-    sendCAN_VCU_ADCReadings();
 
     if (!isAdcDataFresh()) {
         ERROR_PRINT("Throttle readings are stale, no ADC scan in %d ms\n", ADC_STALE_TIMEOUT_MS);
         return THROTTLE_FAIL_ADC_STALE;
     }
-
-    // TODO: 2027 VCU: return a failure if SNS_MON_1_INDEX or SNS_MON_2_INDEX (throttle A/B 5V supplies) is out of range
 
     // Read both TPS sensors
     ThrottleFailure_t failure = checkThrottleRange(thA, thB);
@@ -331,29 +389,38 @@ static ThrottleFailure_t getThrottlePercents(float *throttle1_percent, float *th
     return failure;
 }
 
+static bool arePotSuppliesOk(void)
+{
+    return isSensorSupplyOk(SNS_MON_1_INDEX) && isSensorSupplyOk(SNS_MON_2_INDEX);
+}
+
 // Get the throttle position as a percent
-// @ret False if implausibility, true otherwise
-bool getThrottlePositionPercent(float *throttleOut)
+// @ret THROTTLE_FAIL_NONE, or why it can't be used (throttleOut is then 0)
+ThrottleFailure_t getThrottlePositionPercent(float *throttleOut)
 {
     float throttle1_percent, throttle2_percent;
-    float throttle;
     (*throttleOut) = 0;
 
-    if (getThrottlePercents(&throttle1_percent, &throttle2_percent) != THROTTLE_FAIL_NONE) {
-        return false;
+    ThrottleFailure_t failure = getThrottlePercents(&throttle1_percent, &throttle2_percent);
+    if (failure != THROTTLE_FAIL_NONE) {
+        return failure;
+    }
+
+    if (!arePotSuppliesOk()) {
+        ERROR_PRINT("Throttle pot 5V supply out of range: (A: %lu, B: %lu)\n",
+                    brakeThrottleSteeringADCVals[SNS_MON_1_INDEX], brakeThrottleSteeringADCVals[SNS_MON_2_INDEX]);
+        return THROTTLE_FAIL_POT_SUPPLY;
     }
 
     // Check if two throttle pots agree
     if(!is_tps_within_tolerance(throttle1_percent, throttle2_percent))
     {
         ERROR_PRINT("implausible pedal! difference: %f %%\r\n", throttle1_percent - throttle2_percent);
-        return false;
-    } else {
-        throttle = (throttle1_percent + throttle2_percent) / TPS_SENSOR_COUNT;
+        return THROTTLE_FAIL_POTS_DISAGREE;
     }
 
-    *throttleOut = throttle;
-    return true;
+    (*throttleOut) = (throttle1_percent + throttle2_percent) / TPS_SENSOR_COUNT;
+    return THROTTLE_FAIL_NONE;
 }
 
 /*
@@ -416,22 +483,26 @@ ThrottleStatus_t getNewThrottle(float *throttleOut, ThrottleFailure_t *failureOu
         return THROTTLE_FAULT;
     }
 
-    if (is_tps_within_tolerance(throttle1_percent, throttle2_percent)) {
-        tpsImplausible = false;
+    if (faultPersists(&potSupplyFault, !arePotSuppliesOk(), SENSOR_FAULT_PERSIST_MS)) {
+        ERROR_PRINT("Throttle pot 5V supply out of range for %d ms: (A: %lu, B: %lu)\n", SENSOR_FAULT_PERSIST_MS,
+                    brakeThrottleSteeringADCVals[SNS_MON_1_INDEX], brakeThrottleSteeringADCVals[SNS_MON_2_INDEX]);
+        (*failureOut) = THROTTLE_FAIL_POT_SUPPLY;
+        return THROTTLE_FAULT;
+    }
+
+    const bool potsAgree = is_tps_within_tolerance(throttle1_percent, throttle2_percent);
+    if (faultPersists(&potsDisagree, !potsAgree, TPS_IMPLAUSIBILITY_PERSIST_MS)) {
+        ERROR_PRINT("implausible pedal for %d ms! difference: %f %%\r\n",
+                    TPS_IMPLAUSIBILITY_PERSIST_MS, throttle1_percent - throttle2_percent);
+        (*failureOut) = THROTTLE_FAIL_POTS_DISAGREE;
+        return THROTTLE_FAULT;
+    }
+
+    if (potsAgree) {
         throttle = (throttle1_percent + throttle2_percent) / TPS_SENSOR_COUNT;
     } else {
         // T.4.2.5 only requires cutting power once the pots disagree for over 100 ms,
         // so ride through brief mismatches on fast pedal moves using the lower pot
-        TickType_t now = xTaskGetTickCount();
-        if (!tpsImplausible) {
-            tpsImplausible = true;
-            tpsImplausibleStartTick = now;
-        } else if (now - tpsImplausibleStartTick >= pdMS_TO_TICKS(TPS_IMPLAUSIBILITY_PERSIST_MS)) {
-            ERROR_PRINT("implausible pedal for %d ms! difference: %f %%\r\n",
-                        TPS_IMPLAUSIBILITY_PERSIST_MS, throttle1_percent - throttle2_percent);
-            (*failureOut) = THROTTLE_FAIL_POTS_DISAGREE;
-            return THROTTLE_FAULT;
-        }
         throttle = min(throttle1_percent, throttle2_percent);
     }
 
@@ -485,7 +556,7 @@ bool throttleIsZero()
 {
     float throttle;
 
-    if (!getThrottlePositionPercent(&throttle)) {
+    if (getThrottlePositionPercent(&throttle) != THROTTLE_FAIL_NONE) {
       return false;
     } else if (throttle < MAX_ZERO_THROTTLE_VAL_PERCENT) {
       return true;
@@ -500,6 +571,16 @@ static float getBrakePressureSensorVoltage()
     return raw / ADC_MAX_VALUE * BRAKE_PRESSURE_ADC_REF_V * BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE;
 }
 
+static bool isBrakePressureVoltageValid(float v)
+{
+    return v >= BRAKE_PRESSURE_SENSOR_OPEN_CIRCUIT_V && v <= BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V;
+}
+
+static bool isBrakePressureSensorOk(void)
+{
+    return isSensorSupplyOk(SNS_MON_4_INDEX) && isBrakePressureVoltageValid(getBrakePressureSensorVoltage());
+}
+
 bool checkBPSState()
 {
     if (!isAdcDataFresh()) {
@@ -507,11 +588,13 @@ bool checkBPSState()
         return false;
     }
 
-    // TODO: 2027 VCU: return false if SNS_MON_4_INDEX (brake pressure 5V supply) is out of range. This function only runs
-    // on EM enable, so InvCommandTask also needs a check to catch it while driving
+    if (!isSensorSupplyOk(SNS_MON_4_INDEX)) {
+        ERROR_PRINT("BPS Fault: 5V supply out of range (%.2fV)\n", getSensorSupplyVoltage(SNS_MON_4_INDEX));
+        return false;
+    }
 
     float v = getBrakePressureSensorVoltage();
-    if (v < BRAKE_PRESSURE_SENSOR_OPEN_CIRCUIT_V || v > BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V) {
+    if (!isBrakePressureVoltageValid(v)) {
         ERROR_PRINT("BPS Fault: Sensor voltage out of bounds (%.2fV)\n", v);
         return false;
     }
@@ -536,13 +619,9 @@ float getBrakePressurePercent() {
     return map_range_float(getBrakePresFiltered(), BRAKE_PRES_LOW, BRAKE_PRES_HIGH, PERCENT_MIN, PERCENT_MAX);
 }
 
-// TODO: 2027 VCU: add a function to convert GLV_VOLTAGE_INDEX to volts, nothing reads it yet
-
 // Full left turn angle: -100 degrees
 // Full right turn angle: 100 degrees
 int getSteeringAngle() {
-    // TODO: 2027 VCU: check SNS_MON_5_INDEX (steering 5V supply), this reading can't be trusted if it is out of range
-
     int raw_output = brakeThrottleSteeringADCVals[STEERING_INDEX];
 
     int unwrapped = raw_output;
@@ -586,13 +665,6 @@ HAL_StatusTypeDef pollThrottle(float *throttlePercentReading) {
         return HAL_ERROR;
     }
 
-    if(!isLockoutDisabled()) {
-        // Send lockout release to MC
-        if (sendLockoutReleaseToMC() != HAL_OK) {
-            return HAL_ERROR;
-        }
-    }
-    
     return HAL_OK;
 }
 
@@ -611,21 +683,14 @@ void disableRegen() {
 }
 
 /*
- * Updates the pedal ADC readings and the pedal % for logging (MoTeC) only, no torque is commanded from these.
+ * Updates the pedal % for logging (MoTeC) only, no torque is commanded from it.
  * Same checks as getThrottlePositionPercent but silent, since printing every loop with a bad pedal
  * can block past the watchdog period
  */
 static void updateThrottleReadingsForLogging(void)
 {
-    // still update throttle ADC moving filter
     float thA = getThrottleAFiltered();
     float thB = getThrottleBFiltered();
-    float brake = brakeThrottleSteeringADCVals[BRAKE_POS_INDEX];
-
-    ThrottleAReading = thA;
-    ThrottleBReading = thB;
-    BrakeReading = brake;
-    sendCAN_VCU_ADCReadings();
 
     float throttleA = calculate_throttle_percent1(thA);
     float throttleB = calculate_throttle_percent2(thB);
@@ -653,10 +718,8 @@ static void requestHvOffOnce(void)
 }
 
 /*
- * Latches a throttle or torque request failure for the rest of this EM Enable: torque is held at 0 and HV off is
- * requested once. This task prints once for the fault, since printing every loop can block it past its watchdog.
- * Lower layers still print and wait on full queues: a torque request only fails after its CAN send waited 10 ms,
- * which already overruns this task's 8 ms watchdog, so that fault still ends in a watchdog fatal
+ * Latches a pedal sensor or torque request failure for the rest of this EM Enable: the inverter is kept disabled and HV
+ * off is requested once. This task prints once for the fault, since printing every loop can block it past its watchdog
  */
 static void latchInvCommandFault(const char *reason)
 {
@@ -667,14 +730,14 @@ static void latchInvCommandFault(const char *reason)
                 getHvEnableState() ? " and requesting HV off" : ", HV already off");
 }
 
-// @ret True while torque must be held at 0 because the inverter stopped responding, see inverterQuiet
+// @ret True while the inverter must be kept disabled because it stopped responding or is locked out, see inverterQuiet
 static bool updateInverterQuiet(void)
 {
-    if (!isInverterResponding()) {
+    if (!isInverterResponding() || !isLockoutDisabled()) {
         if (!inverterQuiet) {
             inverterQuiet = true;
             sendDTC_WARNING_VCU_Inverter_Timeout();
-            ERROR_PRINT("Inverter stopped responding, holding 0 torque until it is back and throttle is released\n");
+            ERROR_PRINT("Inverter silent or locked out, holding 0 torque until it is back and throttle released\n");
         }
     } else if (inverterQuiet && throttlePercentReading < MAX_ZERO_THROTTLE_VAL_PERCENT) {
         inverterQuiet = false;
@@ -687,11 +750,14 @@ static bool updateInverterQuiet(void)
 // @ret Why torque is being held at 0 in EM Enable, or NULL if it isn't
 const char *getTorqueHoldReason(void)
 {
+    if (!isTorqueAllowed()) {
+        return "blocked, EM is being turned off";
+    }
     if (invCommandFaultLatched) {
-        return "throttle or torque request fault";
+        return "pedal sensor or torque request fault";
     }
     if (inverterQuiet) {
-        return "inverter stopped responding, release throttle";
+        return "inverter silent or locked out, release throttle";
     }
     return NULL;
 }
@@ -699,8 +765,11 @@ const char *getTorqueHoldReason(void)
 // Called while the VCU is out of EM Enable, so the next EM Enable starts with no faults latched
 static void clearEmEnableFaults(void)
 {
-    // Restart the implausibility timer so a stale start time can't fault on next enable
-    tpsImplausible = false;
+    // Restart the fault timers so a stale start time can't fault on next enable
+    potsDisagree.present = false;
+    potSupplyFault.present = false;
+    brakeSensorFault.present = false;
+    commandSendFault.present = false;
 
     inverterQuiet = false;
 
@@ -727,17 +796,97 @@ void canPublishTask(void *pvParameters)
         SteeringAngle = getSteeringAngle();
         BrakePercent = getBrakePositionPercent();
 
-        if (sendCAN_VCU_Data() != HAL_OK) {
-            ERROR_PRINT("Failed to send vcu can data\n");
-        }
+        sendCAN_VCU_Data(); // Prints if it can't be sent
         vTaskDelay(pdMS_TO_TICKS(VCU_DATA_PUBLISH_TIME_MS));
     }
 }
 
 
+/*
+ * Keeps the inverter disabled, called every loop while torque isn't wanted. Sends a disable command every
+ * INVERTER_DISABLE_PERIOD_MS, and one per loop just after torque was commanded (see INVERTER_DISABLE_BURST). They go on
+ * while the inverter is off as well: it only releases its lockout after a disable command, and has to have one before
+ * the VCU trusts it with torque
+ */
+static void keepInverterDisabled(void)
+{
+    static TickType_t lastDisableTick = 0;
+    const TickType_t now = xTaskGetTickCount();
+
+    if (disableBurstLeft == 0 && now - lastDisableTick < pdMS_TO_TICKS(INVERTER_DISABLE_PERIOD_MS)) {
+        return;
+    }
+
+    // If it couldn't be sent, the next loop tries again
+    if (sendLockoutReleaseToMC() == HAL_OK) {
+        lastDisableTick = now;
+        if (disableBurstLeft > 0) {
+            disableBurstLeft--;
+        }
+    }
+}
+
+/*
+ * One loop of commanding torque from the pedals, in EM Enable with torque allowed. While something is wrong with the
+ * pedals or the inverter it is kept disabled instead
+ */
+static void commandTorqueFromPedals(void)
+{
+    if (invCommandFaultLatched) {
+        // Torque is held at 0 for the rest of this EM Enable, keep logging the pedal but don't act on it
+        updateThrottleReadingsForLogging();
+    } else if (pollThrottle(&throttlePercentReading) != HAL_OK) {
+        latchInvCommandFault("Failed to poll throttle");
+    } else if (faultPersists(&brakeSensorFault, !isBrakePressureSensorOk(), SENSOR_FAULT_PERSIST_MS)) {
+        // T.4.3.3: same as a throttle implausibility. The brake and throttle check (EV.4.7.2) is blind without it
+        sendDTC_CRITICAL_BPS_FAIL();
+        latchInvCommandFault("Brake pressure sensor failed");
+    }
+
+#if BRAKE_PERCENT_USE_COMBINED == 1
+    // Check brake pos vs pressure: large discrepancy means hydraulic failure
+    checkBrakeImplausibility();
+#endif
+
+    if (invCommandFaultLatched) {
+        // Only retries if the HV off request never made it into the FSM queue
+        requestHvOffOnce();
+        keepInverterDisabled();
+        return;
+    }
+
+    if (updateInverterQuiet()) {
+        keepInverterDisabled();
+        return;
+    }
+
+    float requestTorque = 0;
+    InvCommandMode_t commandMode = MOTORING;
+
+    // poll brake
+    float brakePercent = getBrakePositionPercent();
+    float kph = INV_Motor_Speed * RPM_TO_KPH;
+
+    // EV.3.3.3 < 5kmh = no regen
+    if (kph > MIN_KPH_FOR_REGEN && isRegenEnabled() && brakePercent > MIN_BRAKE_PERCENT_FOR_REGEN_TORQUE) {
+        requestTorque = mapBrakeToRegenTorque(brakePercent);
+        commandMode = REGEN;
+    } else {
+        requestTorque = mapThrottleToTorque(throttlePercentReading);
+        commandMode = MOTORING;
+    }
+
+    disableBurstLeft = INVERTER_DISABLE_BURST;
+    const bool sent = (requestTorqueFromMC(requestTorque, commandMode) == HAL_OK);
+    if (faultPersists(&commandSendFault, !sent, MC_COMMAND_FAIL_PERSIST_MS)) {
+        latchInvCommandFault("Failed to request torque from MC");
+    }
+}
+
 /**
  * @brief  Commands the inverter with motoring or regenerative torque
- *         Polls the throttle and brakes to determine the torque command
+ *         Polls the throttle and brakes to determine the torque command.
+ *         Sends the inverter disable commands whenever EM isn't enabled or torque is blocked
  */
 void InvCommandTask(void) 
 {
@@ -752,59 +901,23 @@ void InvCommandTask(void)
     INV_Peak_Tractive_Power_kW = 0;
     INV_DC_Bus_Voltage = 0;
     INV_DC_Bus_Current = 0;
-    InvCommandMode_t commandMode = MOTORING;
     while (1)
     {
-        // Once EM Enabled, start polling throttle
-        if (fsmGetState(&VCUFsmHandle) == STATE_EM_Enable)
+        samplePedals();
+
+        const bool emEnabled = (fsmGetState(&VCUFsmHandle) == STATE_EM_Enable);
+        if (emEnabled && isTorqueAllowed())
         {
-            if (invCommandFaultLatched) {
-                // Torque is held at 0 for the rest of this EM Enable, keep logging the pedal but don't act on it
-                updateThrottleReadingsForLogging();
-            } else if (pollThrottle(&throttlePercentReading) != HAL_OK) {
-                latchInvCommandFault("Failed to poll throttle");
-            }
-
-#if BRAKE_PERCENT_USE_COMBINED == 1
-            // Check brake pos vs pressure: large discrepancy means hydraulic failure
-            checkBrakeImplausibility();
-#endif
-
-            if (invCommandFaultLatched) {
-                // Only retries if the HV off request never made it into the FSM queue
-                requestHvOffOnce();
-
-                // No regen either. Not re-latched or reported by this task, but requestTorqueFromMC and the CAN
-                // layer still print (and wait 10 ms) on every failed send
-                (void)requestTorqueFromMC(0, MOTORING);
-            } else {
-                float requestTorque = 0;
-
-                // poll brake
-                float brakePercent = getBrakePositionPercent();
-                float kph = INV_Motor_Speed * RPM_TO_KPH;
-
-                if (updateInverterQuiet()) {
-                    // No regen either, the speed it depends on is stale
-                    commandMode = MOTORING;
-                // EV.3.3.3 < 5kmh = no regen
-                } else if (kph > MIN_KPH_FOR_REGEN && isRegenEnabled() && brakePercent > MIN_BRAKE_PERCENT_FOR_REGEN_TORQUE) {
-                    requestTorque = mapBrakeToRegenTorque(brakePercent);
-                    commandMode = REGEN;
-                } else {
-                    requestTorque = mapThrottleToTorque(throttlePercentReading);
-                    commandMode = MOTORING;
-                }
-                if (requestTorqueFromMC(requestTorque, commandMode) != HAL_OK) {
-                    latchInvCommandFault("Failed to request torque from MC");
-                }
-            }
+            commandTorqueFromPedals();
         }
         else
         {
-            // EM disabled
-            clearEmEnableFaults();
+            // EM disabled, or about to be: the state only changes once the inverter is off, but torque stops right away
+            if (!emEnabled) {
+                clearEmEnableFaults();
+            }
             updateThrottleReadingsForLogging();
+            keepInverterDisabled();
         }
         watchdogTaskCheckIn(INV_COMMAND_TASK_ID);
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(INV_COMMAND_TASK_PERIOD_MS));
