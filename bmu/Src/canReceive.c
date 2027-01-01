@@ -44,6 +44,21 @@ void CAN_Msg_VCU_buttonEvents_Callback()
     }
 }
 
+/// How long all the CAN mailboxes have to be stuck before frames are dropped
+#define CAR_CAN_STUCK_MS 10
+
+void carCanDropStuckFrames(void)
+{
+    static uint8_t stuckMs = 0;
+    const bool isStuck = HAL_CAN_GetTxMailboxesFreeLevel(&CAN_HANDLE) == 0
+                         && (CAN_HANDLE.Instance->ESR & CAN_ESR_EPVF) != 0;
+    stuckMs = isStuck ? stuckMs + 1 : 0;
+    if (stuckMs >= CAR_CAN_STUCK_MS) {
+        stuckMs = 0;
+        HAL_CAN_AbortTxRequest(&CAN_HANDLE, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2);
+    }
+}
+
 // PDU_Channel_Diag isn't addressed to the BMU, so the generated filters drop it. Accept only this exact ID, as the other
 // messages sent to the same address are PDU logging that the BMU doesn't need
 #define PDU_CHANNEL_DIAG_ID 0x8620C03U
@@ -73,10 +88,17 @@ void CAN_Msg_PDU_Channel_Diag_Callback()
     fanPduChannelsReceivedISR((uint32_t)PDU_Channel_On_Mask);
 }
 
+/**
+ * @brief Board sent fatal DTC
+ */
 void DTC_Fatal_Callback(BoardIDs board)
 {
-	DEBUG_PRINT_ISR("DTC Receieved from board %lu \n", board);
-    fsmSendEventUrgentISR(&fsmHandle, EV_HV_Fault);
+    reportHvFault();
+    if (xPortIsInsideInterrupt()) {
+        DEBUG_PRINT_ISR("Fatal DTC from board %lu\n", (uint32_t)board);
+    } else {
+        DEBUG_PRINT("Fatal DTC from board %lu\n", (uint32_t)board);
+    }
 }
 
 uint32_t lastChargeCartHeartbeat = 0;
@@ -84,11 +106,8 @@ bool sentChargeStartEvent = false;
 
 void CAN_Msg_ChargeCart_Heartbeat_Callback()
 {
-    if (!sentChargeStartEvent) {
-        if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
-            fsmSendEventISR(&fsmHandle, EV_Enter_Charge_Mode);
-            sentChargeStartEvent = true;
-        }
+    if (!sentChargeStartEvent && fsmGetState(&fsmHandle) == STATE_HV_Disable) {
+        sentChargeStartEvent = (fsmSendEventISR(&fsmHandle, EV_Enter_Charge_Mode) == HAL_OK);
     }
     lastChargeCartHeartbeat = xTaskGetTickCount();
 }
@@ -139,6 +158,16 @@ void ivtGetResult(IvtResult_t which, IvtResultRecord_t *out)
     out->lastTick = ivtResults[which].lastTick;
     out->frames = ivtResults[which].frames;
     taskEXIT_CRITICAL();
+}
+
+/// IVT sends each result several times a second
+#define IVT_RESULT_MAX_AGE_MS 500
+
+bool ivtResultIsStale(IvtResult_t which)
+{
+    IvtResultRecord_t result;
+    ivtGetResult(which, &result);
+    return result.frames > 0 && xTaskGetTickCount() - result.lastTick > pdMS_TO_TICKS(IVT_RESULT_MAX_AGE_MS);
 }
 
 void CAN_Msg_IVT_Result_U1_Callback()

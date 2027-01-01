@@ -1,6 +1,9 @@
 #ifndef CAN_RECEIVE_H_
 #define CAN_RECEIVE_H_
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "bsp.h"
 
 extern uint32_t lastChargeCartHeartbeat;
@@ -26,7 +29,12 @@ typedef struct {
 /// Let PDU_Channel_Diag through the CAN filters. Call after canInit and before canStart
 HAL_StatusTypeDef canAcceptPduChannelDiag(void);
 
+/// Drops stuck frammes that would otherwise fill send queues (frame that isnt acknowledged stays in mailbox and is resent over and over)
+void carCanDropStuckFrames(void);
+
 /// Copy of the last frame of one IVT result
 void ivtGetResult(IvtResult_t which, IvtResultRecord_t *out);
+/// True if IVT stopped sending this result. False if it never sent it.
+bool ivtResultIsStale(IvtResult_t which);
 
-#endif /* USER_CAN_H_ */
+#endif /* CAN_RECEIVE_H_ */

@@ -148,8 +148,6 @@ int main(void)
   MX_UART5_Init();
   /* USER CODE BEGIN 2 */
   userInit();
-  printWDResetState();
-  handleWatchdogReset();
   /* USER CODE END 2 */
 
   /* Call init function for freertos objects (in cmsis_os2.c) */

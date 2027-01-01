@@ -4,12 +4,13 @@
  * @brief   Checks the contactor coil currents
  * @details Compares each coil's current with what its contactor was told to do:
  *
- *              Told to close              Told to open
- *    0   to 0.2 A  coil not powered  FATAL     ok
- *    0.2 to 0.7 A  low               warning   coil still on  FATAL
- *    0.7 to 1.5 A  ok                          coil still on  FATAL
- *    1.5 to 1.6 A  high              warning   coil still on  FATAL
- *    above 1.6 A   shorted           FATAL     coil still on  FATAL
+ *                    Told to close                              Told to open
+ *    below 0.04 A    coil not powered  FATAL                    ok
+ *    0.04 to 1.6 A   ok, or a warning if it's not normal        coil still on  FATAL
+ *    above 1.6 A     shorted           FATAL                    coil still on  FATAL
+ *
+ * Normal is up to 0.3 A for an AEV250, and 0.7 to 1.5 A for an LEV200. An AEV250 whose economizer fails looks shorted,
+ * as it keeps drawing its pull-in current of up to 3.8 A
  *
  * A fatal takes HV down until the BMU resets. A coil that's still on can't be switched off by its own driver, so that
  * also opens the AMS relay, which cuts the power to every contactor coil
@@ -33,21 +34,23 @@
 // Set to 0 to only print the fatal coil faults, e.g. on a bench with no contactors connected
 #define COIL_FAULTS_ENABLED (1)
 
-// These limits are for the LEV200: 11 ohm coil, about 1.1 A at 12 V
-// TODO: confirm the 2027 contactor. One with an economizer (e.g. AEV250-M, about 0.13 A) holds with much less current,
-// so with these limits a healthy one would read as not powered and take HV down
-// TODO: tune on the car. The current changes with the 12V supply and the coil temperature
-#define COIL_ON_MIN_AMPS 0.2f
+// These two work for both contactors
+#define COIL_ON_MIN_AMPS 0.04f  // The current sense can be off by 0.02 A
+#define COIL_SHORT_AMPS 1.6f    // The current sense tops out at 1.63 A
+
+// TODO: tune on car, current changes w/ 12V supply and coil temp
+#if CONTACTORS_ARE_AEV250       // Holds with 0.13 A on average at 12 V, less at a higher voltage
+#define COIL_LOW_AMPS COIL_ON_MIN_AMPS // No warning
+#define COIL_HIGH_AMPS 0.3f
+#else                           // LEV200: 11 ohm coil, about 1.1 A at 12 V
 #define COIL_LOW_AMPS 0.7f
 #define COIL_HIGH_AMPS 1.5f
-#define COIL_SHORT_AMPS 1.6f    // The current sense tops out at 1.65 A
+#endif
 
 // All in samples, CONTACTOR_SENSE_PERIOD (100 ms) apart
-#define COIL_SETTLE_SAMPLES 2   // Ignored after the contactor or its power switches
+#define COIL_SETTLE_SAMPLES 2   // Ignored after the contactor or its power switches. An AEV250 pulls in for 100 ms
 #define COIL_BAD_SAMPLES 3      // Bad samples in a row before reporting
 #define COIL_GOOD_SAMPLES 10    // Good samples in a row before the same warning can be sent again
-
-#define COIL_FAULT_SEND_TIMEOUT_MS 50
 
 typedef enum {
     COIL_OK = 0,
@@ -74,8 +77,8 @@ typedef struct {
 static Coil_t posCoil = { .name = "Positive", .settleSamples = COIL_SETTLE_SAMPLES };
 static Coil_t negCoil = { .name = "Negative", .settleSamples = COIL_SETTLE_SAMPLES };
 
-/// Set once a coil stays on after its contactor was told to open
-static bool coilStuckOn = false;
+/// Since the last sample
+static volatile bool powerDipped = false;
 
 static CoilStatus_t getCoilStatus(bool closed, bool powered, float amps)
 {
@@ -136,11 +139,9 @@ static void sendCoilFault(const Coil_t *coil, CoilStatus_t status, float amps)
 
     // Take HV down before sending the DTC
     if (status == COIL_STUCK_ON) {
-        coilStuckOn = true;
-        AMS_CONT_OPEN; // Cuts the power to both coils, as this driver can't
+        amsRelayLatchOpen(); // Cuts the power to both coils, as this driver can't
     }
-    latchContactorsOpen(); // Nothing can close again until the BMU resets
-    fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, COIL_FAULT_SEND_TIMEOUT_MS); // Discharges and opens the contactors
+    reportHvFault(); // Discharges and opens the contactors, and nothing can close again until the BMU resets
 
     if (status == COIL_NOT_POWERED) {
         if (pos) {
@@ -163,9 +164,9 @@ static void sendCoilFault(const Coil_t *coil, CoilStatus_t status, float amps)
     }
 }
 
-static void checkCoil(Coil_t *coil, bool closed, bool powered, float amps)
+static void checkCoil(Coil_t *coil, bool closed, bool powered, bool dipped, float amps)
 {
-    if (closed != coil->closed || powered != coil->powered) { // Just switched, so start counting again
+    if (closed != coil->closed || powered != coil->powered || dipped) { // Just switched, so start counting again
         coil->closed = closed;
         coil->powered = powered;
         coil->settleSamples = COIL_SETTLE_SAMPLES;
@@ -208,15 +209,32 @@ static void checkCoil(Coil_t *coil, bool closed, bool powered, float amps)
     }
 }
 
+bool areClosedCoilsPowered(void)
+{
+    const bool posClosed = isPosContactorCommandedClosed();
+    const bool negClosed = isNegContactorCommandedClosed();
+    if (getHwCheck_Status() || (!posClosed && !negClosed)) {
+        return true;
+    }
+
+    float posAmps = 0.0f;
+    float negAmps = 0.0f;
+    getContactorCurrent(&posAmps, &negAmps);
+
+    return (posClosed && posAmps >= COIL_ON_MIN_AMPS) || (negClosed && negAmps >= COIL_ON_MIN_AMPS);
+}
+
+void coilPowerDipped(void)
+{
+    powerDipped = true;
+}
+
 void checkContactorCoils(float posAmps, float negAmps)
 {
     const bool powered = getHwCheck_Status(); // Is the end of the shutdown loop, which feeds both coils, live?
+    const bool dipped = powerDipped;
+    powerDipped = false;
 
-    checkCoil(&posCoil, isPosContactorCommandedClosed(), powered, posAmps);
-    checkCoil(&negCoil, isNegContactorCommandedClosed(), powered, negAmps);
-
-    // The other tasks close the AMS relay while they start up, so keep it open
-    if (coilStuckOn) {
-        AMS_CONT_OPEN;
-    }
+    checkCoil(&posCoil, isPosContactorCommandedClosed(), powered, dipped, posAmps);
+    checkCoil(&negCoil, isNegContactorCommandedClosed(), powered, dipped, negAmps);
 }

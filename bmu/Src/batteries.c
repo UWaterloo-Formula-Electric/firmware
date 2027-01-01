@@ -32,10 +32,13 @@
 #include "watchdog.h"
 #include "canReceive.h"
 #include "chargerControl.h"
+#include "contactorControl.h"
+#include "faultMonitor.h"
 #include "state_of_charge.h"
 #include "sense.h"
 #include "bsp.h"
 #include "mathUtils.h"
+#include "tssi.h"
 
 /*
  *
@@ -114,6 +117,8 @@ float voltageToSOCLookup[NUM_SOC_LOOKUP_VALS] = {
  * HV Measure task Defines and Variables
  */
 #define HV_MEASURE_TASK_PERIOD_MS 1
+/// CAN send waits up to 10 ms when queue is full
+#define HV_MEASURE_TASK_WATCHDOG_MS 50
 #define STATE_BUS_HV_CAN_SEND_PERIOD_MS 100
 static uint32_t StateBusHVSendPeriod = STATE_BUS_HV_CAN_SEND_PERIOD_MS;
 
@@ -132,7 +137,18 @@ QueueHandle_t AdjustedPackVoltageQueue;
 /*
  * IMD Task defines and variables
  */
-#define IMD_TASK_PERIOD_MS 1000
+#define IMD_TASK_PERIOD_MS 100
+/// Give the IMD this long to start before the system counts as up
+#define IMD_START_DELAY_MS 3000
+/// After power up, IMD keeps OK output low until first measurement (for up to 5s)
+/// If still low, fault
+#define IMD_OK_TIMEOUT_MS 10000
+/// Sends IMD_Info_General every 100ms
+#define IMD_DATA_MAX_AGE_MS 1000
+/// How long a fault has to last before being reported here
+/// IMD latch relay is separate from this. It will open as soon as the OK output is low
+#define IMD_NOT_OK_FAULT_MS 200
+#define IMD_CAN_FAULT_MS 500
 
 /// Array is used to store the filtered voltages
 float cellVoltagesFiltered[NUM_VOLTAGE_CELLS];
@@ -350,7 +366,7 @@ uint32_t cliGetStateBusHVSendPeriod()
 void HVMeasureTask(void *pvParamaters)
 {
 
-    if (registerTaskToWatch(HV_MEASURE_TASK_ID, 5*pdMS_TO_TICKS(HV_MEASURE_TASK_PERIOD_MS), false, NULL) != HAL_OK)
+    if (registerTaskToWatch(HV_MEASURE_TASK_ID, pdMS_TO_TICKS(HV_MEASURE_TASK_WATCHDOG_MS), false, NULL) != HAL_OK)
     {
         ERROR_PRINT("Failed to register hv measure task with watchdog!\n");
         Error_Handler();
@@ -363,6 +379,7 @@ void HVMeasureTask(void *pvParamaters)
     float IBus;
     TickType_t xLastWakeTime = xTaskGetTickCount();
     while (1) {
+        carCanDropStuckFrames();
 
         getIBus(&IBus);
         getVBus(&VBus);
@@ -397,48 +414,51 @@ void HVMeasureTask(void *pvParamaters)
 void imdTask(void *pvParamaters)
 {
 #if IS_BOARD_F7 && defined(ENABLE_IMD)
+    vTaskDelay(pdMS_TO_TICKS(IMD_START_DELAY_MS));
 
-    ImdData_s *imdData;
+    // Notify control fsm that IMD is ready
+    fsmSendEvent(&fsmHandle, EV_IMD_Ready, portMAX_DELAY);
 
-    // Wait for IMD to start
-   initImdMeasurements();
+    if (registerTaskToWatch(IMD_TASK_ID, 5*pdMS_TO_TICKS(IMD_TASK_PERIOD_MS), false, NULL) != HAL_OK)
+    {
+        ERROR_PRINT("Failed to register imd task with watchdog!\n");
+        Error_Handler();
+    }
 
-   // Notify control fsm that IMD is ready
-   fsmSendEvent(&fsmHandle, EV_IMD_Ready, portMAX_DELAY);
-
-   if (registerTaskToWatch(IMD_TASK_ID, 2*pdMS_TO_TICKS(IMD_TASK_PERIOD_MS), false, NULL) != HAL_OK)
-   {
-     ERROR_PRINT("Failed to register imd task with watchdog!\n");
-     Error_Handler();
-   }
-
-   TickType_t xLastWakeTime = xTaskGetTickCount();
-   while (1) {
-        imdData = getImdData();
-        
-        // TODO: should probably check once device status and IMD faults has cleared
-        while(!(imdData->deviceStatus)) {
-            watchdogTaskCheckIn(IMD_TASK_ID);
-            vTaskDelay(50);
+    bool isStarted = false;
+    bool isReported = false;
+    bool warnedNoData = false;
+    uint32_t notOkMs = 0;
+    uint32_t canFaultMs = 0;
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    while (1) {
+        const bool isOk = getIMD_Status(); // IMD OK output
+        if (isOk || xTaskGetTickCount() >= pdMS_TO_TICKS(IMD_OK_TIMEOUT_MS)) {
+            isStarted = true;
         }
-        if(imdData->faults) {
-            if(imdData->faults & ISOLATION_FAULT || imdData->faults & ISOLATION_WARNING ) {
-                ERROR_PRINT("IMD isolation faulted!!: %d\r\n", imdData->faults);
-                fsmSendEventUrgentISR(&fsmHandle, EV_HV_Fault);
-                sendDTC_FATAL_IMD_Failure(1);
-                    TSSI_GREEN_OFF;
-                    TSSI_RED_ON;
-            }
-            else {
-                ERROR_PRINT("IMD faulted!!: %d\r\n", imdData->faults);
-                fsmSendEventUrgentISR(&fsmHandle, EV_HV_Fault);
-            }
-            
+
+        ImdData_s imdData;
+        uint32_t dataAgeMs;
+        const bool hasData = getImdData(&imdData, &dataAgeMs) && dataAgeMs <= IMD_DATA_MAX_AGE_MS;
+        const bool hasCanFault = hasData && imdData.deviceStatus != IMD_INITIALIZATION && imdData.faults != 0;
+
+        notOkMs = isOk ? 0 : notOkMs + IMD_TASK_PERIOD_MS;
+        canFaultMs = hasCanFault ? canFaultMs + IMD_TASK_PERIOD_MS : 0;
+        if (isStarted && !isReported && (notOkMs >= IMD_NOT_OK_FAULT_MS || canFaultMs >= IMD_CAN_FAULT_MS)) {
+            isReported = true;
+            const uint16_t faults = hasData ? imdData.faults : IMD_FAULTS_UNKNOWN;
+            imdReportFault(faults);
+            ERROR_PRINT("IMD faulted! OK output %s, fault bits 0x%X (0 if not known)\n", isOk ? "high" : "low", faults);
         }
-        
-      watchdogTaskCheckIn(IMD_TASK_ID);
-      vTaskDelayUntil(&xLastWakeTime, IMD_TASK_PERIOD_MS);
-   }
+
+        if (isStarted && !hasData && !warnedNoData) {
+            ERROR_PRINT("WARN: no CAN messages from the IMD\n");
+        }
+        warnedNoData = isStarted && !hasData;
+
+        watchdogTaskCheckIn(IMD_TASK_ID);
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(IMD_TASK_PERIOD_MS));
+    }
 #else
    // Notify control fsm that IMD is ready
    fsmSendEvent(&fsmHandle, EV_IMD_Ready, portMAX_DELAY);
@@ -481,7 +501,10 @@ void enterAdjustedCellVoltages(void)
 {
     static bool filter = false;
     float bus_current_A;
-    getIBus(&bus_current_A);
+    if (getIBus(&bus_current_A) != HAL_OK || ivtResultIsStale(IVT_RESULT_I))
+    {
+        bus_current_A = 0.0f;
+    }
     for (int cell = 0; cell < NUM_VOLTAGE_CELLS; cell++)
     {
         float adjusted_cell_v = VoltageCell[cell] + (bus_current_A * adjustedCellIR);
@@ -531,23 +554,28 @@ HAL_StatusTypeDef initVoltageAndTempArrays()
    return HAL_OK;
 }
 
+HAL_StatusTypeDef stopBalance();
+
 /**
  * @brief Called if an error with batteries is detected. Raises error and stops
  * battery task execution (without tripping watchdog)
  */
 void BatteryTaskError()
 {
-    // Suspend task for now
+    // Open the shutdown loop first, print and DTC can wait
+    amsRelayLatchOpen();
+    tssiSetFault();
+    reportHvFault();
     ERROR_PRINT("Battery Error occured!\n");
     sendDTC_FATAL_AMS_Failure();
-#if IS_BOARD_F7
-    // Open AMS contactor. TODO: Maybe remove since we are getting rid of AMS
-    // contactor
-    AMS_CONT_OPEN;
-    TSSI_GREEN_OFF;
-    TSSI_RED_ON;
+
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+    // rules don't allow balancing with shutdown loop open (EV.8.3.3)
+    batt_ams_claim();
+    stopBalance();
+    batt_ams_unlock(); // CLI commands can have the AMS from here on
 #endif
-    fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, pdMS_TO_TICKS(500));
+
     TickType_t xLastWakeTime = xTaskGetTickCount();
     while (1) {
         // Suspend this task while still updating watchdog
@@ -574,10 +602,14 @@ static uint32_t errorCounter = 0;
  */
 bool boundedContinue()
 {
+    static bool isReported = false;
     if ((++errorCounter) > MAX_ERROR_COUNT) {
-        ERROR_PRINT("Battery Error occured!\n");
-        sendDTC_FATAL_BMU_ERROR();
-        fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
+        if (!isReported) {
+            isReported = true;
+            reportHvFault();
+            ERROR_PRINT("Battery Error occured!\n");
+            sendDTC_FATAL_BMU_ERROR();
+        }
         return false;
     } else {
         DEBUG_PRINT("Error counter %d\n", (int)errorCounter);
@@ -760,8 +792,8 @@ void filterCellVoltages(float *cellVoltages, float *cellVoltagesFiltered)
 static const uint16_t DEAD_THERMISTOR_CHANNELS[] = {2, 3, 15, 17, 20, 23, 24, 28, 29, 49, 51, 59, 90, 92, 93, 112, 116, 124};
 
 // The voltage to temp conversion bottoms out at -17 C when the thermistor input is at 0 V (thermistor open or
-// shorted to ground), so a reading this low is never a real temperature. Those channels are skipped like dead ones
-// when THERMISTOR_AT_0V_SKIP_ENABLED is 1
+// shorted to ground), so a reading this low is never a real temperature. It's a missing measurement, which has to fault
+// the AMS (EV.8.3.4). With THERMISTOR_AT_0V_SKIP_ENABLED set to 1 those channels are skipped like dead ones instead
 #define THERMISTOR_INPUT_AT_0V_TEMP_C (-16.0F)
 
 /// Set once a warning was printed for a channel at 0 V that isn't in DEAD_THERMISTOR_CHANNELS
@@ -879,6 +911,7 @@ static void checkThermistorMuxSelectLines(void)
 #define THERMISTOR_SWEEPS_BEFORE_CHECK (2)
 // Temps are read before this check in the same pass, so the counter lags the sweep count by one
 #define THERMISTOR_LAG_PASSES ((THERMISTOR_SWEEPS_BEFORE_CHECK * THERMISTOR_PASSES_PER_SWEEP) - 1)
+#define MAX_LIMIT_REPORTS_PER_PASS 5
 
 /**
  * @brief Checks cell voltages and temperatures to ensure they are within safe
@@ -893,8 +926,8 @@ static void checkThermistorMuxSelectLines(void)
  * the output voltage of the pack
  * @param[out] cellVoltageOutOfLimits Set if any cell is under or overvoltage
  *
- * @return HAL_ERROR if any cell is overtemp, or under or overvoltage unless CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED
- * is 1 (an AMS fault), HAL_OK otherwise
+ * @return HAL_ERROR if any cell is overtemp or its thermistor reads 0 V, or under or overvoltage unless
+ * CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED is 1 (an AMS fault), HAL_OK otherwise
  */
 HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage, float *maxTemp, float *minTemp, float *packVoltage, float* adjustedPackVoltage, bool *cellVoltageOutOfLimits)
 {
@@ -916,6 +949,7 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
    enterAdjustedCellVoltages();
 
    static bool warning_dtc_sent = false;
+   int numCellsOutOfLimits = 0;
    for (int i=0; i < NUM_VOLTAGE_CELLS; i++)
    {
       // We have 2 basically confidence measurements
@@ -925,14 +959,16 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
       measure_low = VoltageCell[i];
 
       // Check it is within bounds
-      if (measure_high < limit_undervoltage) {
-         ERROR_PRINT("Cell %d is undervoltage at %f Volts\n", i, measure_high);
-         sendDTC_CRITICAL_CELL_VOLTAGE_LOW(i);
-         *cellVoltageOutOfLimits = true;
+      if (measure_high < limit_undervoltage || (UNDERVOLTAGE_CHECK_MEASURED_ENABLED && measure_low < limit_undervoltage)) {
+         if (++numCellsOutOfLimits <= MAX_LIMIT_REPORTS_PER_PASS) {
+            ERROR_PRINT("Cell %d is undervoltage at %f Volts, measured %f\n", i, measure_high, measure_low);
+            sendDTC_CRITICAL_CELL_VOLTAGE_LOW(i);
+         }
       } else if (measure_low > limit_overvoltage) {
-         ERROR_PRINT("Cell %d is overvoltage at %f Volts\n", i, measure_low);
-         sendDTC_CRITICAL_CELL_VOLTAGE_HIGH(i);
-         *cellVoltageOutOfLimits = true;
+         if (++numCellsOutOfLimits <= MAX_LIMIT_REPORTS_PER_PASS) {
+            ERROR_PRINT("Cell %d is overvoltage at %f Volts\n", i, measure_low);
+            sendDTC_CRITICAL_CELL_VOLTAGE_HIGH(i);
+         }
       } else if (!warning_dtc_sent && measure_high < LIMIT_LOWVOLTAGE_WARNING) {
          ERROR_PRINT("WARN: Cell %d is low voltage at %f Volts\n", i, measure_high);
          sendDTC_WARNING_CELL_VOLTAGE_LOW(i);
@@ -948,6 +984,11 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
       (*packVoltage) += measure_low;
    }
 
+   *cellVoltageOutOfLimits = numCellsOutOfLimits > 0;
+   if (numCellsOutOfLimits > MAX_LIMIT_REPORTS_PER_PASS) {
+      ERROR_PRINT("%d cells are out of limits, only the first %d were printed\n", numCellsOutOfLimits,
+                  MAX_LIMIT_REPORTS_PER_PASS);
+   }
    if (*cellVoltageOutOfLimits && !CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED) {
       rc = HAL_ERROR;
    }
@@ -955,6 +996,7 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
    if(thermistor_lag_counter >= THERMISTOR_LAG_PASSES)
    {
        thermistorSweepComplete = true;
+       int numTempsOutOfLimits = 0;
        for (int i=0; i < NUM_TEMP_CELLS; i++)
        {
             // Dead thermistors would trip false temp faults and skew max/min temps
@@ -974,12 +1016,19 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
             warnedThermistorAt0V[i] = false;
 
             measure = TempChannel[i];
-                
+
             // Check it is within bounds
-            if (measure > CELL_OVERTEMP) {
-                ERROR_PRINT("Temp Channel %d is overtemp at %f deg C\n", i, measure);
-                sendDTC_CRITICAL_CELL_TEMP_HIGH(i);
-                rc = HAL_ERROR;
+            if (measure <= THERMISTOR_INPUT_AT_0V_TEMP_C) {
+                if (++numTempsOutOfLimits <= MAX_LIMIT_REPORTS_PER_PASS) {
+                    ERROR_PRINT("Temp Channel %d (battInfo #%d): input at 0 V, thermistor open or shorted\n", i, i + 1);
+                    sendDTC_ERROR_CELL_TEMP_LOW(i);
+                }
+                continue;
+            } else if (measure > CELL_OVERTEMP) {
+                if (++numTempsOutOfLimits <= MAX_LIMIT_REPORTS_PER_PASS) {
+                    ERROR_PRINT("Temp Channel %d is overtemp at %f deg C\n", i, measure);
+                    sendDTC_CRITICAL_CELL_TEMP_HIGH(i);
+                }
             } else if (measure > CELL_OVERTEMP_WARNING) {
                 if (!warningSentForChannelTemp[i]) {
                     ERROR_PRINT("WARN: Temp Channel %d is high temp at %f deg C\n", i, measure);
@@ -1005,6 +1054,13 @@ HAL_StatusTypeDef checkCellVoltagesAndTemps(float *maxVoltage, float *minVoltage
                 HighestTempThermistor = i;
             }
             if (measure < (*minTemp)) {(*minTemp) = measure;}
+        }
+        if (numTempsOutOfLimits > MAX_LIMIT_REPORTS_PER_PASS) {
+            ERROR_PRINT("%d temp channels are out of limits, only the first %d were printed\n", numTempsOutOfLimits,
+                        MAX_LIMIT_REPORTS_PER_PASS);
+        }
+        if (numTempsOutOfLimits > 0) {
+            rc = HAL_ERROR;
         }
 
 #if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
@@ -1055,7 +1111,6 @@ float calculateStateOfCharge()
 HAL_StatusTypeDef batteryStart()
 {
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
-    AMS_CONT_CLOSE;
     return batt_init();
 #elif IS_BOARD_NUCLEO_F7 || !defined(ENABLE_AMS)
    // For nucleo, cell voltages and temps can be manually changed via CLI for
@@ -1771,14 +1826,14 @@ ChargeReturn balanceCharge(Balance_Type_t using_charger)
                  * A stop ends the session right away, balancing included. It used to keep balancing until the cells
                  * were balanced, in the charging state with HV up, and with 100 ohm bleed resistors that can take
                  * days. Balancing doesn't need HV, so a balance session from HV disable is the way to keep going.
-                 * If the stop write fails, the chips' discharge timer (DT_30_SEC) still ends the balancing
+                 * If the stop write fails, the next config write ends the balancing. There's one for every therm
                  */
                 DEBUG_PRINT("Stopping charge\n");
                 if (using_charger) {
                     stopCharging();
                 }
                 if (stopBalance() != HAL_OK) {
-                    ERROR_PRINT("Failed to stop balance, the discharge timer will\n");
+                    ERROR_PRINT("Failed to stop balance, the next config write will\n");
                 }
                 // A charge has to end in CHARGE_DONE: the FSM answers CHARGE_STOPPED with another stop request and
                 // stays in the charging state
@@ -1873,27 +1928,20 @@ void batteryTask(void *pvParameter)
     batt_ams_lock_init();
     batt_ams_claim();
     DEBUG_PRINT("Starting battery init\n");
-    HAL_StatusTypeDef ret = HAL_ERROR;
-    for(int num_tries = 0; num_tries < START_NUM_TRIES; num_tries++)
+    const TickType_t startTick = xTaskGetTickCount();
+    HAL_StatusTypeDef startRc = batteryStart();
+    while (startRc != HAL_OK && xTaskGetTickCount() - startTick < pdMS_TO_TICKS(AMS_START_TIMEOUT_MS))
     {
-        ret = batteryStart();
-        if (ret == HAL_OK)
-        {
-            break;
-        }
+        vTaskDelay(pdMS_TO_TICKS(AMS_START_RETRY_PERIOD_MS));
+        startRc = batteryStart();
     }
     batt_ams_unlock();
-    if(ret != HAL_OK)
+    if (startRc != HAL_OK)
     {
+        ERROR_PRINT("No answer from the AMS boards in %d ms\n", AMS_START_TIMEOUT_MS);
         BatteryTaskFailure = BATTERY_START_FAIL_BIT;
         sendCAN_BMU_BatteryChecks();
-        fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, pdMS_TO_TICKS(500));
-        TickType_t xLastWakeTime = xTaskGetTickCount();
-        while (1) {
-            // Suspend this task while still updating watchdog
-            watchdogTaskCheckIn(BATTERY_TASK_ID);
-            vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(BATTERY_TASK_PERIOD_MS));
-        }
+        BatteryTaskError();
     }
 #endif
 
@@ -1915,6 +1963,7 @@ void batteryTask(void *pvParameter)
         // have it
         batt_ams_unlock_and_yield();
 #endif
+        bool amsChecksPassed = true; // In this pass
         /*
          * Check if we should start charging
          */
@@ -2004,6 +2053,7 @@ void batteryTask(void *pvParameter)
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
         bool openWireReadFailed;
         if (checkForOpenCircuit(&openWireReadFailed) != HAL_OK) {
+            amsChecksPassed = false;
             BatteryTaskFailure = OPEN_CIRCUIT_FAIL_BIT;
             sendCAN_BMU_BatteryChecks();
             ERROR_PRINT("Open wire test failed!\n");
@@ -2014,6 +2064,7 @@ void batteryTask(void *pvParameter)
 
 #if IS_BOARD_F7 && defined(ENABLE_AMS)
         if (readCellVoltagesAndTemps() != HAL_OK) {
+            amsChecksPassed = false;
             BatteryTaskFailure = READ_CELL_VOLTAGE_TEMPS_FAIL_BIT;
             sendCAN_BMU_BatteryChecks();
             ERROR_PRINT("Failed to read cell voltages and temperatures!\n");
@@ -2024,6 +2075,7 @@ void batteryTask(void *pvParameter)
 #if IS_BOARD_F7 && defined(ENABLE_AMS) && LTC_CHIP == ADBMS_CHIP_6830B
         bool diagnosticReadFailed;
         if (batt_check_diagnostic_flags(&diagnosticReadFailed) != HAL_OK) {
+            amsChecksPassed = false;
             BatteryTaskFailure = AMS_DIAGNOSTIC_FLAGS_FAIL_BIT;
             sendCAN_BMU_BatteryChecks();
             ERROR_PRINT("AMS diagnostic flags check failed!\n");
@@ -2041,6 +2093,15 @@ void batteryTask(void *pvParameter)
               ((float *)&TempCellMax), ((float *)&TempCellMin),
               &packVoltage, &adjustedPackVoltage, &cellVoltageOutOfLimits);
 
+        // check if the voltages and temps are within safe limits
+        if (ret != HAL_OK) {
+            amsChecksPassed = false;
+            BatteryTaskFailure = CHECK_CELL_VOLTAGE_TEMPS_FAIL_BIT;
+            sendCAN_BMU_BatteryChecks();
+            ERROR_PRINT("Failed check of battery cell voltages and temps\n");
+            if (boundedContinueRedCar()) { continue; }
+        }
+
         // With CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED, an under or overvoltage cell takes HV down (or keeps it from
         // coming up) like close to red, without faulting the AMS
         if ((CELL_VOLTAGE_LIMITS_HV_DOWN_ONLY_ENABLED && cellVoltageOutOfLimits)
@@ -2049,14 +2110,6 @@ void batteryTask(void *pvParameter)
             sendCAN_BMU_BatteryChecks();
             ERROR_PRINT("Going HV Down close to edge\n");
             if (boundedContinue()) { continue; }
-        }
-
-        // check if the voltages and temps are within safe limits
-        if (ret != HAL_OK) {
-            BatteryTaskFailure = CHECK_CELL_VOLTAGE_TEMPS_FAIL_BIT;
-            sendCAN_BMU_BatteryChecks();
-            ERROR_PRINT("Failed check of battery cell voltages and temps\n");
-            if (boundedContinueRedCar()) { continue; }
         }
 
         if (publishPackVoltage(packVoltage) != HAL_OK) {
@@ -2093,6 +2146,14 @@ void batteryTask(void *pvParameter)
             xTaskNotifyGive(stateOfChargeHandle);
             released_soc = true;
         }
+#if IS_BOARD_F7 && defined(ENABLE_AMS)
+        if (amsChecksPassed && isThermistorSweepComplete()) {
+            amsRelayClose();
+        }
+#else
+        (void)amsChecksPassed;
+#endif
+
         // Succesfully reach end of loop, update error counter to reflect that
         ERROR_COUNTER_RED_SUCCESS();
         ERROR_COUNTER_SUCCESS();

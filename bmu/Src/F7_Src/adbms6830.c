@@ -359,8 +359,8 @@ static HAL_StatusTypeDef pwm_field_locate(int cell, bool *inGroupB, int *byteIdx
 
 static uint8_t *pwm_config_byte(int board, int chip, int cell, uint8_t *shift)
 {
-	bool inGroupB;
-	int byteIdx;
+	bool inGroupB = false;
+	int byteIdx = 0;
 	if (pwm_field_locate(cell, &inGroupB, &byteIdx, shift) != HAL_OK) {
 		return NULL;
 	}
@@ -508,6 +508,7 @@ static HAL_StatusTypeDef batt_read_data(uint8_t first_byte, uint8_t second_byte,
 	if (PRINT_ALL_PEC_ERRORS) {
 		DEBUG_PRINT("AMS read cmd 0x%02X%02X failed, all %d retries used\r\n", first_byte, second_byte, AMS_READ_RETRIES);
 	}
+	chain_note_failed_read(&read);
 	return HAL_ERROR;
 }
 
@@ -633,9 +634,9 @@ int batt_pwm_duty_from_pwm_readback(int global_cell,
 	int chip = (global_cell % CELLS_PER_BOARD) / CELLS_PER_CHIP;
 	int cell = global_cell % CELLS_PER_CHIP;
 
-	bool inGroupB;
-	int byteIdx;
-	uint8_t shift;
+	bool inGroupB = false;
+	int byteIdx = 0;
+	uint8_t shift = 0;
 	if (pwm_field_locate(cell, &inGroupB, &byteIdx, &shift) != HAL_OK) {
 		return 0;
 	}
@@ -1204,7 +1205,7 @@ HAL_StatusTypeDef batt_read_thermistors(size_t channel, float *cell_temp_array) 
  * duty modulates it. Setting duty alone leaves the switch open, so write both. The caller
  * must follow up with batt_write_balancing_config() to push WRPWM and WRCFG to the chips. */
 void batt_set_balancing_cell(int board, int chip, int cell, uint8_t pwm) {
-	uint8_t shift;
+	uint8_t shift = 0;
 	uint8_t *reg = pwm_config_byte(board, chip, cell, &shift);
 	if (reg == NULL) {
 		return;
@@ -1219,7 +1220,7 @@ void batt_set_balancing_cell(int board, int chip, int cell, uint8_t pwm) {
 }
 
 void batt_unset_balancing_cell(int board, int chip, int cell) {
-	uint8_t shift;
+	uint8_t shift = 0;
 	uint8_t *reg = pwm_config_byte(board, chip, cell, &shift);
 	if (reg == NULL) {
 		return;
@@ -1235,7 +1236,7 @@ void batt_unset_balancing_cell(int board, int chip, int cell) {
 
 /* A cell only discharges when its discharge switch is enabled (DCC) and its duty is non-zero. */
 bool batt_get_balancing_cell_state(int board, int chip, int cell) {
-	uint8_t shift;
+	uint8_t shift = 0;
 	const uint8_t *reg = pwm_config_byte(board, chip, cell, &shift);
 	if (reg == NULL) {
 		return false;
@@ -1253,35 +1254,9 @@ HAL_StatusTypeDef batt_config_discharge_timer(DischargeTimerLength length) {
         return HAL_ERROR;
     }
 
-	static const uint8_t discharge_minutes[] = {
-        [DT_OFF]    = 0,
-        [DT_30_SEC] = 1,
-        [DT_1_MIN]  = 1,
-        [DT_2_MIN]  = 2,
-        [DT_3_MIN]  = 3,
-        [DT_4_MIN]  = 4,
-        [DT_5_MIN]  = 5,
-        [DT_10_MIN] = 10,
-        [DT_15_MIN] = 15,
-        [DT_20_MIN] = 20,
-    };
-
-	uint8_t minutes = discharge_minutes[length];
-
-	if (minutes > 63) {
-        return HAL_ERROR;
-	}
-
     for (int board = 0; board < NUM_BOARDS; board++) {
-		for(int chip = 0; chip < NUM_LTC_CHIPS_PER_BOARD; chip++) {	
-			m_batt_configB[board][chip][3] &= 0x00; // Clear previous timer settings
-			m_batt_configB[board][chip][3] |= DTMEN(1);
-			// m_batt_configB[board][chip][3] |= DTRNG(0);
-
-			if (minutes > 0) {
-                // Store timeout
-                m_batt_configB[board][chip][3] |= (minutes & 0x3F);
-            }
+		for(int chip = 0; chip < NUM_LTC_CHIPS_PER_BOARD; chip++) {
+			m_batt_configB[board][chip][3] = 0; // DTMEN, DTRNG and DCTO
 		}
     }
 

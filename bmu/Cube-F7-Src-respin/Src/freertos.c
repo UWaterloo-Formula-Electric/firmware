@@ -248,7 +248,7 @@ void MX_FREERTOS_Init(void) {
   IMDHandle = osThreadCreate(osThread(IMD), NULL);
 
   /* definition and creation of FaultMonitor */
-  osThreadDef(FaultMonitor, faultMonitorTask, osPriorityHigh, 0, 1000);
+  osThreadDef(FaultMonitor, faultMonitorTask, osPriorityRealtime, 0, 1000);
   FaultMonitorHandle = osThreadCreate(osThread(FaultMonitor), NULL);
 
   /* definition and creation of canSendCells */

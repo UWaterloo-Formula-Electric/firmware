@@ -2,7 +2,7 @@
   *****************************************************************************
   * @file    sense.c
   * @author  Richard Matthews
-  * @brief   Module containing task to monitor ADC values: the rear brake
+  * @brief   Module containing task to monitor ADC values: the front brake
   * pressure, the BSPD current sensor and the BMU's 12V supply
   *****************************************************************************
   */
@@ -37,15 +37,13 @@
 // The BMU's own 12V, which comes from a PDU load channel. Warnings only
 // TODO: tune on the car. The contactors and fans pull the supply down when they turn on
 // - Low: the IMD needs 10 V, and the accumulator fans need 10.8 V
-// - Very low: the BMU's relays and an LEV200 contactor may not close below 9 V
+// - Very low: the BMU's relays and the main contactors may not close below 9 V
 #define LV_LOW_VOLTS 10.5f
 #define LV_LOW_CLEAR_VOLTS 11.0f
 #define LV_LOW_SAMPLES 10       // 1 s
 #define LV_VERY_LOW_VOLTS 9.0f
 #define LV_VERY_LOW_CLEAR_VOLTS 9.5f
 #define LV_VERY_LOW_SAMPLES 3   // 0.3 s
-// The MCU can't run from a supply this low, so the ADC hasn't started yet or the board is powered by the debugger
-#define LV_NOT_MEASURED_VOLTS 3.0f
 
 volatile uint32_t brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_NUM] = {0};
 
@@ -77,7 +75,7 @@ HAL_StatusTypeDef sensorTaskInit()
 }
 
 /**
- * Rear brake pressure in psi. Clamped to the sensor range, so a disconnected sensor reads 0 psi
+ * Front brake pressure in psi. Clamped to the sensor range, so a disconnected sensor reads 0 psi
  */
 float getBrakePressurePsi(void)
 {
@@ -197,7 +195,7 @@ static void checkLvSupply(void)
 }
 
 /**
- * Task to monitor ADC values: the rear brake pressure, the BSPD current sensor and the BMU's 12V supply
+ * Task to monitor ADC values: the front brake pressure, the BSPD current sensor and the BMU's 12V supply
  */
 void sensorTask(void *pvParameters)
 {

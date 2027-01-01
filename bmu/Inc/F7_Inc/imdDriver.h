@@ -1,6 +1,9 @@
 #ifndef IMD_H
 #define IMD_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "bsp.h"
 
 typedef enum {
@@ -31,8 +34,7 @@ typedef enum ImdFaults_e {
     EARTHLIFT_OPEN,
 } ImdFaults_e;
 
-#define ISOLATION_FAULT (1 << ISO_ALARM)
-#define ISOLATION_WARNING (1 << ISO_WARNING)
+#define IMD_FAULTS_UNKNOWN 0
 
 #define IMD_ISOLATION_THRESHOLD_ERROR_MIN_KOHM 30U
 #define IMD_ISOLATION_THRESHOLD_ERROR_MAX_KOHM 2000U
@@ -52,9 +54,12 @@ typedef enum ImdFaults_e {
 #define IMD_THRESHOLD_ERROR_SET_INDEX 0x47U
 #define IMD_REQUEST_SPACING_MS 120U
 
-void initImdMeasurements();
-void updateImdData(ImdData_s *ImdData);
-ImdData_s * getImdData();
+/// Store an IMD_Info_General frame. Only call from the CAN interrupt
+void updateImdData(const ImdData_s *ImdData);
+/// The last IMD_Info_General frame and how old it is. Returns false if there hasn't been one yet
+bool getImdData(ImdData_s *data, uint32_t *ageMs);
+/// Take HV down and turn on the fault lights, until the BMU resets. faults are the bits of ImdFaults_e
+void imdReportFault(uint16_t faults);
 HAL_StatusTypeDef imdSetIsolationThresholdError(uint16_t thresholdKohm);
 HAL_StatusTypeDef imdRequestIsolationThresholdError();
 bool imdGetIsolationThresholdError(uint16_t *thresholdKohm);

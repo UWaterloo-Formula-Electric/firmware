@@ -13,20 +13,29 @@
 
 #include "FreeRTOS.h"
 #include "bmu_can.h"
+#include "bmu_dtc.h"
 #include "bsp.h"
+#include "coilMonitor.h"
+#include "contactorControl.h"
 #include "controlStateMachine.h"
 #include "debug.h"
+#include "ilCheck.h"
+#include "imdDriver.h"
 #include "task.h"
+#include "tssi.h"
 #include "watchdog.h"
 
-#define FAULT_MEASURE_TASK_PERIOD 100
+// Task has the battery task's priority, else it would miss short breaks of the loop
+#define FAULT_MEASURE_TASK_PERIOD 1
+#define FAULT_TASK_WATCHDOG_MS 200
+#define BRB_EVENT_SEND_TIMEOUT_MS 50
 #define FAULT_TASK_ID 6
-// Consecutive low HW check samples (FAULT_MEASURE_TASK_PERIOD apart) before it counts as a fault. A single low
-// sample is usually a glitch when a contactor closes, and the loop hardware drops the contactors by itself anyway
-#define HW_CHECK_FAIL_SAMPLES 3
+#define IL_STATUS_SEND_PERIOD_MS 100
+
+// How long the state machine and the PCDC task get to open the contactors after a fault
+#define FAULT_HANDLING_TIMEOUT_MS 500
 
 #define ENABLE_IL_CHECKS
-#define IL_TEST
 
 // #define CLEAR_FAULTS() (BMU_checkFailed = NO_FAULTS)
 // #define LATCH_FAULT(fault) (BMU_checkFailed = fault)
@@ -129,6 +138,29 @@ void formatIlRawPins(uint16_t pins, char *buf, size_t len) {
     }
 }
 
+static uint16_t getIlCheckedPins(void) {
+    return ((uint16_t)getBOTS_Status() << BOTS_FAILED_BIT)
+         | ((uint16_t)getACC_Status() << ACC_FAILED_BIT)
+         | ((uint16_t)getBSPD_Status() << BSPD_FAILED_BIT)
+         | ((uint16_t)getHVD_Status() << HVD_FAILED_BIT)
+         | ((uint16_t)getAMS_Status() << AMS_FAILED_BIT)
+         | ((uint16_t)getIMD_Status() << IMD_FAILED_BIT)
+         | ((uint16_t)getCBRB_Status() << CBRB_FAILED_BIT)
+         | ((uint16_t)getTSMS_Status() << TSMS_FAILED_BIT)
+         | ((uint16_t)getHwCheck_Status() << HW_CHECK_FAILED_BIT);
+}
+
+static bool imdWasLowRecently(void) {
+    static bool everLow = false;
+    static TickType_t lastLowTick = 0;
+
+    if (!getIMD_Status()) {
+        everLow = true;
+        lastLowTick = xTaskGetTickCount();
+    }
+    return everLow && xTaskGetTickCount() - lastLowTick <= pdMS_TO_TICKS(IL_IMD_LOOKBACK_MS);
+}
+
 static bool isInitialized = false;
 void faultMonitorSendStatusTask(void *pvParameters) {
     TickType_t xLastWakeTime = xTaskGetTickCount();
@@ -137,7 +169,7 @@ void faultMonitorSendStatusTask(void *pvParameters) {
     while (1) {
         BMU_InterlockInitialized = isInitialized;
         sendCAN_BMU_Interlock_Loop_Status();
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(FAULT_MEASURE_TASK_PERIOD));
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(IL_STATUS_SEND_PERIOD_MS));
         // DEBUG_PRINT("BOTS: %d, ACC: %d, BSPD: %d, HVD: %d, AMS: %d, IMD: %d, CBRB: %d, TSMS: %d, HW_CHECK: %d\n",
         //             getBOTS_Status(), getACC_Status(), getBSPD_Status(), getHVD_Status(),
         //             getAMS_Status(), getIMD_Status(), getCBRB_Status(), getTSMS_Status(),
@@ -200,6 +232,49 @@ void faultMonitorSendStatusTask(void *pvParameters) {
         // DEBUG_PRINT("FIM: PASSED\n");
     }
 }
+
+static void handleIlFault(int point) {
+    // Broken IL already cut coil power, therefore no need to wait for zero current
+    // If it closes again the contactors should not
+    latchContactorsOpen();
+    openAllContactors();
+
+    if (point == IMD_FAILED_BIT) {
+        imdReportFault(IMD_FAULTS_UNKNOWN);
+        ERROR_PRINT("Fault Monitor: IMD latch opened!\n");
+        return;
+    }
+
+    reportHvFault();
+    if (point == AMS_FAILED_BIT && isAmsRelayLatchedOpen()) {
+        return;
+    }
+    if (point == AMS_FAILED_BIT) {
+        tssiSetFault();
+        sendDTC_FATAL_AMS_Failure();
+    }
+    ERROR_PRINT("Fault Monitor: %s opened!\n", IL_POINT_NAMES[point]);
+}
+
+static void checkFaultWasHandled(void) {
+    static TickType_t lastEventTick = 0;
+    uint32_t latchedForMs = 0;
+
+    if (!areContactorsLatchedOpen(&latchedForMs) || latchedForMs < FAULT_HANDLING_TIMEOUT_MS) {
+        return;
+    }
+    if (isAnyContactorCommandedClosed()) {
+        openAllContactors();
+        ERROR_PRINT("Fault Monitor: contactors still closed %lu ms after a fault, opened them\n",
+                    (unsigned long)latchedForMs);
+    }
+    if (fsmGetState(&fsmHandle) != STATE_Failure_Fatal
+        && xTaskGetTickCount() - lastEventTick >= pdMS_TO_TICKS(FAULT_HANDLING_TIMEOUT_MS)) {
+        lastEventTick = xTaskGetTickCount();
+        reportHvFault();
+    }
+}
+
 /**
  * Task to continuously monitor the IL.
  */
@@ -269,17 +344,14 @@ void faultMonitorTask(void *pvParameters) {
 
     DEBUG_PRINT("Fault Monitor: HVD OK.\n");
 
-#ifdef IL_TEST
-    AMS_CONT_CLOSE;
-#endif
-
+    // Battery task closes AMS relay once it has a good reading of every cell and thermistor
     if (getAMS_Status() == false) {
         DEBUG_PRINT("Fault Monitor: AMS is down!\r\n");
         DEBUG_PRINT("Fault Monitor: This is AMS_SENSE in the 2027 BMU schematic.\r\n");
         DEBUG_PRINT("Fault Monitor: -- help --\r\n");
         DEBUG_PRINT("Fault Monitor: Things to check:\r\n");
-        DEBUG_PRINT("Fault Monitor: * AMS reset button was pressed\r\n");
         DEBUG_PRINT("Fault Monitor: * Cell voltages and temps\r\n");
+        DEBUG_PRINT("Fault Monitor: * AMS reset button was pressed, after the BMU had read all of those\r\n");
     }
 
     while (getAMS_Status() == false) {
@@ -352,43 +424,43 @@ void faultMonitorTask(void *pvParameters) {
 
     DEBUG_PRINT("Fault Monitor: HW check ok\r\n");
 
-    /* Prevents race condition where Fault Monitor passes before system is setup*/
-    if (fsmGetState(&fsmHandle) != STATE_Wait_System_Up) {
-        DEBUG_PRINT("Fault Monitor: Waiting for fsm to be in state: STATE_Wait_System_Up\n");
+    // State machine only takes the event once its self check is done
+    while (fsmGetState(&fsmHandle) == STATE_Self_Check) {
+        vTaskDelay(10);
     }
-    while (fsmGetState(&fsmHandle) != STATE_Wait_System_Up) {
-        DEBUG_PRINT("waiting\r\n");
+    fsmSendEvent(&fsmHandle, EV_FaultMonitorReady, portMAX_DELAY);
+    isInitialized = true;
+
+    while (fsmGetState(&fsmHandle) == STATE_Wait_System_Up) {
         vTaskDelay(10);
     }
 
-    DEBUG_PRINT("Fault Monitor: fsm in proper state: STATE_Wait_System_Up\n");
-    /* IL checks complete at this point, fault monitoring system ready */
-
-    fsmSendEvent(&fsmHandle, EV_FaultMonitorReady, portMAX_DELAY);
-
-    isInitialized = true;
-
-    if (registerTaskToWatch(FAULT_TASK_ID, 2 * pdMS_TO_TICKS(FAULT_MEASURE_TASK_PERIOD), false, NULL) != HAL_OK) {
+    if (registerTaskToWatch(FAULT_TASK_ID, pdMS_TO_TICKS(FAULT_TASK_WATCHDOG_MS), false, NULL) != HAL_OK) {
         ERROR_PRINT("Fault Monitor: Failed to register fault monitor task with watchdog!\n");
         Error_Handler();
     }
 
-    bool last_cbrb_ok = false;
-    int hwCheckLowSamples = 0;
+    IlState_t ilState = IL_STATE_INIT;
     TickType_t xLastWakeTime = xTaskGetTickCount();
+    TickType_t lastDipPrintTick = 0;
     uint16_t lastPrintedIlPins = 0xffff; // Not a valid pin set, so the first pass prints them
     TickType_t lastIlPinsPrintTick = 0;
 
-    uint16_t sentEvent = 0xffff;
     while (1) {
         watchdogTaskCheckIn(FAULT_TASK_ID);
-        vTaskDelayUntil(&xLastWakeTime, FAULT_MEASURE_TASK_PERIOD);
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(FAULT_MEASURE_TASK_PERIOD));
+
+        taskENTER_CRITICAL();
+        const TickType_t now = xTaskGetTickCount();
+        const uint16_t pins = getIlCheckedPins();
+        taskEXIT_CRITICAL();
+
+        checkFaultWasHandled();
 
         if (CHARGE_CART_MODE) {
             // BOTS and BSPD read OK here no matter what, so log the raw pins whenever they change. The log then
             // shows which loop point drops, e.g. when a contactor closes
             uint16_t ilPins = getIlRawPins();
-            TickType_t now = xTaskGetTickCount();
             if (ilPins != lastPrintedIlPins &&
                 (lastPrintedIlPins == 0xffff || now - lastIlPinsPrintTick >= pdMS_TO_TICKS(IL_PINS_PRINT_MIN_PERIOD_MS))) {
                 char pinsText[80];
@@ -399,86 +471,39 @@ void faultMonitorTask(void *pvParameters) {
             }
         }
 
-        if (getBOTS_Status() == false && sentEvent > BOTS_FAILED) {
-            ERROR_PRINT("Fault Monitor: BOTS tripped!\n");
-            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = BOTS_FAILED;
-            continue;
-        }
-
-        if (getACC_Status() == false && sentEvent > ACC_FAILED) {
-            ERROR_PRINT("Fault Monitor: ACC interlock opened!\n");
-            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = ACC_FAILED;
-            continue;
-        }
-
-        if (getBSPD_Status() == false && sentEvent > BSPD_FAILED) {
-            ERROR_PRINT("Fault Monitor: BSPD tripped!\n");
-            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = BSPD_FAILED;
-            continue;
-        }
-
-        if (getHVD_Status() == false && sentEvent > HVD_FAILED) {
-            ERROR_PRINT("Fault Monitor: HVD removed!\n");
-            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = HVD_FAILED;
-            continue;
-        }
-
-        // AMS and IMD monitored by battery task and IMD
-        // task respectively, so won't monitor here
-
-        bool cbrb_ok = getCBRB_Status();
-        if (CHARGE_CART_MODE && !cbrb_ok && sentEvent > CBRB_FAILED) {
-            // The cart has no cockpit BRB, so this only drops when the IMD latch (or the IL F-G jumper) opens. That's
-            // an HV fault, not a button press: the cockpit BRB path doesn't stop the charger, and would precharge
-            // again by itself once the latch is reset
-            ERROR_PRINT("Fault Monitor: IMD latch open (CBRB sense low)!\n");
-            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = CBRB_FAILED;
-            continue;
-        } else if (!cbrb_ok && sentEvent > CBRB_FAILED) {
-            if (!last_cbrb_ok) {
+        const IlInputs_t inputs = {
+            .nowMs = now * portTICK_PERIOD_MS,
+            .pins = pins,
+            .msSinceContactorSwitched = msSinceContactorSwitched(),
+            .coilsPowered = areClosedCoilsPowered(),
+            .imdWasLow = imdWasLowRecently(),
+            .hasCockpitBrb = !CHARGE_CART_MODE,
+        };
+        int point = 0;
+        switch (ilCheck(&ilState, &inputs, &point)) {
+            case IL_FAULT:
+                handleIlFault(point);
+                break;
+            case IL_BRB_PRESSED:
+                openAllContactors();
+                if (fsmSendEventUrgent(&fsmHandle, EV_Cockpit_BRB_Pressed, BRB_EVENT_SEND_TIMEOUT_MS) != HAL_OK) {
+                    reportHvFault();
+                }
                 ERROR_PRINT("Fault Monitor: Cockpit BRB pressed!\n");
-                fsmSendEventUrgent(&fsmHandle, EV_Cockpit_BRB_Pressed, portMAX_DELAY);
-                sentEvent = CBRB_FAILED;
-            }
-            last_cbrb_ok = true;
-            continue;
-        } else if (cbrb_ok && last_cbrb_ok) {
-            DEBUG_PRINT("Fault Monitor: Cockpit BRB released!\n");
-            fsmSendEvent(&fsmHandle, EV_Cockpit_BRB_Unpressed, portMAX_DELAY);
-            last_cbrb_ok = false;
-            sentEvent = 0xffff;
-        }
-
-        if (getTSMS_Status() == false && sentEvent > TSMS_FAILED) {
-            ERROR_PRINT("Fault Monitor: TSMS removed!\n");
-            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = TSMS_FAILED;
-            continue;
-        }
-
-        if (getHwCheck_Status() == false) {
-            hwCheckLowSamples++;
-        } else {
-            if (hwCheckLowSamples > 0 && hwCheckLowSamples < HW_CHECK_FAIL_SAMPLES) {
-                ERROR_PRINT("Fault Monitor: HW check dipped low for %d sample(s), ignored\n", hwCheckLowSamples);
-            } else if (hwCheckLowSamples >= HW_CHECK_FAIL_SAMPLES && CHARGE_CART_MODE) {
-                ERROR_PRINT("Fault Monitor: HW check back after %d samples low\n", hwCheckLowSamples);
-            }
-            hwCheckLowSamples = 0;
-        }
-
-        // A fault on the charge cart too. Otherwise the contactors stay commanded closed, and close again without a
-        // precharge as soon as the coil power comes back (e.g. when the IMD latch is reset)
-        if (hwCheckLowSamples >= HW_CHECK_FAIL_SAMPLES && sentEvent > HW_CHECK_FAILED) {
-            ERROR_PRINT("Fault Monitor: HW check failed!\n");
-            fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, portMAX_DELAY);
-            sentEvent = HW_CHECK_FAILED;
-            continue;
+                break;
+            case IL_BRB_RELEASED:
+                DEBUG_PRINT("Fault Monitor: Cockpit BRB released!\n");
+                fsmSendEvent(&fsmHandle, EV_Cockpit_BRB_Unpressed, portMAX_DELAY);
+                break;
+            case IL_DIPPED:
+                coilPowerDipped();
+                if (now - lastDipPrintTick >= pdMS_TO_TICKS(IL_PINS_PRINT_MIN_PERIOD_MS)) {
+                    lastDipPrintTick = now;
+                    ERROR_PRINT("Fault Monitor: %s dipped low for a moment, ignored\n", IL_POINT_NAMES[point]);
+                }
+                break;
+            default:
+                break;
         }
     }
 
