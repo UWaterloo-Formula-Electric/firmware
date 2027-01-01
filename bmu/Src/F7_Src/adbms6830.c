@@ -508,6 +508,7 @@ static HAL_StatusTypeDef batt_read_data(uint8_t first_byte, uint8_t second_byte,
 	if (PRINT_ALL_PEC_ERRORS) {
 		DEBUG_PRINT("AMS read cmd 0x%02X%02X failed, all %d retries used\r\n", first_byte, second_byte, AMS_READ_RETRIES);
 	}
+	chain_note_failed_read(&read);
 	return HAL_ERROR;
 }
 

@@ -33,12 +33,20 @@ extern float ams_temp_c[AMS_CELLS];
 extern bool ams_powered;                      // False: no chip answers
 extern bool ams_link_broken[AMS_DEVICES + 1]; // 0 is BMU CS1 to device 0, 10 the return link to CS2
 extern int ams_noise_one_in;                  // One in this many answers has a flipped bit, 0 is never
+extern int ams_link_lossy[AMS_DEVICES + 1];   // Of 100000 transfers, how many a link loses, and how many it cuts short
+extern bool ams_dead[AMS_DEVICES];            // This chip answers nobody and passes nothing on
 void ams_init(void);
 void ams_cs(int side, bool low);
+void ams_transfer_start(int side);
 void ams_transfer(int side, const uint8_t *tx, uint8_t *rx, int len);
 void ams_1ms(void);
 int ams_cells_balancing(void);
 void ams_reset_chip(int dev, bool thermal);
+void ams_preset_split(int link);
+int ams_comm_bk_set(void);
+int ams_wrong_config(void);
+// Traffic sent into a port that is set up for the other direction, both chip selects low at once, transfers per end
+extern uint32_t ams_direction_conflicts, ams_both_cs_low, ams_side_transfers[2];
 extern uint32_t ams_bad_command_pec, ams_bad_data_pec, ams_commands, ams_lost_commands, ams_unknown_commands;
 
 /* ------------------------------------------------- The car (simCar.c) ------------------------------------------------- */

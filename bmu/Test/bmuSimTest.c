@@ -934,6 +934,233 @@ static void t_random(void)
     }
 }
 
+/* ----------------------------------------- The isoSPI ring, link by link ----------------------------------------- */
+/* Each seed is another link, and for a loose one also another speed: run.sh -n 55 ring_loose does them all */
+extern int chain_get_break(void);
+extern void chain_format_status(char *buf, size_t len);
+#define RING_LINKS (AMS_DEVICES + 1)
+
+static void send_event(uint32_t event) { xQueueSendFromISR(fsmHandle.eventQueue, &event, NULL); }
+
+/* Gives every cell and thermistor a new value, so that an old one or one of another chip shows, and checks that the BMU
+ * has them all after a while, and that every chip has the right settings */
+static void ring_check(const char *when)
+{
+    static int step = 0;
+    step++;
+    for (int i = 0; i < AMS_CELLS; i++) {
+        ams_cell_v[i] = 3.90f + 0.0004f * (float)((i * 37 + step * 53) % AMS_CELLS);
+        ams_temp_c[i] = 24.0f + 0.09f * (float)((i * 53 + step * 31) % AMS_CELLS);
+    }
+    wait_ms(7000); // Two sweeps of the thermistors
+    int wrongCells = 0, wrongTemps = 0;
+    for (int i = 0; i < AMS_CELLS; i++) {
+        wrongCells += fabsf(VoltageCell[i] - ams_cell_v[i]) > 0.0002f;
+        wrongTemps += fabsf(TempChannel[i] - ams_temp_c[i]) > 0.05f;
+    }
+    char ring[128];
+    chain_format_status(ring, sizeof(ring));
+    sim_logf("%s: ring %s", when, ring);
+    if (wrongCells || wrongTemps || ams_wrong_config() || ams_both_cs_low) {
+        printf("  FAIL %s: %d wrong cell voltages, %d wrong temperatures, %d chips with wrong settings, both chip "
+               "selects low %u times. Ring: %s\n", when, wrongCells, wrongTemps, ams_wrong_config(), ams_both_cs_low,
+               ring);
+        failures++;
+    }
+}
+static void ring_check_warning(int link)
+{
+    EXPECT(canlog.dtc_count[98] > 0 && canlog.dtc_last_data[98] == (uint32_t)link, "the warning names the right link");
+    EXPECT(chain_get_break() == link, "so does the status command");
+}
+static void ring_check_clean(void)
+{
+    EXPECT(ams_direction_conflicts == 0, "nothing is sent into a port that is set up for the other direction");
+}
+/* A link that makes contact and loses it again all the time */
+static void ring_wiggle(int link, int longestMs, uint32_t forMs)
+{
+    for (const uint32_t t0 = sim_ms(); sim_ms() - t0 < forMs && fsm_state() != STATE_Failure_Fatal;) {
+        ams_link_broken[link] = !ams_link_broken[link];
+        wait_ms(1 + sim_rand() % (uint32_t)longestMs);
+    }
+}
+static int ring_longest_ms(void)
+{
+    static const int longest[] = {3, 20, 100, 400, 2500};
+    return longest[(scriptSeed / RING_LINKS) % 5];
+}
+
+static void t_ring_break(void)
+{
+    const int link = (int)(scriptSeed % RING_LINKS);
+    start_car();
+    hv_on();
+    car.inverter_amps = 30;
+    ring_check("whole");
+    EXPECT(canlog.dtc_count[98] == 0, "no warning while the ring is whole");
+    wait_ms(sim_rand() % 400);
+    sim_logf("--- isoSPI link %d breaks", link);
+    ams_link_broken[link] = true;
+    wait_ms(link == AMS_DEVICES ? 11000 : 1000); // The return link only gets checked every 10 s
+    ring_check_warning(link);
+    ring_check("with a broken link");
+    wait_ms(20000);
+    ams_link_broken[link] = false;
+    ring_check("with the link back");
+    EXPECT(fsm_state() == STATE_HV_Enable, "HV stays on");
+    ring_check_clean();
+}
+static void t_ring_broken_at_boot(void)
+{
+    const int link = (int)(scriptSeed % RING_LINKS);
+    ams_link_broken[link] = true;
+    start_car();
+    hv_on();
+    ring_check_warning(link);
+    ring_check("broken from the start");
+    EXPECT(fsm_state() == STATE_HV_Enable, "HV stays on");
+    ring_check_clean();
+}
+/* Seeds 0 to 54 are all the pairs, 55 to 109 the same in the other order */
+static void t_ring_two_breaks(void)
+{
+    int a = 0, b = 1;
+    for (uint32_t i = 0; i < scriptSeed % 55; i++) {
+        if (++b == RING_LINKS) {
+            b = ++a + 1;
+        }
+    }
+    const bool swap = (scriptSeed / 55) % 2;
+    start_car();
+    hv_on();
+    ams_link_broken[swap ? b : a] = true;
+    wait_ms(3000 + sim_rand() % 300);
+    EXPECT(fsm_state() == STATE_HV_Enable, "one broken link isn't a fault");
+    ams_link_broken[swap ? a : b] = true;
+    expect_fatal(1100, "two broken links are fatal");
+}
+static void t_ring_dead_chip(void)
+{
+    start_car();
+    hv_on();
+    wait_ms(sim_rand() % 400);
+    ams_dead[scriptSeed % AMS_DEVICES] = true;
+    expect_fatal(1100, "a dead chip is fatal");
+}
+/* The BMU resets while it read the ring from both ends, and the link is repaired or not */
+static void t_ring_bmu_reset(void)
+{
+    const int link = 1 + (int)(scriptSeed % (AMS_DEVICES - 1));
+    const bool stillBroken = (scriptSeed / (AMS_DEVICES - 1)) % 2;
+    ams_preset_split(link);
+    ams_link_broken[link] = stillBroken;
+    start_car();
+    hv_on();
+    ring_check("after the reset");
+    EXPECT((chain_get_break() == link) == stillBroken, "the status command is right");
+    EXPECT(ams_comm_bk_set() == (stillBroken ? 2 : 0), "the right chips stop passing traffic on");
+    ring_check_clean();
+}
+static void t_ring_loose(void)
+{
+    const int link = (int)(scriptSeed % RING_LINKS);
+    start_car();
+    hv_on();
+    ring_wiggle(link, ring_longest_ms(), 30000);
+    EXPECT(fsm_state() == STATE_HV_Enable, "a loose link isn't a fault");
+    if (link != AMS_DEVICES) { // The return link isn't in use, and may work each time it gets checked
+        ring_check_warning(link);
+    }
+    ams_link_broken[link] = scriptSeed % 2;
+    ring_check("with a loose link");
+}
+/* A link that loses 0.2, 1, 5 or 30 % of the messages */
+static void t_ring_lossy(void)
+{
+    const int link = (int)(scriptSeed % RING_LINKS);
+    static const int lossy[] = {200, 1000, 5000, 30000};
+    start_car();
+    hv_on();
+    ams_link_lossy[link] = lossy[(scriptSeed / RING_LINKS) % 4];
+    wait_ms(40000);
+    EXPECT(fsm_state() == STATE_HV_Enable, "a lossy link isn't a fault");
+    ring_check("with a lossy link");
+}
+static void t_ring_loose_at_boot(void)
+{
+    const int link = (int)(scriptSeed % RING_LINKS);
+    ring_wiggle(link, ring_longest_ms(), 2000);
+    car.imd_ok = true;
+    ring_wiggle(link, ring_longest_ms(), 2000);
+    EXPECT(OUT(AMS_CONTROL), "the BMU closes the AMS relay");
+    press_ams_reset();
+    press_imd_reset();
+    ring_wiggle(link, ring_longest_ms(), 6000);
+    EXPECT(fsm_state() == STATE_HV_Disable, "the system comes up");
+    ams_link_broken[link] = scriptSeed % 2;
+    ring_check("after starting with a loose link");
+}
+/* While cells are balanced: every chip has to get the message to stop */
+static void t_ring_loose_balance(void)
+{
+    const int link = (int)(scriptSeed % RING_LINKS);
+    start_car();
+    ams_cell_v[5] = 4.05f;
+    ams_cell_v[135] = 4.02f;
+    wait_ms(2000);
+    send_event(EV_Balance_Start);
+    NEED(WAIT_FOR(ams_cells_balancing() > 0, 8000), "cells are being balanced");
+    ring_wiggle(link, ring_longest_ms(), 20000);
+    EXPECT(fsm_state() == STATE_Balancing, "balancing goes on");
+    send_event(EV_Balance_Stop);
+    ring_wiggle(link, ring_longest_ms(), 10000);
+    EXPECT(fsm_state() == STATE_HV_Disable, "stopping it goes back to HV_Disable");
+    EXPECT(ams_cells_balancing() == 0, "no cell is balanced anymore, on either side of the loose link");
+    ring_check("after balancing");
+}
+/* A link lets go for a moment, now and then */
+static void t_ring_glitches(void)
+{
+    const int link = (int)(scriptSeed % RING_LINKS);
+    start_car();
+    hv_on();
+    for (int i = 0; i < 6; i++) {
+        wait_ms(2000 + sim_rand() % 20000);
+        ams_link_broken[link] = true;
+        wait_ms(1 + sim_rand() % 80);
+        ams_link_broken[link] = false;
+    }
+    EXPECT(fsm_state() == STATE_HV_Enable, "short interruptions aren't a fault");
+    ring_check("after them");
+}
+static void t_ring_loose_and_broken(void)
+{
+    const int loose = (int)(scriptSeed % RING_LINKS);
+    const int broken = (loose + 1 + (int)(scriptSeed / RING_LINKS) % AMS_DEVICES) % RING_LINKS;
+    start_car();
+    hv_on();
+    ams_link_lossy[loose] = 5000;
+    wait_ms(10000);
+    EXPECT(fsm_state() == STATE_HV_Enable, "one loose link isn't a fault");
+    ams_link_lossy[loose] = 30000;
+    ams_link_broken[broken] = true;
+    EXPECT(WAIT_FOR(fsm_state() == STATE_Failure_Fatal, 10000), "a loose link and a broken one are fatal");
+}
+/* Every link loses a message now and then, 1 or 2 a second in total. That's noise, not a loose link */
+static void t_ring_noise(void)
+{
+    start_car();
+    hv_on();
+    for (int link = 0; link < RING_LINKS; link++) {
+        ams_link_lossy[link] = 10;
+    }
+    wait_ms(60000);
+    EXPECT(fsm_state() == STATE_HV_Enable, "a bit of noise isn't a fault");
+    EXPECT(chain_get_break() == -1, "nor a loose link");
+    ring_check("with noise");
+}
+
 static const struct {
     const char *name;
     void (*fn)(void);
@@ -993,6 +1220,18 @@ static const struct {
     T(can_dead),
     T(can_back),
     T(random),
+    T(ring_break),
+    T(ring_broken_at_boot),
+    T(ring_two_breaks),
+    T(ring_dead_chip),
+    T(ring_bmu_reset),
+    T(ring_loose),
+    T(ring_lossy),
+    T(ring_loose_at_boot),
+    T(ring_loose_balance),
+    T(ring_glitches),
+    T(ring_loose_and_broken),
+    T(ring_noise),
 };
 #define NUM_TESTS (sizeof(TESTS) / sizeof(TESTS[0]))
 

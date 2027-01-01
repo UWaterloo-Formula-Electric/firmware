@@ -320,7 +320,8 @@ HAL_StatusTypeDef HAL_SPI_Transmit(SPI_HandleTypeDef *h, uint8_t *tx, uint16_t l
     (void)h;
     (void)timeout;
     const int side = spiSide();
-    sim_elapse_us(len * 8u * 2u / 3u);
+    ams_transfer_start(side);
+    sim_elapse_us(len * 8u * 32u / 25u); // 781 kbit/s
     ams_transfer(side, tx, NULL, len);
     return HAL_OK;
 }
@@ -330,7 +331,8 @@ HAL_StatusTypeDef HAL_SPI_TransmitReceive(SPI_HandleTypeDef *h, uint8_t *tx, uin
     (void)h;
     (void)timeout;
     const int side = spiSide();
-    sim_elapse_us(len * 8u * 2u / 3u);
+    ams_transfer_start(side);
+    sim_elapse_us(len * 8u * 32u / 25u); // 781 kbit/s
     ams_transfer(side, tx, rx, len);
     return HAL_OK;
 }

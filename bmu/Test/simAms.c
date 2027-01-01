@@ -15,10 +15,11 @@ int ams_noise_one_in = 0;
 uint32_t ams_bad_command_pec, ams_bad_data_pec, ams_commands, ams_lost_commands, ams_unknown_commands;
 
 #define CELLS_PER_DEV 14
-#define T_IDLE_US     4300    // isoSPI ports go idle after this at the earliest
-#define T_SLEEP_US    1800000 // The chip's watchdog, at the earliest
-#define T_WAKE_US     500     // Slowest wake from sleep
-#define T_READY_US    10
+// Times from the data sheet (p. 8 and 9). Between two limits, every chip gets its own
+#define T_IDLE_US()  (4300 + sim_rand() % 2401)      // Until an isoSPI port goes idle
+#define T_SLEEP_US() (1800000 + sim_rand() % 400001) // The chip's watchdog
+#define T_WAKE_US()  (200 + sim_rand() % 301)        // To wake up from sleep
+#define T_READY_US   10                              // To wake up an idle port
 
 typedef struct {
     uint8_t cfga[6], cfgb[6], pwma[6], pwmb[6];
@@ -37,15 +38,29 @@ typedef struct {
 
 static Chip chips[AMS_DEVICES];
 
-/* How far up the ring each end's wake pulses have reached */
+/* The isoSPI ports of a chip */
 typedef struct {
-    int ready; // Chips from this end whose ports are up
-    uint64_t lastTrafficUs;
-    uint64_t csHighUs;  // When CS last went high
-    bool lastWasAsleep; // The last chip woken came out of sleep, which takes it longer
+    bool up;          // Ready, not idle
+    int fromSide;     // The side it was woken from, 0 for CS1. It takes commands from there only, until it goes idle
+    uint64_t lastUs;  // When it last saw a pulse
+    uint64_t readyUs; // When it starts to pass pulses on
+    uint32_t idleUs, sleepUs;
+} Port;
+static Port ports[AMS_DEVICES];
+
+/* One of the two halves of the ADBMS6822 on the BMU */
+typedef struct {
     bool low, transferred;
+    bool up; // Its isoSPI port is ready, not idle
+    uint64_t lastUs;
+    uint32_t idleUs;
+    int reach; // Chips that hear the transfer going on
 } End;
 static End ends[2];
+
+int ams_link_lossy[AMS_DEVICES + 1];
+bool ams_dead[AMS_DEVICES];
+uint32_t ams_direction_conflicts, ams_both_cs_low, ams_side_transfers[2];
 
 static int16_t code(float volts) { return (int16_t)lrintf((volts - 1.5f) / 150e-6f); }
 
@@ -83,6 +98,47 @@ void ams_init(void)
         chips[d].asleep = true;
     }
     memset(ends, 0, sizeof(ends));
+    for (int d = 0; d < AMS_DEVICES; d++) {
+        ports[d] = (Port) { .idleUs = T_IDLE_US(), .sleepUs = T_SLEEP_US() };
+    }
+    for (int side = 0; side < 2; side++) {
+        ends[side].idleUs = T_IDLE_US();
+    }
+}
+
+/* Leaves the chips like a BMU that reset while it read the ring from both ends, with this link left out */
+void ams_preset_split(int link)
+{
+    for (int d = 0; d < AMS_DEVICES; d++) {
+        Chip *c = &chips[d];
+        c->asleep = false;
+        c->sleepFlag = false;
+        c->lastCommandUs = 0;
+        c->cfga[0] = 0x86;
+        c->cfga[5] = (d == link - 1 || d == link) ? 0x08 : 0;
+    }
+}
+
+/* Chips told not to pass traffic on */
+int ams_comm_bk_set(void)
+{
+    int n = 0;
+    for (int d = 0; d < AMS_DEVICES; d++) {
+        n += (chips[d].cfga[5] & 0x08) != 0;
+    }
+    return n;
+}
+
+/* Chips whose settings aren't what the BMU wants: reference on, CTH 6, the OV and UV limits */
+int ams_wrong_config(void)
+{
+    int n = 0;
+    for (int d = 0; d < AMS_DEVICES; d++) {
+        const Chip *c = &chips[d];
+        const int vuv = c->cfgb[0] | (c->cfgb[1] & 0x0F) << 8, vov = c->cfgb[1] >> 4 | c->cfgb[2] << 4;
+        n += c->asleep || (c->cfga[0] & 0x87) != 0x86 || vuv < 390 || vuv > 400 || vov < 1140 || vov > 1150;
+    }
+    return n;
 }
 
 void ams_reset_chip(int dev, bool thermal)
@@ -126,7 +182,7 @@ static void update(int d)
 {
     Chip *c = &chips[d];
     const uint64_t now = sim_now_us();
-    if (!c->asleep && now - c->lastCommandUs > T_SLEEP_US) {
+    if (!c->asleep && now - c->lastCommandUs > ports[d].sleepUs) {
         const int timeout = c->cfgb[3] & 0x3F; // The discharge timer keeps it awake
         const bool timer = (c->cfgb[3] & 0x80) && timeout != 0;
         if (!timer || now - c->lastCommandUs > (uint64_t)timeout * 60000000u) {
@@ -190,53 +246,75 @@ static bool linkBroken(int side, int position)
     return ams_link_broken[side == 0 ? position : AMS_DEVICES - position];
 }
 
-/* How many chips a signal from this end gets to, by the wiring */
-static int wiredFrom(int side)
+/* Whether a lossy link misses something this time */
+static bool linkLoses(int side, int position)
 {
-    if (!ams_powered) {
+    const int chance = ams_link_lossy[side == 0 ? position : AMS_DEVICES - position];
+    return chance > 0 && (int)(sim_rand() % 100000) < chance;
+}
+
+/* A pair of CS edges from one end. Returns how many chips hear a transfer that starts with it. A chip whose ports are
+ * idle wakes up from it, but only passes the next one on */
+static int pulse(int side)
+{
+    const uint64_t now = sim_now_us();
+    End *e = &ends[side];
+    const bool wasUp = e->up && now - e->lastUs <= e->idleUs;
+    e->up = true;
+    e->lastUs = now;
+    if (!wasUp || !ams_powered) {
         return 0;
     }
-    int n = 0;
-    while (n < AMS_DEVICES && !linkBroken(side, n)) {
-        n++;
-        if (!chips[deviceAt(side, n - 1)].asleep && (chips[deviceAt(side, n - 1)].cfga[5] & 0x08)) {
-            break; // COMM_BK
+    int heard = 0;
+    for (int p = 0; p < AMS_DEVICES; p++) {
+        const int d = deviceAt(side, p);
+        Port *port = &ports[d];
+        Chip *c = &chips[d];
+        if (linkBroken(side, p) || linkLoses(side, p) || ams_dead[d]) {
+            break;
+        }
+        update(d);
+        if (!port->up || now - port->lastUs > port->idleUs) {
+            port->up = true;
+            port->fromSide = side;
+            port->lastUs = now;
+            port->readyUs = now + (c->asleep ? T_WAKE_US() : T_READY_US);
+            if (c->asleep) {
+                c->asleep = false;
+                c->lastCommandUs = now;
+            }
+            break;
+        }
+        port->lastUs = now;
+        if (port->fromSide != side) {
+            // It's an output at the moment. The data sheet doesn't say what happens then, so take it as lost
+            ams_direction_conflicts++;
+            break;
+        }
+        if (now < port->readyUs) {
+            break;
+        }
+        heard++;
+        if (c->cfga[5] & 0x08) {
+            break; // COMM_BK: it hears this, but doesn't pass it on
         }
     }
-    return n;
+    return heard;
 }
 
 void ams_cs(int side, bool low)
 {
     End *e = &ends[side];
-    const uint64_t now = sim_now_us();
     if (low == e->low) {
         return;
     }
     e->low = low;
-    if (now - e->lastTrafficUs > T_IDLE_US) {
-        e->ready = 0;
-    }
     if (low) {
-        // The chip woken by the last pulse passes this one on, if it had the time to come up
+        ams_both_cs_low += ends[1 - side].low;
         e->transferred = false;
-        return;
+    } else if (!e->transferred) {
+        (void)pulse(side); // Nothing was sent, so this was to wake the chips
     }
-    // CS back high: one more chip woken, unless this was a transfer
-    if (!e->transferred && e->ready < wiredFrom(side)) {
-        Chip *c = &chips[deviceAt(side, e->ready)];
-        const uint32_t needed = e->lastWasAsleep ? T_WAKE_US : T_READY_US;
-        if (e->ready == 0 || now - e->csHighUs >= needed) {
-            e->lastWasAsleep = c->asleep;
-            if (c->asleep) {
-                c->asleep = false;
-                c->lastCommandUs = now;
-            }
-            e->ready++;
-        }
-    }
-    e->csHighUs = now;
-    e->lastTrafficUs = now;
 }
 
 static uint16_t pec15(const uint8_t *d, int n)
@@ -411,6 +489,14 @@ static bool hasData(uint16_t cmd)
     return cmd == 0x001 || cmd == 0x024 || cmd == 0x020 || cmd == 0x021 || cmd == 0x717 || cmd == 0x715;
 }
 
+/* CS is low and the first byte follows. ams_transfer comes when they have all been sent */
+void ams_transfer_start(int side)
+{
+    if (side >= 0) {
+        ends[side].reach = pulse(side);
+    }
+}
+
 void ams_transfer(int side, const uint8_t *tx, uint8_t *rx, int len)
 {
     if (rx != NULL) {
@@ -424,21 +510,26 @@ void ams_transfer(int side, const uint8_t *tx, uint8_t *rx, int len)
     const uint16_t cmd = (uint16_t)((tx[0] << 8 | tx[1]) & 0x7FF);
     e->transferred = true;
     ams_commands++;
-    if (now - e->lastTrafficUs > T_IDLE_US + 2000) {
-        e->ready = 0; // The transfer itself took some of this time
-    }
-    e->lastTrafficUs = now;
+    ams_side_transfers[side]++;
+    const int reach = e->reach;
     if (pec15(tx, 2) != (tx[2] << 8 | tx[3])) {
         ams_bad_command_pec++;
         return;
     }
-
-    int reach = wiredFrom(side);
-    if (e->ready < reach) {
-        reach = e->ready;
-    }
     if (reach < AMS_DEVICES && ams_powered) {
         ams_lost_commands++;
+    }
+    // If a link lets go halfway, the chips past it miss the rest, and the BMU misses the rest of their answers
+    int cutAt = len, firstCut = AMS_DEVICES;
+    for (int p = 0; p < reach && firstCut == AMS_DEVICES; p++) {
+        if (linkBroken(side, p) || linkLoses(side, p)) {
+            cutAt = (int)(sim_rand() % (uint32_t)len);
+            firstCut = p;
+        }
+    }
+    e->lastUs = now;
+    for (int p = 0; p < reach; p++) {
+        ports[deviceAt(side, p)].lastUs = now;
     }
     for (int p = 0; p < reach; p++) {
         const int d = deviceAt(side, p);
@@ -446,6 +537,9 @@ void ams_transfer(int side, const uint8_t *tx, uint8_t *rx, int len)
         update(d);
         if (c->asleep) {
             continue;
+        }
+        if (p >= firstCut && (cutAt < 4 || rx == NULL || hasData(cmd))) {
+            continue; // Missed the command, or some of its data
         }
         c->lastCommandUs = now;
         uint8_t out[6];
@@ -458,6 +552,11 @@ void ams_transfer(int side, const uint8_t *tx, uint8_t *rx, int len)
             const uint16_t pec = pec10(out, 6, c->cc);
             r[6] = (uint8_t)(c->cc << 2 | pec >> 8);
             r[7] = (uint8_t)pec;
+            for (int i = 0; i < 8; i++) {
+                if (p >= firstCut && 4 + 8 * p + i >= cutAt) {
+                    r[i] = 0xFF;
+                }
+            }
             if (ams_noise_one_in > 0 && sim_rand() % (uint32_t)ams_noise_one_in == 0) {
                 r[sim_rand() % 8] ^= (uint8_t)(1u << (sim_rand() % 8));
             }

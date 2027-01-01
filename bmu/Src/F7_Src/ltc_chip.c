@@ -213,12 +213,17 @@ static bool isBalanceHeldOff(int board, int chip)
 #if LTC_CHIP == ADBMS_CHIP_6830B
 void batt_roll_call(void)
 {
-    const bool endsChanged = chain_roll_call();
-    if (endsChanged) {
-        // The chips past the break have missed every write since it broke, so send them their settings again
+    if (!chain_roll_call()) {
+        return;
+    }
+    // The chips past the bad link may have missed writes, so send them their settings again. Twice, with a pause: until
+    // the chips beside it have stopped passing traffic on, a loose link can let a write through from the other end, and
+    // the chips past it then ignore their own end until their ports go idle
+    for (int write = 0; write < 2; write++) {
         if (batt_write_config() != HAL_OK || batt_write_config_pwm() != HAL_OK) {
-            ERROR_PRINT("Failed to write the AMS config after a link broke\n");
+            ERROR_PRINT("Failed to write the AMS config after a link lost messages\n");
         }
+        chain_wait_idle();
     }
 }
 #endif
