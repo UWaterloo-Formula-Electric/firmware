@@ -17,6 +17,7 @@
 #include "debug.h"
 #include "boardTypes.h"
 #include "batteries.h"
+#include "fanControl.h"
 
 #include "controlStateMachine.h"
 
@@ -38,6 +39,38 @@ void CAN_Msg_VCU_buttonEvents_Callback()
 		DEBUG_PRINT_ISR("HV Toggle button event\n");
         fsmSendEventISR(&fsmHandle, EV_HV_Toggle);
     }
+    if (Cooling) {
+        fanToggleForcedOnISR();
+    }
+}
+
+// PDU_Channel_Diag isn't addressed to the BMU, so the generated filters drop it. Accept only this exact ID, as the other
+// messages sent to the same address are PDU logging that the BMU doesn't need
+#define PDU_CHANNEL_DIAG_ID 0x8620C03U
+#define PDU_CHANNEL_DIAG_FILTER_BANK 4 // The generated filters use banks 0 to 3
+
+HAL_StatusTypeDef canAcceptPduChannelDiag(void)
+{
+    const uint32_t id = (PDU_CHANNEL_DIAG_ID << 3) | CAN_ID_EXT; // The filter registers hold the ID from bit 3
+    const uint32_t mask = (0x1FFFFFFFU << 3) | CAN_ID_EXT;       // Every ID bit has to match
+    CAN_FilterTypeDef filter = {
+        .FilterIdHigh = id >> 16,
+        .FilterIdLow = id & 0xFFFF,
+        .FilterMaskIdHigh = mask >> 16,
+        .FilterMaskIdLow = mask & 0xFFFF,
+        .FilterFIFOAssignment = CAN_FILTER_FIFO0,
+        .FilterBank = PDU_CHANNEL_DIAG_FILTER_BANK,
+        .FilterMode = CAN_FILTERMODE_IDMASK,
+        .FilterScale = CAN_FILTERSCALE_32BIT,
+        .FilterActivation = CAN_FILTER_ENABLE,
+        .SlaveStartFilterBank = 0, // Same as the generated filters
+    };
+    return HAL_CAN_ConfigFilter(&CAN_HANDLE, &filter);
+}
+
+void CAN_Msg_PDU_Channel_Diag_Callback()
+{
+    fanPduChannelsReceivedISR((uint32_t)PDU_Channel_On_Mask);
 }
 
 void DTC_Fatal_Callback(BoardIDs board)

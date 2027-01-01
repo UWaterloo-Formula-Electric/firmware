@@ -23,6 +23,7 @@
 #include "testData.h"
 #include "filters.h"
 #include "sense.h"
+#include "mathUtils.h"
 #include "chargerControl.h"
 #include "userCan.h"
 #include "canHeartbeat.h"
@@ -34,6 +35,7 @@
 #include "imdDriver.h"
 #include "bmu_dtc.h"
 #include "canReceive.h"
+#include "linDriver.h"
 
 
 extern bool HITL_Precharge_Mode;
@@ -59,8 +61,8 @@ static const CLI_Command_Definition_t debugUartOverCanCommandDefinition =
 BaseType_t getBrakePressure(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    COMMAND_OUTPUT("Brake %f %%, (adcVal: %lu)\n",
-                   ((float)brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]) / BRAKE_ADC_DIVIDER,
+    COMMAND_OUTPUT("Brake %f psi, (adcVal: %lu)\n",
+                   getBrakePressurePsi(),
                    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]);
 
     return pdFALSE;
@@ -158,15 +160,16 @@ BaseType_t setBrakePressure(char *writeBuffer, size_t writeBufferLength,
     const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
 
     sscanf(param, "%f", &brakePressure);
-    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE] = brakePressure * BRAKE_ADC_DIVIDER;
-    COMMAND_OUTPUT("Setting brake to %f %%, (adcVal: %lu)\n", brakePressure, brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]);
+    brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE] =
+        map_range_float(brakePressure, BRAKE_PSI_MIN, BRAKE_PSI_MAX, BRAKE_ADC_MIN, BRAKE_ADC_MAX);
+    COMMAND_OUTPUT("Setting brake to %f psi, (adcVal: %lu)\n", brakePressure, brakeAndHallAdcVals[BRAKE_HALL_ADC_CHANNEL_BRAKE]);
 
     return pdFALSE;
 }
 static const CLI_Command_Definition_t brakePressureCommandDefinition =
 {
     "brake",
-    "brake <val>:\r\n Set brake pressure to val \r\n",
+    "brake <val>:\r\n Set brake pressure to val (psi)\r\n",
     setBrakePressure,
     1 /* Number of parameters */
 };
@@ -624,30 +627,30 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
     BaseType_t more = pdTRUE;
 
     switch (line) {
-        case 0: {
+        case 0: { // State machine state, and whether we're in charge mode
             uint32_t state = fsmGetState(&fsmHandle);
             COMMAND_OUTPUT("State: %s | charge mode %s\r\n",
                            state < STATE_ANY ? BMU_states_string[state] : "unknown", ON_OFF(gChargeMode));
             break;
         }
-        case 1:
-            COMMAND_OUTPUT("IL: BOTS %s, EBOX %s, BSPD %s, HVD %s, AMS %s\r\n",
-                           CAR_IL_OK_DOWN(getBOTS_Status()), OK_DOWN(getEbox_Il_Status()),
+        case 1: // First half of the shutdown loop, in loop order
+            COMMAND_OUTPUT("IL: BOTS %s, ACC %s, BSPD %s, HVD %s, AMS %s\r\n",
+                           CAR_IL_OK_DOWN(getBOTS_Status()), OK_DOWN(getACC_Status()),
                            CAR_IL_OK_DOWN(getBSPD_Status()), OK_DOWN(getHVD_Status()), OK_DOWN(getAMS_Status()));
             break;
-        case 2:
+        case 2: // Second half of the shutdown loop, up to the contactor coil power
             COMMAND_OUTPUT("IL: IMD %s, CBRB %s, TSMS %s, HW check %s\r\n",
                            OK_DOWN(getIMD_Status()), OK_DOWN(getCBRB_Status()), OK_DOWN(getTSMS_Status()),
                            OK_DOWN(getHwCheck_Status()));
             break;
-        case 3: {
+        case 3: { // Same loop, but the raw pins
             // The raw pins, which charge cart mode doesn't skip. 1 = loop powered at that point
             char pinsText[80];
             formatIlRawPins(getIlRawPins(), pinsText, sizeof(pinsText));
             COMMAND_OUTPUT("IL pins: %s\r\n", pinsText);
             break;
         }
-        case 4:
+        case 4: // What we're telling the contactors, AMS relay and DCDC to do, not what they actually did
 #if IS_BOARD_F7
             COMMAND_OUTPUT("Commanded: POS %s, NEG %s, PRE %s, AMS relay %s, DCDC %s\r\n",
                            PIN_SET(CONT_POS_GPIO_Port, CONT_POS_Pin) ? "closed" : "open",
@@ -659,7 +662,7 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
             COMMAND_OUTPUT("Contactors: F7 only\r\n");
 #endif
             break;
-        case 5: {
+        case 5: { // Pack voltage is the sum of the cells, the rest comes from the IVT shunt
             float IBus = 0, VBus = 0, VBatt = 0, packVoltage = 0;
             getIBus(&IBus);
             getVBus(&VBus);
@@ -669,18 +672,40 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
                            packVoltage, VBatt, VBus, IBus);
             break;
         }
-        case 6:
+        case 6: // Lowest and highest cell voltage and temperature
             COMMAND_OUTPUT("Cells %.3f to %.3f V | Temps %.1f to %.1f C\r\n",
                            VoltageCellMin, VoltageCellMax, TempCellMin, TempCellMax);
             break;
-        case 7: {
+        case 7: { // Why the battery task failed, and its error counters
             uint32_t errors = 0, redErrors = 0;
             getBatteryErrorCounts(&errors, &redErrors);
             COMMAND_OUTPUT("Battery task: fail bits 0x%lX | errors %lu | red errors %lu\r\n",
                            (unsigned long)BatteryTaskFailure, (unsigned long)errors, (unsigned long)redErrors);
             break;
         }
-        default:
+        case 8: // The two BSPD inputs: brake pressure and its own current sensor
+            COMMAND_OUTPUT("Brake %.0f psi | BSPD sees %.2f A (0 to 12 A only, compare with IBUS)\r\n",
+                           getBrakePressurePsi(), getBspdCurrentAmps());
+            break;
+        case 9: // The BMU's own 12V now, and the lowest since boot
+            COMMAND_OUTPUT("BMU 12V supply %.1f V (lowest %.1f V)\r\n", getLvSupplyVolts(), getLvSupplyMinVolts());
+            break;
+        case 10: { // Measured coil currents, about 1.1 A each when closed (LEV200)
+            float posAmps = 0, negAmps = 0;
+            getContactorCurrent(&posAmps, &negAmps);
+            COMMAND_OUTPUT("Contactor coils: POS %.2f A, NEG %.2f A\r\n", posAmps, negAmps);
+            break;
+        }
+// Keep the AMS chain last. Without it, its number falls through to the default line, which ends the output
+#if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
+        case 11: { // Which end the AMS chain is read from, and where it's broken
+            char chainText[112];
+            chain_format_status(chainText, sizeof(chainText));
+            COMMAND_OUTPUT("AMS chain: %s\r\n", chainText);
+            break;
+        }
+#endif
+        default: // Last line: which boards' heartbeats we're checking
             COMMAND_OUTPUT("Heartbeat checks %s | PDU %s, VCU %s, DCU %s\r\n",
                            ON_OFF(heartbeatEnabled), ON_OFF(PDU_heartbeatEnabled),
                            ON_OFF(VCU_F7_heartbeatEnabled), ON_OFF(DCU_heartbeatEnabled));
@@ -2458,6 +2483,92 @@ static const CLI_Command_Definition_t calcDataPecCommandDefinition =
     6 /* Number of parameters */
 };
 
+#if IS_BOARD_F7
+BaseType_t linPublishCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    unsigned int id;
+    unsigned int val;
+    uint8_t data[LIN_MAX_DATA_SIZE];
+    uint8_t dataLength = 0;
+
+    const char *param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+    if (param == NULL || sscanf(param, "%x", &id) != 1 || id > LIN_MAX_FRAME_ID) {
+        COMMAND_OUTPUT("Error: ID must be hex, 0 to %X\n", LIN_MAX_FRAME_ID);
+        return pdFALSE;
+    }
+
+    // The rest of the parameters are the data, one hex byte each
+    while ((param = FreeRTOS_CLIGetParameter(commandString, dataLength + 2, &paramLen)) != NULL) {
+        if (dataLength >= LIN_MAX_DATA_SIZE || sscanf(param, "%x", &val) != 1 || val > 0xFF) {
+            COMMAND_OUTPUT("Error: Data must be 1 to %u hex bytes\n", LIN_MAX_DATA_SIZE);
+            return pdFALSE;
+        }
+        data[dataLength++] = (uint8_t)val;
+    }
+    if (dataLength == 0) {
+        COMMAND_OUTPUT("Error: Data must be 1 to %u hex bytes\n", LIN_MAX_DATA_SIZE);
+        return pdFALSE;
+    }
+
+    HAL_StatusTypeDef status = linPublish((uint8_t)id, data, dataLength);
+    if (status == HAL_OK) {
+        COMMAND_OUTPUT("Sent %u bytes to LIN ID %02X\n", dataLength, id);
+    } else {
+        COMMAND_OUTPUT("LIN publish failed (HAL status %d)\n", status);
+    }
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t linPublishCommandDefinition =
+{
+    "linPublish",
+    "linPublish <id> <b0> ... <b7>:\r\n Send 1 to 8 bytes on the LIN bus, all in hex\r\n",
+    linPublishCommand,
+    -1 /* Number of parameters, -1 = varies */
+};
+
+BaseType_t linRequestCommand(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    unsigned int id;
+    unsigned int dataLength;
+    uint8_t data[LIN_MAX_DATA_SIZE] = {0};
+
+    const char *idParam = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+    const char *lengthParam = FreeRTOS_CLIGetParameter(commandString, 2, &paramLen);
+    if (idParam == NULL || sscanf(idParam, "%x", &id) != 1 || id > LIN_MAX_FRAME_ID) {
+        COMMAND_OUTPUT("Error: ID must be hex, 0 to %X\n", LIN_MAX_FRAME_ID);
+        return pdFALSE;
+    }
+    if (lengthParam == NULL || sscanf(lengthParam, "%u", &dataLength) != 1 ||
+        dataLength == 0 || dataLength > LIN_MAX_DATA_SIZE) {
+        COMMAND_OUTPUT("Error: Length must be 1 to %u\n", LIN_MAX_DATA_SIZE);
+        return pdFALSE;
+    }
+
+    HAL_StatusTypeDef status = linRequest((uint8_t)id, data, (uint8_t)dataLength);
+    if (status != HAL_OK) {
+        COMMAND_OUTPUT("LIN request failed (HAL status %d)\n", status);
+        return pdFALSE;
+    }
+
+    char dataStr[3 * LIN_MAX_DATA_SIZE + 1] = "";    // "XX " per byte
+    for (unsigned int i = 0; i < dataLength; i++) {
+        snprintf(&dataStr[3 * i], sizeof(dataStr) - 3 * i, "%02X ", data[i]);
+    }
+    COMMAND_OUTPUT("LIN ID %02X: %s\n", id, dataStr);
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t linRequestCommandDefinition =
+{
+    "linRequest",
+    "linRequest <id> <length>:\r\n Ask a LIN device for 1 to 8 bytes, ID in hex\r\n",
+    linRequestCommand,
+    2 /* Number of parameters */
+};
+#endif
 
 HAL_StatusTypeDef stateMachineMockInit()
 {
@@ -2675,6 +2786,14 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&calcDataPecCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
+#if IS_BOARD_F7
+    if (FreeRTOS_CLIRegisterCommand(&linPublishCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&linRequestCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+#endif
 
     return HAL_OK;
 }

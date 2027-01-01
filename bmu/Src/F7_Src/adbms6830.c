@@ -416,27 +416,11 @@ void batt_init_chip_configs_pwm() {
 
 HAL_StatusTypeDef format_and_send_config(uint8_t configA[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE], uint8_t configB[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE])
 {
-	const size_t BUFF_SIZE = (COMMAND_SIZE + PEC_SIZE) + ((BATT_CONFIG_SIZE + PEC_SIZE) * NUM_LTC_CHIPS_PER_BOARD * NUM_BOARDS);
-	uint8_t txBuffer[BUFF_SIZE];
-
-	// Send Config A
-	if (batt_format_write_config_command(WRCFGA_BYTE0, WRCFGA_BYTE1, txBuffer, configA, BATT_CONFIG_SIZE) != HAL_OK) {
-		ERROR_PRINT("Failed to send write configA command\n");
-		return HAL_ERROR;
-	}
-	if (batt_spi_tx(txBuffer, BUFF_SIZE) != HAL_OK)
-	{
+	if (chain_write(WRCFGA_BYTE0, WRCFGA_BYTE1, configA) != HAL_OK) {
 		ERROR_PRINT("Failed to transmit configA to AMS boards\n");
 		return HAL_ERROR;
 	}
-
-	// Send Config B
-	if (batt_format_write_config_command(WRCFGB_BYTE0, WRCFGB_BYTE1, txBuffer, configB, BATT_CONFIG_SIZE) != HAL_OK) {
-		ERROR_PRINT("Failed to send write configB command\n");
-		return HAL_ERROR;
-	}
-	if (batt_spi_tx(txBuffer, BUFF_SIZE) != HAL_OK)
-	{
+	if (chain_write(WRCFGB_BYTE0, WRCFGB_BYTE1, configB) != HAL_OK) {
 		ERROR_PRINT("Failed to transmit configB to AMS boards\n");
 		return HAL_ERROR;
 	}
@@ -444,25 +428,11 @@ HAL_StatusTypeDef format_and_send_config(uint8_t configA[NUM_BOARDS][NUM_LTC_CHI
 }
 
 HAL_StatusTypeDef format_and_send_config_pwm(uint8_t configA[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE], uint8_t configB[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE]) {
-	const size_t BUFF_SIZE = (COMMAND_SIZE + PEC_SIZE) + ((BATT_CONFIG_SIZE + PEC_SIZE) * NUM_LTC_CHIPS_PER_BOARD * NUM_BOARDS);
-	uint8_t txBuffer[BUFF_SIZE];
-
-	// Send Config A
-	if (batt_format_write_config_command(WRPWMA_BYTE0, WRPWMA_BYTE1, txBuffer, configA, BATT_CONFIG_SIZE) != HAL_OK) {
-		ERROR_PRINT("Failed to send write configA command\n");
-		return HAL_ERROR;
-	}
-	if (batt_spi_tx(txBuffer, BUFF_SIZE) != HAL_OK) {
+	if (chain_write(WRPWMA_BYTE0, WRPWMA_BYTE1, configA) != HAL_OK) {
 		ERROR_PRINT("Failed to transmit configA to AMS boards\n");
 		return HAL_ERROR;
 	}
-
-	// Send Config B
-	if (batt_format_write_config_command(WRPWMB_BYTE0, WRPWMB_BYTE1, txBuffer, configB, BATT_CONFIG_SIZE) != HAL_OK) {
-		ERROR_PRINT("Failed to send write configB command\n");
-		return HAL_ERROR;
-	}
-	if (batt_spi_tx(txBuffer, BUFF_SIZE) != HAL_OK) {
+	if (chain_write(WRPWMB_BYTE0, WRPWMB_BYTE1, configB) != HAL_OK) {
 		ERROR_PRINT("Failed to transmit configB to AMS boards\n");
 		return HAL_ERROR;
 	}
@@ -470,14 +440,15 @@ HAL_StatusTypeDef format_and_send_config_pwm(uint8_t configA[NUM_BOARDS][NUM_LTC
 }
 
 HAL_StatusTypeDef batt_write_config(void) {
+	for (int device = 0; device < NUM_DEVICES; device++) {
+		m_batt_configA[device / NUM_LTC_CHIPS_PER_BOARD][device % NUM_LTC_CHIPS_PER_BOARD][5] =
+			COMM_BK(chain_is_beside_split(device)) | MUTE_ST(0);
+	}
 	return format_and_send_config(m_batt_configA, m_batt_configB);
 }
 HAL_StatusTypeDef batt_write_config_pwm(void) {
 	return format_and_send_config_pwm(m_batt_configA_pwm, m_batt_configB_pwm);
 }
-
-static uint32_t PEC_count = 0;
-static uint32_t last_PEC_tick = 0;
 
 // Each chip's read failures print at most once per PEC_FAIL_PRINT_PERIOD_MS, with a count. A broken chain fails
 // every read, and a full print queue drops prints and stalls the battery task
@@ -486,8 +457,8 @@ static uint32_t chipFailsSincePrint[NUM_DEVICES] = {0};
 static TickType_t chipLastFailPrintTick[NUM_DEVICES] = {0};
 static bool chipFailPrinted[NUM_DEVICES] = {0};
 
-static void reportChipReadFail(int device, const uint8_t *chipData, unsigned int size,
-                               uint8_t first_byte, uint8_t second_byte)
+// noReply is set if nothing came back from the chip, usually a break in the chain before it
+static void reportChipReadFail(int device, bool noReply, uint8_t first_byte, uint8_t second_byte)
 {
 	chipFailsSincePrint[device]++;
 	if (!PRINT_ALL_PEC_ERRORS) {
@@ -499,15 +470,6 @@ static void reportChipReadFail(int device, const uint8_t *chipData, unsigned int
 		return;
 	}
 
-	// All 0xFF means nothing came back from this chip, usually a break in the chain before it
-	bool noReply = true;
-	for (unsigned int b = 0; b < size; b++) {
-		if (chipData[b] != 0xFF) {
-			noReply = false;
-			break;
-		}
-	}
-
 	DEBUG_PRINT("AMS fail: board %d chip %d (dev %d) %s, cmd 0x%02X%02X, x%lu since last print\r\n",
 	            device / NUM_LTC_CHIPS_PER_BOARD, device % NUM_LTC_CHIPS_PER_BOARD, device,
 	            noReply ? "no reply" : "bad PEC", first_byte, second_byte,
@@ -517,74 +479,30 @@ static void reportChipReadFail(int device, const uint8_t *chipData, unsigned int
 	chipFailPrinted[device] = true;
 }
 
-// attempt is 0 for the first try, 1..AMS_READ_RETRIES for retries (only used in the error prints)
-static HAL_StatusTypeDef batt_read_data_once(uint8_t first_byte, uint8_t second_byte, uint8_t* data_buffer, unsigned int response_size, int attempt){
-	const size_t BUFF_SIZE = COMMAND_SIZE + PEC_SIZE + ((response_size + PEC_SIZE) * NUM_LTC_CHIPS_PER_BOARD * NUM_BOARDS);
-	const size_t DATA_START_IDX = COMMAND_SIZE + PEC_SIZE;
-	uint8_t rxBuffer[BUFF_SIZE];
-	uint8_t txBuffer[BUFF_SIZE];
-	memset(rxBuffer, 0xFF, BUFF_SIZE);
-	memset(txBuffer, 0xFF, BUFF_SIZE);
-
-	// A retry wakes the whole chain from sleep, in case a chip reset or slept since the last read
-	if(batt_spi_wakeup(attempt > 0) != HAL_OK){
-		ERROR_PRINT("Failed to wake up boards\n");
-		return HAL_ERROR;
-	}
-
-	if (batt_format_command(first_byte, second_byte, txBuffer) != HAL_OK) {
-		ERROR_PRINT("Failed to send write config command\n");
-		return HAL_ERROR;
-	}
-
-	if (spi_tx_rx(txBuffer, rxBuffer, BUFF_SIZE) != HAL_OK) {
-		if (attempt == 0) {
-			ERROR_PRINT("Failed to send read data command\n");
-		} else {
-			ERROR_PRINT("Failed to send read data command, retry %d of %d\n", attempt, AMS_READ_RETRIES);
-		}
-		return HAL_ERROR;
-	}
-
-	// Check every device instead of stopping at the first bad one, so every chip that fails gets named
-	bool pecFailed = false;
-	for (int i = 0; i < NUM_DEVICES; ++i)
-	{
-		const uint16_t startOfData = DATA_START_IDX + (i * (response_size + PEC_SIZE));
-		if (checkPECData(&(rxBuffer[startOfData]), response_size) != HAL_OK) {
-			pecFailed = true;
-			reportChipReadFail(i, &(rxBuffer[startOfData]), response_size + PEC_SIZE, first_byte, second_byte);
-		}
-	}
-
-	if (pecFailed) {
-		PEC_count++;
-		return HAL_ERROR;
-	}
-
-
-        if(xTaskGetTickCount() - last_PEC_tick > 10000)
-        {
-			PEC_count = 0;
-			last_PEC_tick = xTaskGetTickCount();
-        }
-
-        for(int i = 0; i < NUM_BOARDS * NUM_LTC_CHIPS_PER_BOARD; i++) {
-			memcpy(&(data_buffer[i*response_size]), &(rxBuffer[DATA_START_IDX + (i * (response_size + PEC_SIZE))]), response_size);
-		}
-
-	return HAL_OK;
-}
-
 // Reads are non-destructive, so a read that fails its PEC (or SPI transfer) is simply retried. This rides
-// through an occasional corrupted frame from noise, while a chip that stays silent still fails every attempt
+// through an occasional corrupted frame from noise, while a chip that stays silent still fails every attempt.
+// A device keeps the data from the first attempt it answered
 static HAL_StatusTypeDef batt_read_data(uint8_t first_byte, uint8_t second_byte, uint8_t* data_buffer, unsigned int response_size){
+	ChainRead_t read = {
+		.cmdByte0 = first_byte, .cmdByte1 = second_byte, .size = response_size, .data = data_buffer,
+	};
 	for (int attempt = 0; attempt <= AMS_READ_RETRIES; attempt++) {
-		if (batt_read_data_once(first_byte, second_byte, data_buffer, response_size, attempt) == HAL_OK) {
+		// A retry wakes the whole chain from sleep, in case a chip reset or slept since the last read
+		if (chain_read(&read, attempt > 0) != HAL_OK) {
+			ERROR_PRINT("Failed to send read data command, retry %d of %d\n", attempt, AMS_READ_RETRIES);
+			continue;
+		}
+		if (chain_all_ok(&read)) {
 			if (attempt > 0 && PRINT_ALL_PEC_ERRORS) {
 				DEBUG_PRINT("AMS read cmd 0x%02X%02X ok on retry %d of %d\r\n", first_byte, second_byte, attempt, AMS_READ_RETRIES);
 			}
 			return HAL_OK;
+		}
+		// Every device that failed gets named, not just the first
+		for (int device = 0; device < NUM_DEVICES; device++) {
+			if (!read.deviceOk[device]) {
+				reportChipReadFail(device, !read.replied[device], first_byte, second_byte);
+			}
 		}
 	}
 	if (PRINT_ALL_PEC_ERRORS) {
@@ -601,31 +519,12 @@ static HAL_StatusTypeDef batt_read_data_partial(uint8_t first_byte, uint8_t seco
                                                 unsigned int response_size, bool deviceOk[NUM_DEVICES],
                                                 bool fullWake)
 {
-	const size_t BUFF_SIZE = COMMAND_SIZE + PEC_SIZE + ((response_size + PEC_SIZE) * NUM_DEVICES);
-	const size_t DATA_START_IDX = COMMAND_SIZE + PEC_SIZE;
-	uint8_t rxBuffer[BUFF_SIZE];
-	uint8_t txBuffer[BUFF_SIZE];
-	memset(rxBuffer, 0xFF, BUFF_SIZE);
-	memset(txBuffer, 0xFF, BUFF_SIZE);
-
-	if (batt_spi_wakeup(fullWake) != HAL_OK) {
-		return HAL_ERROR;
-	}
-	if (batt_format_command(first_byte, second_byte, txBuffer) != HAL_OK) {
-		return HAL_ERROR;
-	}
-	if (spi_tx_rx(txBuffer, rxBuffer, BUFF_SIZE) != HAL_OK) {
-		return HAL_ERROR;
-	}
-
-	for (int i = 0; i < NUM_DEVICES; i++) {
-		const size_t startOfData = DATA_START_IDX + (i * (response_size + PEC_SIZE));
-		deviceOk[i] = (checkPECData(&(rxBuffer[startOfData]), response_size) == HAL_OK);
-		if (deviceOk[i]) {
-			memcpy(&(data_buffer[i * response_size]), &(rxBuffer[startOfData]), response_size);
-		}
-	}
-	return HAL_OK;
+	ChainRead_t read = {
+		.cmdByte0 = first_byte, .cmdByte1 = second_byte, .size = response_size, .data = data_buffer,
+	};
+	const HAL_StatusTypeDef status = chain_read(&read, fullWake);
+	memcpy(deviceOk, read.deviceOk, sizeof(read.deviceOk));
+	return status;
 }
 
 /* Read ADSV snapshot groups RDSVA..RDSVF (6 bytes each: three 16-bit values, LSB first per pair). */
@@ -819,8 +718,6 @@ HAL_StatusTypeDef batt_read_rdstatd(uint8_t statd[NUM_BOARDS][NUM_LTC_CHIPS_PER_
 static HAL_StatusTypeDef send_command_with_data(uint8_t first_byte, uint8_t second_byte,
                                                 const uint8_t data[BATT_CONFIG_SIZE])
 {
-	const size_t BUFF_SIZE = (COMMAND_SIZE + PEC_SIZE) + ((BATT_CONFIG_SIZE + PEC_SIZE) * NUM_DEVICES);
-	uint8_t txBuffer[BUFF_SIZE];
 	uint8_t allData[NUM_BOARDS][NUM_LTC_CHIPS_PER_BOARD][BATT_CONFIG_SIZE];
 
 	for (int board = 0; board < NUM_BOARDS; board++) {
@@ -828,10 +725,7 @@ static HAL_StatusTypeDef send_command_with_data(uint8_t first_byte, uint8_t seco
 			memcpy(allData[board][chip], data, BATT_CONFIG_SIZE);
 		}
 	}
-	if (batt_format_write_config_command(first_byte, second_byte, txBuffer, allData, BATT_CONFIG_SIZE) != HAL_OK) {
-		return HAL_ERROR;
-	}
-	return batt_spi_tx(txBuffer, BUFF_SIZE);
+	return chain_write(first_byte, second_byte, allData);
 }
 
 HAL_StatusTypeDef batt_clear_cs_flags(void) {

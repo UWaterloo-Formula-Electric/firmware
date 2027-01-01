@@ -9,7 +9,7 @@
 
 typedef enum faultMonitorBits_e {
     BOTS_FAILED_BIT = 0,
-    EBOX_FAILED_BIT,
+    ACC_FAILED_BIT,
     BSPD_FAILED_BIT,  
     HVD_FAILED_BIT,
     AMS_FAILED_BIT,
@@ -23,7 +23,7 @@ typedef enum faultMonitorBits_e {
 // CAN Logging
 #define NO_FAULTS        (0ul) 
 #define BOTS_FAILED      (1ul << BOTS_FAILED_BIT)
-#define EBOX_FAILED      (1ul << EBOX_FAILED_BIT)
+#define ACC_FAILED       (1ul << ACC_FAILED_BIT)
 #define BSPD_FAILED      (1ul << BSPD_FAILED_BIT)
 #define HVD_FAILED       (1ul << HVD_FAILED_BIT)
 #define AMS_FAILED       (1ul << AMS_FAILED_BIT)
@@ -34,7 +34,7 @@ typedef enum faultMonitorBits_e {
 #define FSM_STATE_FAILED (1ul << FSM_STATE_BIT)
 
 bool getBOTS_Status();
-bool getEbox_Il_Status();
+bool getACC_Status();
 bool getBSPD_Status();
 bool getHVD_Status();
 bool getAMS_Status();
@@ -46,7 +46,7 @@ bool getHwCheck_Status();
 /* Raw sense pin of every IL point: bit n is the point with faultMonitorBits_e bit n (BOTS ... HW check), 1 when the
  * loop is powered there. Unlike the get*_Status functions, CHARGE_CART_MODE doesn't force any of them to read OK */
 uint16_t getIlRawPins(void);
-/* Writes pins as "BOTS 1 EBOX 1 ... HW 1" */
+/* Writes pins as "BOTS 1 ACC 1 ... HW 1" */
 void formatIlRawPins(uint16_t pins, char *buf, size_t len);
 
 #endif /* end of include guard: FAULTMONITOR_H */

@@ -16,6 +16,7 @@
 #include "debug.h"
 #include "userCan.h"
 #include "canHeartbeat.h"
+#include "canReceive.h"
 #include "controlStateMachine_mock.h"
 #include "controlStateMachine.h"
 #include "batteries.h"
@@ -23,6 +24,7 @@
 
 #if IS_BOARD_F7
 #include "imdDriver.h"
+#include "linDriver.h"
 #endif
 
 void vApplicationStackOverflowHook( TaskHandle_t xTask,
@@ -30,16 +32,6 @@ void vApplicationStackOverflowHook( TaskHandle_t xTask,
 {
     HAL_GPIO_WritePin(ERROR_LED_PORT, ERROR_LED_PIN, GPIO_PIN_SET);
     printf("Stack overflow for task %s\n", pcTaskName);
-}
-
-static HAL_StatusTypeDef init_HW_check_timer(void)
-{
-	if (HAL_TIM_PWM_Start(&HW_CHECK_HANDLE, TIM_CHANNEL_1) != HAL_OK)
-	{
-		ERROR_PRINT("Failed to start HW_CHECK timer\n");
-		return HAL_ERROR;
-	}
-	return HAL_OK;
 }
 
 void initTSSI()
@@ -67,6 +59,9 @@ void userInit()
         Error_Handler();
     }
 
+    if (canAcceptPduChannelDiag() != HAL_OK) {
+        Error_Handler();
+    }
     if (initBusVoltagesAndCurrentQueues() != HAL_OK) {
         Error_Handler();
     }
@@ -83,13 +78,15 @@ void userInit()
         Error_Handler();
     }
     
-	if (init_HW_check_timer() != HAL_OK) {
-		Error_Handler();
-	}
-
     if (initSOC() != HAL_OK) {
         Error_Handler();
     }
+
+#if IS_BOARD_F7
+    if (linInit() != HAL_OK) {
+        Error_Handler();
+    }
+#endif
 
     initTSSI();
 

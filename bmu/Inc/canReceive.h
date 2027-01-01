@@ -23,6 +23,9 @@ typedef struct {
     uint32_t frames;   ///< Frames received since boot, 0 means never
 } IvtResultRecord_t;
 
+/// Let PDU_Channel_Diag through the CAN filters. Call after canInit and before canStart
+HAL_StatusTypeDef canAcceptPduChannelDiag(void);
+
 /// Copy of the last frame of one IVT result
 void ivtGetResult(IvtResult_t which, IvtResultRecord_t *out);
 

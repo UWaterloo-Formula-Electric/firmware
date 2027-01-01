@@ -49,6 +49,8 @@ HAL_StatusTypeDef uartStartReceiving(UART_HandleTypeDef *huart) {
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
+    if (huart != &DEBUG_UART_HANDLE) { return; } // another UART (e.g. LIN) finished receiving, not the CLI
+
     BaseType_t xHigherPriorityTaskWoken;
 
     xHigherPriorityTaskWoken = pdFALSE;

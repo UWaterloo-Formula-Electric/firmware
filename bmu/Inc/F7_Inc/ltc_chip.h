@@ -215,6 +215,10 @@ typedef enum {
 /* Finds chips that power cycled or slept (SLEEP flag) and restores their registers and flags, filling resets[dev].
  * Run before a pass's conversions. Never a fault */
 HAL_StatusTypeDef batt_recover_reset_chips(chip_reset_t resets[NUM_DEVICES]);
+
+/* Checks which chips answer and picks the end(s) of the isoSPI ring to use (ams_chain.c), writing every chip its settings
+ * again if that changed. Run at the start of a pass, before its conversions */
+void batt_roll_call(void);
 /* C-ADC minus S-ADC of a cell in volts, from the redundant readings since the last reset of the log: the latest, and the
  * lowest and highest seen. False if the cell has no logged reading yet */
 bool batt_get_cs_diff(int cell, float *latest, float *lowest, float *highest);

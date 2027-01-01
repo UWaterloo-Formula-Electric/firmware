@@ -5,6 +5,7 @@
 #include "FreeRTOS.h"
 #include "bmu_can.h"
 #include "bsp.h"
+#include "coilMonitor.h"
 #include "debug.h"
 #include "task.h"
 #include "watchdog.h"
@@ -12,13 +13,24 @@
 #define ADC_RESOLUTION_BITS 12
 #define ADC_FS_RANGE 3.3f
 #define ADC_LSB ADC_FS_RANGE / (float)((1<<ADC_RESOLUTION_BITS) - 1)
-#define VOLTAGE_TO_CURRENT_GAIN 0.8f
-#define ADC_TO_CURRENT (ADC_LSB / VOLTAGE_TO_CURRENT_GAIN)
+#define ADC_TO_CURRENT (ADC_LSB / CONT_SENSE_VOLTS_PER_AMP)
 
 uint32_t contactorThermistorADCValues[NUM_CONT_THERMISTOR_INDEX] = {0};
 
 /// Set on a fatal fault. Contactors can still be opened, but nothing can close them until the BMU resets
 static volatile bool contactorsLatchedOpen = false;
+
+/// What each contactor was last told to do
+static volatile ContactorState_t posCommand = CONTACTOR_OPEN;
+static volatile ContactorState_t negCommand = CONTACTOR_OPEN;
+
+bool isPosContactorCommandedClosed(void) {
+    return posCommand == CONTACTOR_CLOSED;
+}
+
+bool isNegContactorCommandedClosed(void) {
+    return negCommand == CONTACTOR_CLOSED;
+}
 
 /**
  * @brief Stop any contactor from closing until reset. Doesn't open them itself, so a discharge can still wait
@@ -46,6 +58,7 @@ void setNegContactor(ContactorState_t state) {
         return;
     }
     DEBUG_PRINT("%s negative contactor\n", state == CONTACTOR_CLOSED ? "Closing" : "Opening");
+    negCommand = state;
     if (state == CONTACTOR_CLOSED)
         CONT_NEG_CLOSE;
     else if (state == CONTACTOR_OPEN)
@@ -62,6 +75,7 @@ void setPosContactor(ContactorState_t state) {
         return;
     }
     DEBUG_PRINT("%s positive contactor\n", state == CONTACTOR_CLOSED ? "Closing" : "Opening");
+    posCommand = state;
 
     if (state == CONTACTOR_CLOSED)
         CONT_POS_CLOSE;
@@ -106,18 +120,19 @@ HAL_StatusTypeDef contactorCurrentSenseInit() {
         return HAL_ERROR;
     }
 
-    if (HAL_TIM_Base_Start(&CONT_SENSE_TIM) != HAL_OK) {
-        ERROR_PRINT("Failed to start cont sense timer!\r\n");
-        Error_Handler();
-        return HAL_ERROR;
-    }
-
     return HAL_OK;
 }
 
 void getContactorCurrent(float *posContCurrent, float *negContCurrent) {
     *posContCurrent = contactorThermistorADCValues[CONT_POS_SENSE_INDEX] * ADC_TO_CURRENT;
     *negContCurrent = contactorThermistorADCValues[CONT_NEG_SENSE_INDEX] * ADC_TO_CURRENT;
+}
+
+/**
+ * @brief The BMU's own 12V supply. Reads 0 V until contCurrentSenseTask starts the ADC
+ */
+float getLvSupplyVolts(void) {
+    return contactorThermistorADCValues[V_GLV_SENSE_INDEX] * (ADC_LSB) * V_GLV_DIVIDER_RATIO;
 }
 
 void contCurrentSenseTask(void *pvParameters) {
@@ -139,8 +154,11 @@ void contCurrentSenseTask(void *pvParameters) {
     while (1) {
         getContactorCurrent(&posCurrent, &negCurrent);
 
-        // DEBUG_PRINT("Pos Neg cont current: %f %f\n", posCurrent, negCurrent);
+        posContCurrent = posCurrent;
+        negContCurrent = negCurrent;
+        sendCAN_BMU_contactorCurrent(); // Prints its own error if it fails
 
+        checkContactorCoils(posCurrent, negCurrent); // Takes HV down by itself if a coil fails
         watchdogTaskCheckIn(CONT_CURRENT_SENSE_TASK_ID);
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(CONTACTOR_SENSE_PERIOD));
     }

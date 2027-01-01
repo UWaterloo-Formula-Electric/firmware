@@ -217,81 +217,106 @@ void fillDummyBytes(uint8_t * buf, uint32_t length)
     }
 }
 
-// When the chain last saw any traffic (commands and wake pulses), and when it last got a command, so batt_spi_wakeup
-// knows how far it may have powered down. chainCommanded stays false until the first command
-static TickType_t lastTrafficTick = 0;
-static TickType_t lastCommandTick = 0;
-static bool chainCommanded = false;
+// One end of the chain. The tick counts are when it last saw any traffic (commands and wake pulses), and when it last
+// got a command, so batt_spi_wakeup_side knows how far the chips may have powered down. commanded stays false until the
+// first command
+typedef struct {
+    GPIO_TypeDef *csPort;
+    uint16_t csPin;
+    bool commanded;
+    TickType_t lastTrafficTick;
+    TickType_t lastCommandTick;
+} ChainEnd_t;
 
-static void recordCommandSent(void)
+static ChainEnd_t chainEnds[NUM_CHAIN_SIDES] = {
+    [CHAIN_CS1] = { .csPort = ISO_SPI_NSS_GPIO_Port, .csPin = ISO_SPI_NSS_Pin },
+    [CHAIN_CS2] = { .csPort = ISO_SPI_FAR_NSS_GPIO_Port, .csPin = ISO_SPI_FAR_NSS_Pin },
+};
+
+static void chainSelect(ChainSide_t side)
 {
-    lastCommandTick = xTaskGetTickCount();
-    lastTrafficTick = lastCommandTick;
-    chainCommanded = true;
+    HAL_GPIO_WritePin(chainEnds[side].csPort, chainEnds[side].csPin, GPIO_PIN_RESET);
+}
+
+static void chainDeselect(ChainSide_t side)
+{
+    HAL_GPIO_WritePin(chainEnds[side].csPort, chainEnds[side].csPin, GPIO_PIN_SET);
+}
+
+static void recordCommandSent(ChainSide_t side)
+{
+    chainEnds[side].lastCommandTick = xTaskGetTickCount();
+    chainEnds[side].lastTrafficTick = chainEnds[side].lastCommandTick;
+    chainEnds[side].commanded = true;
 }
 
 /* HSPI send/receive function */
 #define HSPI_TIMEOUT 15
-HAL_StatusTypeDef spi_tx_rx(uint8_t * tdata, uint8_t * rbuffer,
-                            unsigned int len) {
+HAL_StatusTypeDef spi_tx_rx_side(ChainSide_t side, uint8_t *tdata, uint8_t *rbuffer, unsigned int len)
+{
     batt_ams_claim();
-    // Make sure the chain is up, see batt_spi_tx
-    batt_spi_wakeup(false);
+    // Make sure the chain is up, see batt_spi_tx_side
+    batt_spi_wakeup_side(side, false);
     //Make sure rbuffer is large enough for the sending command + receiving bytes
-    HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_RESET);
+    chainSelect(side);
     HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&ISO_SPI_HANDLE, tdata, rbuffer, len, HSPI_TIMEOUT);
     delay_us(2); // t6 = (70ns * numDevices) + 950ns
-    HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_SET);
+    chainDeselect(side);
     delay_us(2); // t5 = (70ns * numDevices) + 900ns
-    recordCommandSent();
+    recordCommandSent(side);
     return status;
 }
 
-HAL_StatusTypeDef batt_spi_tx(uint8_t *txBuffer, size_t len)
+HAL_StatusTypeDef spi_tx_rx(uint8_t * tdata, uint8_t * rbuffer,
+                            unsigned int len) {
+    return spi_tx_rx_side(CHAIN_CS1, tdata, rbuffer, len);
+}
+
+HAL_StatusTypeDef batt_spi_tx_side(ChainSide_t side, uint8_t *txBuffer, size_t len)
 {
     batt_ams_claim();
     // Make sure the chain is up, even if the caller didn't wake it or was held up (e.g. by prints) since it did. A
     // write sent while the isoSPI ports are idle is lost, and nothing answers a write to show it. Does nothing if
     // there was traffic less than tIDLE ago
-    batt_spi_wakeup(false);
-    HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_RESET);
+    batt_spi_wakeup_side(side, false);
+    chainSelect(side);
     HAL_StatusTypeDef status = HAL_SPI_Transmit(&ISO_SPI_HANDLE, txBuffer, len, HSPI_TIMEOUT);
     delay_us(2); // t6 = (70ns * numDevices) + 950ns
-    HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_SET);
+    chainDeselect(side);
     delay_us(2); // t5 = (70ns * numDevices) + 900ns
-    recordCommandSent();
+    recordCommandSent(side);
     return status;
 }
 
 /*
- * Wake the chain as far as it may have powered down. Every chip needs its own pair of long isoSPI pulses (CS low, then
- * high): a chip wakes on one pair and only passes on the next, so a single pulse wakes just the first chip (p51)
+ * Wake the chain from one end, as far as it may have powered down. Every chip needs its own pair of long isoSPI pulses
+ * (CS low, then high): a chip wakes on one pair and only passes on the next, so a single pulse wakes just the first
+ * chip (p51)
  * - Traffic under tIDLE ago: the isoSPI ports are still up, nothing to do
  * - A command under tSLEEP ago: the chips are awake but their ports have idled, so space the pulses tREADY apart
  * - Otherwise, before the first command, or with sleeping set: the chips may be asleep, so space them tWAKE apart
  * @param sleeping: Set to true to wake the chain from sleep whatever the timing says, e.g. at start up or to retry a
  * failed read
  */
-int batt_spi_wakeup(bool sleeping)
+void batt_spi_wakeup_side(ChainSide_t side, bool sleeping)
 {
     batt_ams_claim();
+    ChainEnd_t *end = &chainEnds[side];
     const TickType_t now = xTaskGetTickCount();
-    const bool mayBeAsleep = sleeping || !chainCommanded || (now - lastCommandTick) > CHIPS_AWAKE_MAX_TICKS;
-    if (!mayBeAsleep && (now - lastTrafficTick) <= PORT_READY_MAX_TICKS) {
-        return 0;
+    const bool mayBeAsleep = sleeping || !end->commanded || (now - end->lastCommandTick) > CHIPS_AWAKE_MAX_TICKS;
+    if (!mayBeAsleep && (now - end->lastTrafficTick) <= PORT_READY_MAX_TICKS) {
+        return;
     }
 
     const uint16_t spacingUs = mayBeAsleep ? WAKE_SPACING_SLEEP_US : WAKE_SPACING_STANDBY_US;
     // One pulse pair more than there are chips, in case the first only brings up the converter's own isoSPI port
     for (int pulse = 0; pulse < NUM_DEVICES + 1; pulse++) {
-        HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_RESET);
+        chainSelect(side);
         delay_us(WAKE_PULSE_LOW_US);
-        HAL_GPIO_WritePin(ISO_SPI_NSS_GPIO_Port, ISO_SPI_NSS_Pin, GPIO_PIN_SET);
+        chainDeselect(side);
         delay_us(spacingUs);
     }
-    lastTrafficTick = xTaskGetTickCount();
-
-    return 0;
+    end->lastTrafficTick = xTaskGetTickCount();
 }
 
 // input voltage is in Volts, precision is in increments of 100uV
