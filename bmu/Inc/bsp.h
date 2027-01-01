@@ -102,7 +102,7 @@
 
 /* Analog scaling */
 #define CONT_SENSE_VOLTS_PER_AMP 2.0f   // 10 mR shunt x INA180A4 (200 V/V), tops out at 1.65 A
-#define V_GLV_DIVIDER_RATIO 6.0f        // R159/R160 100k/20k, 12 V reads as 2.0 V
+#define V_GLV_DIVIDER_RATIO 6.12f       // R159/R160 100k/20k, plus 2% cuz fast adc
 #define BRAKE_SENSE_DIVIDER_RATIO 2.0f  // 220k/220k between the brake pressure sensor and BRK_MCU
 #define BSPD_CURRENT_VOLTS_PER_AMP (0.008f * 50.0f * 2.0f / 3.0f) // 8 mV/A hall x INA186A2 (50 V/V) x R212/R213 10k/20k
 
