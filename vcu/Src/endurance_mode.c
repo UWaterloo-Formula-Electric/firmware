@@ -68,6 +68,11 @@ void toggle_endurance_mode(void)
 	in_endurance_mode = !in_endurance_mode;
 }
 
+bool is_endurance_mode_enabled(void)
+{
+	return in_endurance_mode;
+}
+
 float clamp_motor_current(float current)
 {
 	if(current > DISCHARGE_CURRENT_MAX_A)

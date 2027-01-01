@@ -1,0 +1,17 @@
+For the 2027 VCU, the main additions is that we are going from 5 ADCs to 11 ADCs, adding an eeprom 
+to save throttle calibration values, routing wheel speed hall effect sensors directly to the board,
+and adding a separate regen button and a cooling button. The pinout for the board is updated in the 
+ioc and bsp.h
+
+For new sensors in the car, we have brand new pedal pots, brake pressure sensors, and wheel speed
+hall effects. The hall effects are currently being brought up.
+
+There was also some general cleanup we had to do on the board:
+- Torque is held at 0 if the inverter stops responding, until it's back and the throttle is released.
+- The inverter is turned back off if EM enable fails, so you can retry.
+- The fatal fault callback now works from both tasks and interrupts.
+- The normal watchdog limit is always restored after a failed motor start or stop.
+- Pressing the EM button no longer hides a later fatal DTC.
+
+We also made some new CAN messages for eeprom states and general adc data, and more DTCs and updated DTCs
+that can actually report their exact trigger.

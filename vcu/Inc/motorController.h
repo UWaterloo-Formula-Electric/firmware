@@ -22,11 +22,10 @@
 #define SPEED_LIMIT_DEFAULT                 10000
 #define DISCHARGE_CURRENT_LIMIT_DEFAULT     250
 #define CHARGE_CURRENT_LIMIT_DEFAULT        0
-#define INVERTER_STOP_TIMEOUT_MS            10000   // TODO: Chose a good value for this
-#define MC_INIT_DISCHARGE_TIME_MS           1000
 
-#define INVERTER_LOCKOUT_ENABLED        0x1
-#define INVERTER_LOCKOUT_DISABLED       0x0
+// MC_Internal_States comes every 10 ms, so this is ~10 missed in a row. TODO: tune on the car
+#define INVERTER_MSG_TIMEOUT_MS         100
+
 #define INVERTER_DIRECTION_FORWARD      0x1
 #define INVERTER_DIRECTION_REVERSE      0x0
 #define INVERTER_ON                     0x1
@@ -57,7 +56,6 @@ typedef enum InvCommandMode_t {
 } InvCommandMode_t;
 
 typedef struct MotorControllerSettings {
-    bool InverterMode;
     float DriveTorqueLimit; // Adjustable torque limit
     float BrakeRegenTorqueDemand; // Adjustable regen torque limit
     float ForwardSpeedLimit;
@@ -65,7 +63,6 @@ typedef struct MotorControllerSettings {
     float ChargeCurrentLimit;
     float MaxTorqueDemand; // Motor max torque (datasheet)
     float MaxRegenTorqueDemand; // Motor max regen torque (CM200DZ default eeprom value)
-    bool DirectionCommand;
 } MotorControllerSettings;
 
 HAL_StatusTypeDef mcInit();
@@ -78,12 +75,10 @@ HAL_StatusTypeDef mcClearFaults();
 HAL_StatusTypeDef sendDisableMC();
 
 HAL_StatusTypeDef initMotorControllerSettings();
-HAL_StatusTypeDef setMotorControllerSettings(MotorControllerSettings settings);
 
 HAL_StatusTypeDef setDischargeCurrentLimit(float limit);
 HAL_StatusTypeDef setForwardSpeedLimit(float limit);
 HAL_StatusTypeDef setTorqueLimit(float limit);
-HAL_StatusTypeDef setRegenTorqueLimit(float limit);
 
 float mapThrottleToTorque(float throttle_percent);
 float mapBrakeToRegenTorque(float brake_percent);

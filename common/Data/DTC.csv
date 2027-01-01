@@ -14,8 +14,8 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 13,CONTACTOR_PRECHARGE_STUCK_OFF,BMU,1,"DCU,VCU_F7,VCU_BEAGLEBONE",NA,Precharge relay stuck open
 14,CONTACTOR_PRECHARGE_RESISTOR_SHORT,BMU,1,"DCU,VCU_F7,VCU_BEAGLEBONE",NA,Precharge resistor failed open
 15,CONTACTOR_PRECHARGE_RESISTOR_OPEN,BMU,1,"DCU,VCU_F7,VCU_BEAGLEBONE",NA,Precharge resistor failed short
-16,EM_ENABLE_FAILED,VCU_F7,4,"DCU,BMU,VCU_BEAGLEBONE,PDU",Reason,"VCU failed EM enable b/c: #data {0: ""bpsState false"", 1: ""low brake pressure"", 2: ""throttle non-zero"", 3: ""brake not pressed"", 4: ""not hv enabled"", 5: ""motors failed to start""}"
-17,EM_ENABLE_FAILED,VCU_F7,1,"DCU,BMU,VCU_BEAGLEBONE,PDU",Reason,"VCU failed EM enable b/c: #data {0: ""bpsState false"", 1: ""low brake pressure"", 2: ""throttle non-zero"", 3: ""brake not pressed"", 4: ""not hv enabled"", 5: ""motors failed to start""}"
+16,EM_ENABLE_FAILED,VCU_F7,4,"DCU,BMU,VCU_BEAGLEBONE,PDU",Reason,"VCU failed EM enable b/c: #data {0: ""bpsState false"", 1: ""low brake pressure"", 2: ""throttle non-zero or failed"", 3: ""brake not pressed"", 4: ""not hv enabled"", 5: ""PDU did not turn the inverter on in time"", 6: ""unexpected reply while waiting for the PDU"", 7: ""throttle not calibrated"", 8: ""inverter faulted or its lockout did not release""}"
+17,EM_ENABLE_FAILED,VCU_F7,1,"DCU,BMU,VCU_BEAGLEBONE,PDU",Reason,"VCU failed EM enable b/c: #data {0: ""bpsState false"", 1: ""low brake pressure"", 2: ""throttle non-zero or failed"", 3: ""brake not pressed"", 4: ""not hv enabled"", 5: ""PDU did not turn the inverter on in time"", 6: ""unexpected reply while waiting for the PDU"", 7: ""throttle not calibrated"", 8: ""inverter faulted or its lockout did not release""}"
 18,BOARDS_TURNING_OFF,PDU,1,"DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"Critical failure occurred, PDU is turning off boards shortly"
 19,BOARDS_OFF,PDU,1,"DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"Critical failure occurred, PDU is turning off the boards"
 20,LV_CUTTOFF_BOARDS_OFF,PDU,1,"DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"LV Cuttoff reached, PDU is turning off boards shortly"
@@ -28,7 +28,7 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 27,BPS_FAIL,VCU_F7,2,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,Bps sensor detected a failure
 28,Brake_Pressure_FAIL,VCU_F7,1,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,Brake pressure sensor detected a failure
 29,DCU_CAN_Timeout,VCU_F7,1,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,DCU CAN Timeout occured
-30,Throttle_Failure,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE,DCU",ThrottleFailure,Throttle implausibility occured
+30,Throttle_Failure,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE,DCU",ThrottleFailure,"Throttle failure: #data {1: ""ADC stopped, readings are stale"", 2: ""pots A and B disagree"", 3: ""ADC failed to start"", 4: ""pot A out of range"", 5: ""pot B out of range""}"
 31,PrechargeFailed,BMU,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE",Step,Precharge process failed during step #data
 32,DischargeFailed,BMU,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE",Step,Discharge process failed during step #data
 33,IMD_Failure,BMU,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE",Status,IMD detected a fault. Value is of enum IMDStatus in imdDriver.h
@@ -56,13 +56,13 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 55,LV_Battery_Low,PDU,4,"VCU_F7,VCU_BEAGLEBONE",NA,LV battery below 10V
 56,MOTOR_CONTROLLERS_FAULT_OFF,VCU_F7,4,"DCU,VCU_F7,VCU_BEAGLEBONE,BMU",MotorLeft,"Motor controllers in fault off state"
 57,VCU_F7_EM_ENABLED_ERROR,VCU_F7,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"VCU: Unknown EM Fault"
-58,VCU_F7_EV_FATAL,VCU_F7,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"VCU: Got Fatal DTC"
-59,VCU_F7_NoTransition,VCU_F7,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,VCU: No state machine transition found
+58,VCU_F7_EV_FATAL,VCU_F7,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE,BMU",Reason,"VCU went fatal b/c: #data {1: ""its own throttle failure"", 2: ""fatal DTC from another board or its own error handler""}"
+59,VCU_F7_NoTransition,VCU_F7,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE,BMU",StateEvent,"VCU: No state machine transition found, #data = state * 100 + event (enums in drive_by_wire.h)"
 60,PDU_Inverter_Post_Fault,PDU,4,"VCU_BEAGLEBONE",Fault,"Inverter has post faulted #data"
 61,PDU_Inverter_Run_Fault,PDU,4,"VCU_BEAGLEBONE",Fault,"Inverter has run faulted #data"
 62,MC_Temp_Reading_Lost,PDU,4,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,No longer reading motor temp
 63,VCU_F7_MC_DISABLE_ERROR,VCU_F7,1,"PDU, DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"MC disable request failed"
-64,VCU_SM_ERROR,VCU_F7,4,"PDU,VCU_BEAGLEBONE,BMU",code,VCU State Machine Fault #data
+64,VCU_SM_ERROR,VCU_F7,4,"PDU,VCU_BEAGLEBONE,BMU",code,"VCU State Machine: #data {0: ""event received while already fatal"", 1: ""BMU said HV on while already in HV, went fatal"", 2: ""HV pressed while fatal"", 3: ""EM pressed while HV is off"", 6: ""HV pressed during self check, went fatal"", 7: ""motors failed to stop or PDU did not turn the inverter off in time, went fatal""}"
 65,VCU_NoTransition,VCU_F7,1,"PDU,VCU_BEAGLEBONE,BMU",NA,VCU: No state machine transition found
 66,PDU_Inverter_Overheat,PDU,4,VCU_BEAGLEBONE,NA,"INV: HotSpot > 45C, power derating in 30s"
 67,PDU_Inverter_Derating_Power,PDU,4,VCU_BEAGLEBONE,NA,"INV: HotSpot > 45C, power derating in 30s"
@@ -71,5 +71,8 @@ DTC CODE,NAME,ORIGIN,SEVERITY,SUBSCRIBERS,DATA,MESSAGE
 70,AMS_Failure,BMU,1,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"AMS failed"
 71, BMU_Close_To_Edge, BMU, 1, "PDU,DCU,VCU_F7,VCU_BEAGLEBONE,BMU",NA,"BMU close to edge, going hv down"
 72,Brake_Position_FAIL,VCU_F7,1,"PDU,BMU,VCU_BEAGLEBONE,DCU",NA,Brake position sensor detected a failure
+95,VCU_EEPROM_Failure,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE",Reason,"VCU EEPROM failure: #data {1: ""read failed at boot"", 2: ""saving the throttle calibration failed""}"
+96,VCU_Calibration_Invalid,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE",Reason,"VCU throttle calibration invalid, EM is blocked: #data {1: ""none saved"", 2: ""corrupted"", 3: ""limits out of range""}"
+97,VCU_Inverter_Timeout,VCU_F7,4,"PDU,BMU,VCU_BEAGLEBONE",NA,"VCU: inverter stopped responding, torque held at 0 until it is back and the throttle is released"
 73,AMS_Chip_Reset,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Device,"AMS chip #data power cycled or slept, BMU restored its settings"
 74,AMS_Chip_Thermal_Shutdown,BMU,4,"PDU,DCU,VCU_F7,VCU_BEAGLEBONE",Device,"AMS chip #data thermal shutdown, its balancing is off for 5 min"

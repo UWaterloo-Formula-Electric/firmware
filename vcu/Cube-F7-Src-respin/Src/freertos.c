@@ -61,6 +61,7 @@ osThreadId tractionControlHandle;
 osThreadId InvCommandNamHandle;
 osThreadId ledHandle;
 osThreadId buttonTaskNameHandle;
+osThreadId wheelSpeedHandle;
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
@@ -79,6 +80,7 @@ extern void tractionControlTask(void const * argument);
 extern void InvCommandTask(void const * argument);
 extern void ledTask(void const * argument);
 extern void buttonTask(void const * argument);
+extern void wheelSpeedTask(void const * argument);
 
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
@@ -215,6 +217,10 @@ void MX_FREERTOS_Init(void) {
   /* definition and creation of buttonTaskName */
   osThreadDef(buttonTaskName, buttonTask, osPriorityAboveNormal, 0, 1024);
   buttonTaskNameHandle = osThreadCreate(osThread(buttonTaskName), NULL);
+
+  /* definition and creation of wheelSpeed */
+  osThreadDef(wheelSpeed, wheelSpeedTask, osPriorityNormal, 0, 1024);
+  wheelSpeedHandle = osThreadCreate(osThread(wheelSpeed), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */

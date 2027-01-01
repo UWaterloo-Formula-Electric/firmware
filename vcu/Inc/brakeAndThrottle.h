@@ -7,17 +7,13 @@
 
 #define ADC_RESOLUTION_BITS 12
 #define ADC_MAX_COUNT 4095
-#define ADC_MIN_VALUE 0.0f
 #define ADC_MAX_VALUE ((float)ADC_MAX_COUNT)
 #define ADC_12_BIT_2_12_BIT(x) ((x) >> (ADC_RESOLUTION_BITS - ADC_RESOLUTION_BITS))
 
 #define PERCENT_MIN 0.0f
 #define PERCENT_MAX 100.0f
-#define PERCENT_MIN_INT 0
-#define PERCENT_MAX_INT 100
 #define TPS_SENSOR_COUNT 2.0f
 #define BRAKE_SENSOR_COUNT 2.0f
-#define THROTTLE_FAILURE_DTC_DETAIL 0
 
 #define MIN_BRAKE_PRESSED_VAL_PERCENT 15
 #define APPS_BRAKE_PLAUSIBILITY_THRESHOLD 40.0f  // set experimentally based on driver feedback
@@ -29,9 +25,8 @@
 #define BRAKE_PRESSURE_SENSOR_SHORT_CIRCUIT_V 4.75f
 #define BRAKE_PRESSURE_SENSOR_MIN_PSI 0.0f
 #define BRAKE_PRESSURE_SENSOR_MAX_PSI 5000.0f
-#define BRAKE_PRESSURE_ADC_REF_V 3.3f
-#define BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE 1.5f
-#define MOCK_BRAKE_PRESSURE_PERCENT 95
+#define BRAKE_PRESSURE_ADC_REF_V 2.5f  // 2027 VCU: REF3425 on VREF+
+#define BRAKE_PRESSURE_VOLTAGE_DIVIDER_SCALE 2.0f  // 2027 VCU: 100k/100k divider
 #define BRAKE_POSITION_PRESSURE_TOLERANCE_PERCENT 10.0f
 
 #define BRAKE_PERCENT_USE_PRESSURE 1
@@ -44,9 +39,15 @@
 
 #define TPS_TOLERANCE_PERCENT 15  // Should be 10 but pots are noisy
 #define TPS_IMPLAUSIBILITY_PERSIST_MS 50  // T.4.2.5 allows 100 ms, rest is margin for median filter delay
+#define ADC_STALE_TIMEOUT_MS 50  // No new ADC scan for this long is a fault. Scans are ~10 ms apart, T.4.2.5 allows 100 ms
 #define TPS_MAX_WHILE_BRAKE_PRESSED_PERCENT 25
 #define TPS_WHILE_BRAKE_PRESSED_RESET_PERCENT 5
 
+// TODO: 2027 VCU: recalibrate all the raw ADC limits below (throttle A/B, brake position, brake pressure, steering) on
+// the real board. They were measured on the old board, the new one has a 2.5V ADC reference, a 1/2 divider and a 4.7k
+// pull-up to 5V on each sensor signal. Also unplug each sensor and check it reads outside its valid range (expect ~4000)
+// The throttle limits are only the backup: the ones in use come from the EEPROM, see THROTTLE_CALIBRATION_USE_EEPROM in
+// calibration.h
 #define THROTT_A_LOW (380)
 #define THROTT_B_LOW (2030)
 
@@ -81,6 +82,9 @@
 #define THROTT_B_ZERO_SIDE_DEADZONE (330)
 #define THROTT_B_FULL_SIDE_DEADZONE (100)
 
+#define SNS_MON_NOMINAL   1741   // 5 V supply
+#define SNS_MON_TOLERANCE 87    // 5%
+
 // Past its 0% end a pot reads 0%, but A and B slope opposite ways, so a ground shift, supply droop or slipped pot
 // pushes one past zero while the other reads above 0%, and their average could drive a few Nm with the pedal
 // released. A real pull-back moves both past zero together. So a pot may only go this far past its 0% end on its
@@ -89,7 +93,7 @@
 #define THROTT_ZERO_SIDE_SOLO_DEADZONE (100)
 #define THROTT_PULLBACK_OTHER_POT_MAX_PERCENT MAX_ZERO_THROTTLE_VAL_PERCENT
 
-// Raw range each pot must stay in, outside it the pot has failed (open, short, or slipped)
+// Raw range each pot must stay in with the static limits, outside it the pot has failed (open, short, or slipped)
 #define THROTT_A_MIN_VALID (THROTT_A_LOW - THROTT_A_FULL_SIDE_DEADZONE)
 #define THROTT_A_MAX_VALID (THROTT_A_HIGH + THROTT_A_ZERO_SIDE_DEADZONE)
 #define THROTT_B_MIN_VALID (THROTT_B_LOW - THROTT_B_ZERO_SIDE_DEADZONE)
@@ -105,7 +109,6 @@
 #define FSM_EVENT_RETRY_MS 100
 
 #define INV_COMMAND_TASK_ID 4
-#define INV_COMMAND_FLAG_BIT (0)
 #define VCU_DATA_PUBLISH_TIME_MS 10
 #define INV_COMMAND_TASK_PERIOD_MS 4
 #define VCU_DATA_STARTUP_DELAY_MS 500
@@ -114,29 +117,23 @@
 #define MEDIAN_FILTER_MS 40
 #define NUM_MEDIAN_FILTER_SAMPLES (MEDIAN_FILTER_MS / INV_COMMAND_TASK_PERIOD_MS)  // Number of samples to take for median filter
 
+// Order must match the ADC1 regular ranks in CubeMX, one entry per rank. NUM_ADC_CHANNELS is also the DMA length
 typedef enum ADC_Indices_t {
-    THROTTLE_A_INDEX = 0,
-    THROTTLE_B_INDEX,
-    BRAKE_POS_INDEX,
-    BRAKE_PRES_INDEX,
-    STEERING_INDEX,
+    THROTTLE_A_INDEX = 0,   // Rank 1, Sensor_Filtered_1 (PA1)
+    THROTTLE_B_INDEX,       // Rank 2, Sensor_Filtered_2 (PA2)
+    BRAKE_POS_INDEX,        // Rank 3, Sensor_Filtered_3 (PA3)
+    BRAKE_PRES_INDEX,       // Rank 4, Sensor_Filtered_4 (PA4)
+    STEERING_INDEX,         // Rank 5, Sensor_Filtered_5 (PA5)
+    // SNS_MON_x: supply V = counts * 2.5 / 4095 * 4.70 (100k/27k divider), 5V reads ~1741
+    // GLV_VOLTAGE: GLV V = counts * 2.5 / 4095 * 7.99 (100k/14.3k divider), 12V reads ~2459
+    SNS_MON_1_INDEX,        // Rank 6, throttle A 5V supply (PC0)
+    SNS_MON_2_INDEX,        // Rank 7, throttle B 5V supply (PC1)
+    SNS_MON_3_INDEX,        // Rank 8, brake position 5V supply (PC2)
+    SNS_MON_4_INDEX,        // Rank 9, brake pressure 5V supply (PC3)
+    SNS_MON_5_INDEX,        // Rank 10, steering 5V supply (PA0)
+    GLV_VOLTAGE_INDEX,      // Rank 11, ADC_V_GLV (PB1)
     NUM_ADC_CHANNELS
 } ADC_Indices_t;
-
-#define TPS_MULTPLIER PERCENT_MAX_INT
-#define TPS_DIVISOR ADC_MAX_COUNT
-#define TPS_MAX ADC_MAX_COUNT
-
-#define BRAKE_POSITION_DIVIDER ADC_MAX_COUNT
-#define BRAKE_POSITION_MULTIPLIER PERCENT_MAX_INT
-
-#define BRAKE_PRESSURE_DIVIDER ADC_MAX_COUNT
-#define BRAKE_PRESSURE_MULTIPLIER PERCENT_MAX_INT
-
-#define STEERING_DIVIDER ADC_MAX_COUNT
-#define STEERING_MULTIPLIER PERCENT_MAX_INT
-#define STEERING_CENTRE_OFFSET_PERCENT 50
-
 
 bool isRegenEnabled();
 void toggleRegen();
@@ -148,6 +145,17 @@ typedef enum ThrottleStatus_t {
     THROTTLE_FAULT      // Throttle fault occured, need to enter fault state
 } ThrottleStatus_t;
 
+// Why the throttle failed, sent as the Throttle_Failure DTC data. Keep in sync with DTC.csv (code 30).
+// Old firmware sent 0 for every failure while driving, so 0 is never sent now
+typedef enum ThrottleFailure_t {
+    THROTTLE_FAIL_NONE = 0,
+    THROTTLE_FAIL_ADC_STALE = 1,
+    THROTTLE_FAIL_POTS_DISAGREE = 2,
+    THROTTLE_FAIL_ADC_START = 3,
+    THROTTLE_FAIL_POT_A_RANGE = 4,
+    THROTTLE_FAIL_POT_B_RANGE = 5,
+} ThrottleFailure_t;
+
 bool isBrakePressed();
 bool throttleIsZero();
 bool checkBPSState();
@@ -158,15 +166,15 @@ int getSteeringAngle();
 float getBrakePositionPercent();
 float getBrakePotentiometerPercent();
 
+extern uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS];
+bool isAdcDataFresh(void);
+const char *getTorqueHoldReason(void);
+
 float getThrottleAFiltered();
 float getThrottleBFiltered();
 
-// For testing
-uint16_t calculate_throttle_adc_from_percent1(uint16_t percent);
-uint16_t calculate_throttle_adc_from_percent2(uint16_t percent);
-uint16_t calculate_brake_pressure_adc_from_psi(float psi);
 float calculate_throttle_percent1(uint16_t tps_value);
 float calculate_throttle_percent2(uint16_t tps_value);
-ThrottleStatus_t getNewThrottle(float *throttleOut);
+ThrottleStatus_t getNewThrottle(float *throttleOut, ThrottleFailure_t *failureOut);
 
 #endif /* end of include guard: BRAKEANDTHROTTLE_H */

@@ -5,13 +5,10 @@
 #include "bsp.h"
 
 bool getHvEnableState();
-bool getMotorControllersStatus();
 bool isLockoutDisabled();
+bool isInverterResponding(void);
+bool getInverterMsgAgeMs(uint32_t *ageOut);
 bool getHVState();
-bool getEMState();
 uint8_t getInverterVSMState();
-
-volatile uint8_t inverterVSMState;
-volatile uint8_t inverterInternalState;
 
 #endif /* USER_CAN_H_ */

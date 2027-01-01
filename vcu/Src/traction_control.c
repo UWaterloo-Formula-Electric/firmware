@@ -21,18 +21,14 @@
 #include "bsp.h"
 #include "stm32f7xx_hal_tim.h"
 #include "wheelConstants.h"
-
-/*
-The motor controllers will return a 16 bit unsigned integer that needs to be converted to an integer value with the middle being at 32768. Negative numbers mean the wheels are spinning backwards, Positive values indicate forward spin
-This exists and isn't done in the DBC bc the CAN driver has issues with the order of casting gives us large numbers around the middle point when the speed is around 0 
-We want to do (((int32_t)rpm) - 32768)  where the driver will do  (int32_t)((uint32_t)rpm-32768)
-*/
-#define MC_ENCODER_OFFSET 32768
+#include "wheelSpeed.h"
 
 #define TRACTION_CONTROL_TASK_ID 3
 #define TRACTION_CONTROL_TASK_PERIOD_MS 35
 #define TRACTION_CONTROL_TASK_PERIOD_S (((float)TRACTION_CONTROL_TASK_PERIOD_MS)/1000.0f)
 
+// TODO: 2027 VCU: retune the gains and slip target on the car. They were used with rear speed in rpm and front in rad/s,
+// all 4 wheels are now in rad/s
 #define TC_kP_DEFAULT (10.0f)
 #define TC_kI_DEFAULT (0.0f)
 #define TC_kD_DEFAULT (0.0f)
@@ -43,13 +39,6 @@ We want to do (((int32_t)rpm) - 32768)  where the driver will do  (int32_t)((uin
 #define ZERO_SPEED_LOWER_BOUND (10.0f)
 #define MAX_SLIP (80.0f)
 #define INTEGRAL_RESET_SPEED (5.0f)
-
-typedef struct {
-	float FL;
-	float FR;
-	float RL;
-	float RR;
-} WheelSpeed_S;
 
 typedef struct {
 	float torque_max;
@@ -80,48 +69,24 @@ void toggle_TC(void)
 	tc_on = !tc_on;
 }
 
-static float get_FR_speed()
+bool is_TC_enabled(void)
 {
-	//Value comes from WSB
-	return FR_Speed_RAD_S;
+	return tc_on;
 }
 
-static float get_FL_speed()
-{
-	//Value comes from WSB
-	return FL_Speed_RAD_S;
-}
-
-static float get_RR_speed()
-{
-	//Value comes from MC
-	return INV_Motor_Speed * GEAR_RATIO; // in rpm
-}
-
-static float get_RL_speed()
-{
-	//Value comes from MC
-	return INV_Motor_Speed * GEAR_RATIO; // in rpm
-}
-
-static void publish_can_data(WheelSpeed_S* wheel_data, TCData_S* tc_data)
+static void publish_can_data(WheelSpeeds_t* wheel_data, TCData_S* tc_data)
 {	
 	if(NULL == wheel_data || NULL == tc_data)
 	{
 		ERROR_PRINT("Null pointer passed to publish_can_data\n");
 		handleError();
 	}
+#if WHEEL_SPEED_SAMPLING_READY
 	VCU_wheelSpeed_RL = wheel_data->RL;
 	VCU_wheelSpeed_RR = wheel_data->RR;
 	sendCAN_RearWheelSpeedRADS();
 	vTaskDelay(2); // Added to prevent CAN mailbox full
-
-	FLSpeedKPH = RADS_TO_KPH(wheel_data->FL);
-	FRSpeedKPH = RADS_TO_KPH(wheel_data->FR);
-	RLSpeedKPH = RADS_TO_KPH(wheel_data->RL);
-	RRSpeedKPH = RADS_TO_KPH(wheel_data->RR);
-	sendCAN_WheelSpeedKPH();
-	vTaskDelay(2); // Added to prevent CAN mailbox full
+#endif
 
 	TCTorqueMax = tc_data->torque_max;
 	TCTorqueAdjustment = tc_data->torque_adjustment;
@@ -176,7 +141,7 @@ static float compute_gains(TCData_S* tc_data)
 	return 0.0f;
 }
 
-static float tc_compute_limit(WheelSpeed_S* wheel_data, TCData_S* tc_data)
+static float tc_compute_limit(WheelSpeeds_t* wheel_data, TCData_S* tc_data)
 {
 	if(NULL == wheel_data || NULL == tc_data)
 	{
@@ -211,7 +176,7 @@ void tractionControlTask(void *pvParameters)
 		Error_Handler();
 	}
 
-	WheelSpeed_S wheel_data = {0};
+	WheelSpeeds_t wheel_data = {0};
 	TCData_S tc_data = {0};
 
 	tc_data.torque_max = MAX_TORQUE_DEMAND_DEFAULT_NM;
@@ -222,11 +187,8 @@ void tractionControlTask(void *pvParameters)
 
 	while(1)
 	{
-		// rpm
-		wheel_data.FL = get_FL_speed(); 
-		wheel_data.FR = get_FR_speed(); 
-		wheel_data.RL = get_RL_speed(); 
-		wheel_data.RR = get_RR_speed(); 
+		// All 4 in rad/s. They read 0 until WHEEL_SPEED_SAMPLING_READY, so TC never limits torque before then
+		getWheelSpeeds(&wheel_data);
 	
 		float tc_torque = tc_compute_limit(&wheel_data, &tc_data);
 		float output_torque = MAX_TORQUE_DEMAND_DEFAULT_NM;

@@ -8,10 +8,12 @@
 #include "cmsis_os.h"
 #include "vcu_F7_can.h"
 #include "brakeAndThrottle.h"
+#include "calibration.h"
+#include "canReceive.h"
+#include "endurance_mode.h"
 #include "bsp.h"
 #include "motorController.h"
 #include "traction_control.h"
-#include "motorController.h"
 
 extern osThreadId driveByWireHandle;
 extern uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS];
@@ -29,27 +31,6 @@ static const CLI_Command_Definition_t debugUartOverCanCommandDefinition =
     "isUartOverCanEnabled help string",
     debugUartOverCan,
     0 /* Number of parameters */
-};
-
-BaseType_t setBrakePosition(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    float brakePosition;
-    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    sscanf(param, "%f", &brakePosition);
-    brakeThrottleSteeringADCVals[BRAKE_POS_INDEX] = brakePosition * TPS_DIVISOR / TPS_MULTPLIER;
-    COMMAND_OUTPUT("Setting brake to %f %%, (adcVal: %lu)\n", brakePosition, brakeThrottleSteeringADCVals[BRAKE_POS_INDEX]);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t brakePositionCommandDefinition =
-{
-    "brake",
-    "brake <val>:\r\n Set brake Position to val %\r\n",
-    setBrakePosition,
-    1 /* Number of parameters */
 };
 
 BaseType_t pduMCsOnOffMock(char *writeBuffer, size_t writeBufferLength,
@@ -81,65 +62,14 @@ static const CLI_Command_Definition_t mcOnOffCommandDefinition =
     1 /* Number of parameters */
 };
 
-BaseType_t setFakeThrottle(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    float throttlePercent;
-    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    sscanf(param, "%f", &throttlePercent);
-    brakeThrottleSteeringADCVals[THROTTLE_A_INDEX] = calculate_throttle_adc_from_percent1(throttlePercent);
-    brakeThrottleSteeringADCVals[THROTTLE_B_INDEX] = calculate_throttle_adc_from_percent2(throttlePercent);
-    COMMAND_OUTPUT("Setting throttle %f (ADC A: %lu, ADC B: %lu)\n", throttlePercent, brakeThrottleSteeringADCVals[THROTTLE_A_INDEX], brakeThrottleSteeringADCVals[THROTTLE_B_INDEX]);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t throttleCommandDefinition =
-{
-    "throttle",
-    "throttle <val>:\r\n Set throttle to val (sets both throttle pots to same val)\r\n",
-    setFakeThrottle,
-    1 /* Number of parameters */
-};
-
-BaseType_t setFakeThrottleAB(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    float throttlePercent1, throttlePercent2;
-    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    sscanf(param, "%f", &throttlePercent1);
-    brakeThrottleSteeringADCVals[THROTTLE_A_INDEX] = calculate_throttle_adc_from_percent1(throttlePercent1);
-
-    param = FreeRTOS_CLIGetParameter(commandString, 2, &paramLen);
-
-    sscanf(param, "%f", &throttlePercent2);
-    brakeThrottleSteeringADCVals[THROTTLE_B_INDEX] = calculate_throttle_adc_from_percent2(throttlePercent2);
-
-    COMMAND_OUTPUT("Setting throttle A %f (ADC: %lu), B %f (ADC: %lu)\n", throttlePercent1, brakeThrottleSteeringADCVals[THROTTLE_A_INDEX], throttlePercent2, brakeThrottleSteeringADCVals[THROTTLE_B_INDEX]);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t throttleABCommandDefinition =
-{
-    "throttleAB",
-    "throttleAB <A Val> <B Val>:\r\n Set throttle pots A and B seperately\r\n",
-    setFakeThrottleAB,
-    2 /* Number of parameters */
-};
-
 BaseType_t getThrottle(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
     float throttle = 0;
-    ThrottleStatus_t rc = getNewThrottle(&throttle);
-    COMMAND_OUTPUT("Throttle %f, status (%s)\n", throttle, rc==THROTTLE_OK?"OK":"FAIL");
+    ThrottleFailure_t failure;
+    ThrottleStatus_t rc = getNewThrottle(&throttle, &failure);
+    COMMAND_OUTPUT("Throttle %f, status (%s), failure reason %d\n", throttle, rc==THROTTLE_OK?"OK":"FAIL", failure);
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 static const CLI_Command_Definition_t getThrottleCommandDefinition =
@@ -177,9 +107,6 @@ BaseType_t getBrake(char *writeBuffer, size_t writeBufferLength,
                    brakePressure,
                    brakePosition);
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 static const CLI_Command_Definition_t getBrakeCommandDefinition =
@@ -202,9 +129,6 @@ BaseType_t getFakeThrottleAB(char *writeBuffer, size_t writeBufferLength,
                    calculate_throttle_percent2(thB),
                    thB);
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 
@@ -233,9 +157,6 @@ BaseType_t getADCInputs(char *writeBuffer, size_t writeBufferLength,
                 brakeThrottleSteeringADCVals[BRAKE_PRES_INDEX],
                 brakeThrottleSteeringADCVals[STEERING_INDEX]);
 
-    /*COMMAND_OUTPUT("Vals: %lu, %lu, %lu, %lu, %lu\n", brakeThrottleSteeringADCVals[0],*/
-                   /*brakeThrottleSteeringADCVals[1], brakeThrottleSteeringADCVals[2],*/
-                   /*brakeThrottleSteeringADCVals[3], brakeThrottleSteeringADCVals[4]);*/
     return pdFALSE;
 }
 static const CLI_Command_Definition_t getADCInputsCommandDefinition =
@@ -246,43 +167,88 @@ static const CLI_Command_Definition_t getADCInputsCommandDefinition =
     0 /* Number of parameters */
 };
 
-BaseType_t setFakeBrakePressure(char *writeBuffer, size_t writeBufferLength,
+BaseType_t fakeButton(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
+    static const struct {
+        const char *name;
+        VCU_Events_t event;
+    } buttons[] = {
+        { "hv", EV_BTN_HV_Toggle },
+        { "em", EV_BTN_EM_Toggle },
+        { "tc", EV_BTN_TC_Toggle },
+        { "endurance", EV_BTN_Endurance_Mode_Toggle },
+        { "regen", EV_BTN_Regen_Toggle },
+        { "cooling", EV_BTN_Cooling_Toggle },
+    };
+
     BaseType_t paramLen;
-    uint32_t pressure;
     const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
 
-    sscanf(param, "%lu", &pressure);
-
-    COMMAND_OUTPUT("setting brake pressure %lu PSI\n", pressure);
-    if (pressure < MIN_BRAKE_PRESSURE_PSI) {
-        fsmSendEventISR(&VCUFsmHandle, EV_Brake_Pressure_Fault);
+    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) {
+        if (strlen(buttons[i].name) == (size_t)paramLen && STR_EQ(param, buttons[i].name, paramLen)) {
+            fsmSendEvent(&VCUFsmHandle, buttons[i].event, portMAX_DELAY);
+            COMMAND_OUTPUT("Sent %s button press\n", buttons[i].name);
+            return pdFALSE;
+        }
     }
-    brakeThrottleSteeringADCVals[BRAKE_PRES_INDEX] = calculate_brake_pressure_adc_from_psi((float)pressure);
 
+    COMMAND_OUTPUT("Usage: btn <hv|em|tc|endurance|regen|cooling>\n");
     return pdFALSE;
 }
-static const CLI_Command_Definition_t brakePressureCommandDefinition =
+static const CLI_Command_Definition_t fakeButtonCommandDefinition =
 {
-    "brakePressure",
-    "brakePressure <val>:\r\n Set brake pressure to val\r\n",
-    setFakeBrakePressure,
+    "btn",
+    "btn <hv|em|tc|endurance|regen|cooling>:\r\n Fake a dash button press\r\n",
+    fakeButton,
     1 /* Number of parameters */
 };
 
-BaseType_t fakeHvToggle(char *writeBuffer, size_t writeBufferLength,
+// Prints one line per call, returning pdTRUE while there are more
+BaseType_t vcuStatus(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-	fsmSendEvent(&VCUFsmHandle, EV_BTN_HV_Toggle, portMAX_DELAY);
-	return pdFALSE;
+    static uint8_t line = 0;
+
+    if (line == 0) {
+        uint32_t state = fsmGetState(&VCUFsmHandle);
+        COMMAND_OUTPUT("State: %s | regen %s, TC %s, endurance %s | calibration %s\n",
+                       state < STATE_ANY ? VCU_States_String[state] : "unknown",
+                       isRegenEnabled() ? "ON" : "off",
+                       is_TC_enabled() ? "ON" : "off",
+                       is_endurance_mode_enabled() ? "ON" : "off",
+                       isCalibrationValid() ? "OK" : "INVALID");
+    } else if (line == 1) {
+        uint32_t ageMs;
+        if (getInverterMsgAgeMs(&ageMs)) {
+            COMMAND_OUTPUT("Inverter: %s (last msg %lu ms ago), lockout %s\n",
+                           isInverterResponding() ? "responding" : "NOT RESPONDING", ageMs,
+                           isLockoutDisabled() ? "released" : "on");
+        } else {
+            COMMAND_OUTPUT("Inverter: no message since boot\n");
+        }
+    } else {
+        const char *holdReason = getTorqueHoldReason();
+        if (fsmGetState(&VCUFsmHandle) != STATE_EM_Enable) {
+            COMMAND_OUTPUT("Torque: off, not in EM\n");
+        } else if (holdReason != NULL) {
+            COMMAND_OUTPUT("Torque: held at 0 (%s)\n", holdReason);
+        } else {
+            COMMAND_OUTPUT("Torque: allowed\n");
+        }
+        line = 0;
+        return pdFALSE;
+    }
+
+    line++;
+    return pdTRUE;
 }
-static const CLI_Command_Definition_t fakeHvToggleCommandDefinition =
+static const CLI_Command_Definition_t vcuStatusCommandDefinition =
 {
-	"hv",
-	"hv \r\n fake press of HV Toggle\r\n",
-	fakeHvToggle,
-	0 /*Number of parameters*/
+    "vcuStatus",
+    "vcuStatus:\r\n Show state, modes, calibration, inverter link and torque hold\r\n",
+    vcuStatus,
+    0 /* Number of parameters */
 };
 
 BaseType_t fakeEM_Toggle(char *writeBuffer, size_t writeBufferLength,
@@ -310,27 +276,28 @@ BaseType_t fakeHVStateChange(char *writeBuffer, size_t writeBufferLength,
         newHVState = true;
     } else if (STR_EQ(param, "disable", paramLen)) {
         newHVState = false;
-        fsmSendEventISR(&VCUFsmHandle, EV_Hv_Disable);
     } else {
         COMMAND_OUTPUT("Unknown parameter\n");
         return pdFALSE;
     }
-    if (HV_Power_State == HV_Power_State_On && !newHVState) {
-        fsmSendEventISR(&VCUFsmHandle, EV_Hv_Disable);
+
+    // The FSM goes fatal if it is told HV is on twice
+    if (newHVState == (HV_Power_State == HV_Power_State_On)) {
+        COMMAND_OUTPUT("HV state is already %s\n", newHVState ? "enabled" : "disabled");
+        return pdFALSE;
     }
 
-    if (newHVState) {
-        HV_Power_State = HV_Power_State_On;
-    } else{
-        HV_Power_State = HV_Power_State_Off;
-    }
+    // Same as CAN_Msg_BMU_HV_Power_State_Callback: set the state, then tell the FSM
+    HV_Power_State = newHVState ? HV_Power_State_On : HV_Power_State_Off;
+    fsmSendEvent(&VCUFsmHandle, newHVState ? EV_CAN_Receive_HV : EV_Hv_Disable, portMAX_DELAY);
+    COMMAND_OUTPUT("HV state set to %s\n", newHVState ? "enabled" : "disabled");
 
     return pdFALSE;
 }
 static const CLI_Command_Definition_t hvStateCommandDefinition =
 {
-    "hv",
-    "hv <enable|disable>:\r\n Send hv state change event, and set hv state\r\n",
+    "hvState",
+    "hvState <enable|disable>:\r\n Fake the BMU saying HV is on|off\r\n",
     fakeHVStateChange,
     1 /* Number of parameters */
 };
@@ -508,18 +475,130 @@ static const CLI_Command_Definition_t invParamWriteCommandDefinition =
     2 /* Number of parameters */
 };
 
+/* COMMAND_OUTPUT overwrites the buffer, so these print once per call */
+BaseType_t calShow(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    COMMAND_OUTPUT("Throttle A %lu-%lu, B %lu-%lu (%s)\n",
+                   calibration.throttleALow, calibration.throttleAHigh,
+                   calibration.throttleBLow, calibration.throttleBHigh,
+                   !THROTTLE_CALIBRATION_USE_EEPROM ? "static" : isCalibrationValid() ? "EEPROM" : "NOT CALIBRATED");
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calShowCommandDefinition =
+{
+    "calShow",
+    "calShow:\r\n Show the throttle limits in use (raw ADC)\r\n",
+    calShow,
+    0 /* Number of parameters */
+};
+
+BaseType_t calThrottle(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    BaseType_t paramLen;
+    const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
+
+    if (STR_EQ(param, "released", paramLen)) {
+        const char *error = calibrationCaptureReleased();
+        if (error != NULL) {
+            COMMAND_OUTPUT("Failed: %s\n", error);
+        } else {
+            COMMAND_OUTPUT("Released captured, now hold the pedal down and run calThrottle pressed\n");
+        }
+    } else if (STR_EQ(param, "pressed", paramLen)) {
+        const char *error = calibrationCapturePressed();
+        if (error != NULL) {
+            COMMAND_OUTPUT("Failed: %s\n", error);
+        } else {
+            COMMAND_OUTPUT("Throttle calibration saved, check it with calShow\n");
+        }
+    } else {
+        COMMAND_OUTPUT("Usage: calThrottle <released|pressed>\n");
+    }
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calThrottleCommandDefinition =
+{
+    "calThrottle",
+    "calThrottle <released|pressed>:\r\n Calibrate the throttle, released first, EM off\r\n",
+    calThrottle,
+    1 /* Number of parameters */
+};
+
+BaseType_t calSet(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    Calibration_t newCalibration;
+    uint32_t *limits[] = { &newCalibration.throttleALow, &newCalibration.throttleAHigh,
+                           &newCalibration.throttleBLow, &newCalibration.throttleBHigh };
+
+    for (int i = 0; i < 4; i++) {
+        BaseType_t paramLen;
+        const char * param = FreeRTOS_CLIGetParameter(commandString, i + 1, &paramLen);
+        if (sscanf(param, "%lu", limits[i]) != 1) {
+            COMMAND_OUTPUT("Failed: limits must be raw ADC numbers\n");
+            return pdFALSE;
+        }
+    }
+
+    const char *error = calibrationSave(&newCalibration);
+    if (error != NULL) {
+        COMMAND_OUTPUT("Failed: %s\n", error);
+    } else {
+        COMMAND_OUTPUT("Throttle calibration saved, check it with calShow\n");
+    }
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calSetCommandDefinition =
+{
+    "calSet",
+    "calSet <A low> <A high> <B low> <B high>:\r\n Save throttle limits (raw ADC), EM off\r\n",
+    calSet,
+    4 /* Number of parameters */
+};
+
+BaseType_t calErase(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    const char *error = calibrationErase();
+    if (error != NULL) {
+        COMMAND_OUTPUT("Failed: %s\n", error);
+    } else {
+        COMMAND_OUTPUT("Throttle calibration erased, EM is blocked until calThrottle or calSet is run\n");
+    }
+
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t calEraseCommandDefinition =
+{
+    "calErase",
+    "calErase:\r\n Erase the saved throttle calibration, EM off\r\n",
+    calErase,
+    0 /* Number of parameters */
+};
+
 HAL_StatusTypeDef stateMachineMockInit()
 {
-    if (FreeRTOS_CLIRegisterCommand(&throttleABCommandDefinition) != pdPASS) {
+    if (FreeRTOS_CLIRegisterCommand(&calShowCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
-    if (FreeRTOS_CLIRegisterCommand(&brakePressureCommandDefinition) != pdPASS) {
+    if (FreeRTOS_CLIRegisterCommand(&calThrottleCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
-    if (FreeRTOS_CLIRegisterCommand(&throttleCommandDefinition) != pdPASS) {
+    if (FreeRTOS_CLIRegisterCommand(&calSetCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
-    if (FreeRTOS_CLIRegisterCommand(&fakeHvToggleCommandDefinition) != pdPASS) {
+    if (FreeRTOS_CLIRegisterCommand(&calEraseCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&fakeButtonCommandDefinition) != pdPASS) {
+        return HAL_ERROR;
+    }
+    if (FreeRTOS_CLIRegisterCommand(&vcuStatusCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&emToggleCommandDefinition) != pdPASS) {
@@ -532,9 +611,6 @@ HAL_StatusTypeDef stateMachineMockInit()
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&mcOnOffCommandDefinition) != pdPASS) {
-        return HAL_ERROR;
-    }
-    if (FreeRTOS_CLIRegisterCommand(&brakePositionCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&debugUartOverCanCommandDefinition) != pdPASS) {
