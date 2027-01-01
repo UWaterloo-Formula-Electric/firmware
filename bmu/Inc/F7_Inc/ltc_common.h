@@ -17,7 +17,7 @@
 // Time for a single shot S-ADC conversion to finish: ADSV, or ADCV with RD = 1 (C-ADC and S-ADC together). 8 ms
 // typical, and the slowest S-ADC update rate (110 Hz) makes it up to 9.1 ms (Table 2)
 #define SADC_CONVERSION_DELAY_MS 10
-#define MUX_MEASURE_DELAY_US  1 // Time for Mux to switch
+#define MUX_MEASURE_DELAY_US  50 // Time for the mux to switch. A select line needs about 20 us to rise with its 100k pull-up
 
 #define PEC_INIT_VAL 0x0010
 

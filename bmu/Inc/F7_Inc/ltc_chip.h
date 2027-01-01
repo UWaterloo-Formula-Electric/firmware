@@ -86,6 +86,12 @@
 #define OPEN_WIRE_HEALTHY_ON_RATIO  0.896f
 #define OPEN_WIRE_HEALTHY_OFF_RATIO 1.000f
 #define OPEN_WIRE_STRAY_RATIO       0.01f
+// No healthy cell reads below 0V
+// adbms chips get supply current through bottomm and top taps. First/last cell will therefore do this when one of these is open
+#define OPEN_SUPPLY_TAP_MAX_V       (-0.1f)
+// Balancing switch that is stuck on shorts S pin of the cell. Basically S will read close to 0 but C will still be right
+#define STUCK_SWITCH_MAX_RATIO      0.2f
+#define STUCK_SWITCH_MIN_CELL_V     2.0f
 
 // Set to 1 to skip the cells in NO_DISCHARGE_CELLS (ltc_chip.c) in the open wire check and never balance them, for
 // cells whose bleed resistors are removed
@@ -243,7 +249,6 @@ HAL_StatusTypeDef batt_start_ADSV_conversion(void);
 HAL_StatusTypeDef batt_set_disharge_timer(DischargeTimerLength length);
 
 HAL_StatusTypeDef batt_init();
-HAL_StatusTypeDef balanceTest();
 
 /*
  * Lock around a run of AMS transactions, so the battery task and CLI commands don't interleave on the isoSPI chain

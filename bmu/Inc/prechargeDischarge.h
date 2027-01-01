@@ -19,9 +19,15 @@ typedef enum PCDC_Notifications_t {
 
 #define DISCHARGE_MEASURE_PERIOD_MS 100
 #define DISCHARGE_DONE_BUS_VOLTAGE (0.2F)
+// Rules want bus below 60 V within 5s, by now its long done
+#define DISCHARGE_TIMEOUT_MS 30000
+// Low enough at the timeout to count as discharged
+#define DISCHARGE_TIMEOUT_MAX_BUS_VOLTAGE (10.0F)
 
 #define ZERO_CURRENT_MAX_AMPS (0.1)
 #define CONTACTOR_OPEN_ZERO_CURRENT_TIMEOUT_MS 50
+// Only current readings from this long after the warning count
+#define ZERO_CURRENT_READING_MIN_DELAY_MS 10
 
 /*
  * Precharge constants
@@ -75,5 +81,11 @@ typedef enum PCDC_Notifications_t {
 
 // Set to 0 to skip the IBus checks in precharge steps 4 and 5 (e.g. shunt not reading)
 #define PRECHARGE_CURRENT_CHECK_ENABLED (1)
+
+/// Set from CLI so precharge works on HIL
+extern bool HITL_Precharge_Mode;
+
+void sendPcdcCommand(PCDC_Notifications_t command);
+bool isPrechargeStillWanted(void);
 
 #endif /* end of include guard: PRECHARGEDISCHARGE_H */
