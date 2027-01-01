@@ -8,13 +8,18 @@
 #include "drive_by_wire_mock.h"
 #include "motorController.h"
 #include "generalErrorHandler.h"
+#include "watchdog.h"
 #include "vcu_F7_can.h"
 
 void vApplicationStackOverflowHook( TaskHandle_t xTask,
                                     signed char *pcTaskName )
 {
+
+    taskDISABLE_INTERRUPTS();
     HAL_GPIO_WritePin(ERROR_LED_PORT, ERROR_LED_PIN, GPIO_PIN_SET);
     printf("Stack overflow for task %s\n", pcTaskName);
+    while (1) {
+    }
 }
 
 
@@ -45,5 +50,7 @@ void userInit()
     if (initMotorControllerSettings() != HAL_OK) {
       Error_Handler();
     }
+
+    watchdogRefresh();
 }
 
