@@ -13,9 +13,9 @@
 #include "endurance_mode.h"
 #include "bsp.h"
 #include "motorController.h"
+#include "boardMonitor.h"
 #include "traction_control.h"
 
-extern osThreadId driveByWireHandle;
 extern uint32_t brakeThrottleSteeringADCVals[NUM_ADC_CHANNELS];
 
 BaseType_t debugUartOverCan(char *writeBuffer, size_t writeBufferLength,
@@ -40,16 +40,11 @@ BaseType_t pduMCsOnOffMock(char *writeBuffer, size_t writeBufferLength,
     const char * param = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
 
     if (STR_EQ(param, "on", paramLen)) {
-        xTaskNotify( driveByWireHandle,
-                            (1<<NTFY_MCs_ON),
-                            eSetBits );
+        fakeInverterPower(true);
     } else if (STR_EQ(param, "off", paramLen)) {
-        xTaskNotify( driveByWireHandle,
-                            (1<<NTFY_MCs_OFF),
-                            eSetBits );
+        fakeInverterPower(false);
     } else {
         COMMAND_OUTPUT("Unknown parameter\n");
-        return pdFALSE;
     }
 
     return pdFALSE;
@@ -57,7 +52,7 @@ BaseType_t pduMCsOnOffMock(char *writeBuffer, size_t writeBufferLength,
 static const CLI_Command_Definition_t mcOnOffCommandDefinition =
 {
     "mc",
-    "mc <on|off>:\r\n Send notify that MCs are on|off (normal sent by PDU)\r\n",
+    "mc <on|off>:\r\n Fake the PDU saying the inverter is on|off\r\n",
     pduMCsOnOffMock,
     1 /* Number of parameters */
 };
@@ -66,9 +61,9 @@ BaseType_t getThrottle(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
     float throttle = 0;
-    ThrottleFailure_t failure;
-    ThrottleStatus_t rc = getNewThrottle(&throttle, &failure);
-    COMMAND_OUTPUT("Throttle %f, status (%s), failure reason %d\n", throttle, rc==THROTTLE_OK?"OK":"FAIL", failure);
+    ThrottleFailure_t failure = getThrottlePositionPercent(&throttle);
+    COMMAND_OUTPUT("Throttle %f, status (%s), failure reason %d\n", throttle,
+                   failure == THROTTLE_FAIL_NONE ? "OK" : "FAIL", failure);
 
     return pdFALSE;
 }
@@ -167,6 +162,20 @@ static const CLI_Command_Definition_t getADCInputsCommandDefinition =
     0 /* Number of parameters */
 };
 
+BaseType_t boardStatus(char *writeBuffer, size_t writeBufferLength,
+                       const char *commandString)
+{
+    printBoardStatus();
+    return pdFALSE;
+}
+static const CLI_Command_Definition_t boardStatusCommandDefinition =
+{
+    "boardStatus",
+    "boardStatus:\r\n Show the 12V input, sensor supplies and fused outputs\r\n",
+    boardStatus,
+    0 /* Number of parameters */
+};
+
 BaseType_t fakeButton(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
@@ -254,7 +263,7 @@ static const CLI_Command_Definition_t vcuStatusCommandDefinition =
 BaseType_t fakeEM_Toggle(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    fsmSendEventISR(&VCUFsmHandle, EV_EM_Toggle);
+    fsmSendEvent(&VCUFsmHandle, EV_EM_Toggle, portMAX_DELAY);
     return pdFALSE;
 }
 static const CLI_Command_Definition_t emToggleCommandDefinition =
@@ -281,15 +290,7 @@ BaseType_t fakeHVStateChange(char *writeBuffer, size_t writeBufferLength,
         return pdFALSE;
     }
 
-    // The FSM goes fatal if it is told HV is on twice
-    if (newHVState == (HV_Power_State == HV_Power_State_On)) {
-        COMMAND_OUTPUT("HV state is already %s\n", newHVState ? "enabled" : "disabled");
-        return pdFALSE;
-    }
-
-    // Same as CAN_Msg_BMU_HV_Power_State_Callback: set the state, then tell the FSM
-    HV_Power_State = newHVState ? HV_Power_State_On : HV_Power_State_Off;
-    fsmSendEvent(&VCUFsmHandle, newHVState ? EV_CAN_Receive_HV : EV_Hv_Disable, portMAX_DELAY);
+    fakeHvState(newHVState);
     COMMAND_OUTPUT("HV state set to %s\n", newHVState ? "enabled" : "disabled");
 
     return pdFALSE;
@@ -327,65 +328,37 @@ BaseType_t torqueDemandMaxCommand(char *writeBuffer, size_t writeBufferLength,
     BaseType_t paramLen;
     const char * torqueMaxString = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
 
-    uint64_t maxTorqueDemand;
-    sscanf(torqueMaxString, "%llu", &maxTorqueDemand);
-
-    if(maxTorqueDemand > MAX_MOTOR_TORQUE_NM){
-        COMMAND_OUTPUT("Max torque input out of range, must be between 0 and 231Nm");
-    }else{
-        setTorqueLimit(maxTorqueDemand);    
-        COMMAND_OUTPUT("Setting max torque demand to %llu (Nm)\n", maxTorqueDemand); 
+    uint32_t maxTorqueDemand;
+    if (sscanf(torqueMaxString, "%lu", &maxTorqueDemand) != 1 || maxTorqueDemand > MAX_MOTOR_TORQUE_NM) {
+        COMMAND_OUTPUT("Max torque must be between 0 and %d Nm, nothing changed\n", MAX_MOTOR_TORQUE_NM);
+        return pdFALSE;
     }
+
+    setUserTorqueLimit(maxTorqueDemand);
+    COMMAND_OUTPUT("Max torque limited to %lu Nm until the VCU restarts\n", maxTorqueDemand);
     return pdFALSE;
 }
 static const CLI_Command_Definition_t torqueDemandMaxCommandDefinition =
 {
     "maxTorque",
-    "maxTorque <maxTorque>:\r\n  Set max torque demand (Nm)\r\n",
+    "maxTorque <maxTorque>:\r\n  Limit the max torque demand (Nm) until the next restart\r\n",
     torqueDemandMaxCommand,
-    1 /* Number of parameters */
-};
-
-BaseType_t speedLimitCommand(char *writeBuffer, size_t writeBufferLength,
-                       const char *commandString)
-{
-    BaseType_t paramLen;
-    const char * speedMaxString = FreeRTOS_CLIGetParameter(commandString, 1, &paramLen);
-
-    uint64_t speedLimitMax;
-    sscanf(speedMaxString, "%llu", &speedLimitMax);
-
-    setForwardSpeedLimit(speedLimitMax);
-
-    COMMAND_OUTPUT("Setting max speed to %llu (rpm)\n", speedLimitMax);
-
-    return pdFALSE;
-}
-static const CLI_Command_Definition_t speedLimitCommandDefinition =
-{
-    "speedLimit",
-    "speedLimit <maxSpeed>:\r\n  Set max speed (rpm)\r\n",
-    speedLimitCommand,
     1 /* Number of parameters */
 };
 
 BaseType_t mcInitCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
 {
-    HAL_StatusTypeDef rc = mcInit();
-    if (rc != HAL_OK) {
-        ERROR_PRINT("Failed to start motor controllers\n");
-        return rc;
-    }
-
-    COMMAND_OUTPUT("MCs Inited\n");
+    // The return value of a command is not a status: anything but pdFALSE gets it called again
+    HAL_StatusTypeDef rc = mcInit(getTorqueBlockCount());
+    COMMAND_OUTPUT(rc == HAL_OK ? "Inverter is ready\n" : "Inverter did not get ready, see vcuStatus\n");
 
     return pdFALSE;
 }
 static const CLI_Command_Definition_t mcInitCommandDefinition =
 {
     "mcInit",
-    "mcInit :\r\n  Start motor controllers\r\n",
+    "mcInit :\r\n  Wait until the inverter responds and has released its lockout (up to 10 s)\r\n",
     mcInitCommand,
     0 /* Number of parameters */
 };
@@ -628,7 +601,7 @@ HAL_StatusTypeDef stateMachineMockInit()
     if (FreeRTOS_CLIRegisterCommand(&torqueDemandMaxCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
-    if (FreeRTOS_CLIRegisterCommand(&speedLimitCommandDefinition) != pdPASS) {
+    if (FreeRTOS_CLIRegisterCommand(&boardStatusCommandDefinition) != pdPASS) {
         return HAL_ERROR;
     }
     if (FreeRTOS_CLIRegisterCommand(&mcInitCommandDefinition) != pdPASS) {

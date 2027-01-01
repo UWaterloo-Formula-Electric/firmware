@@ -25,13 +25,7 @@ typedef enum VCU_States_t {
     STATE_ANY, // Must be the last state
 } VCU_States_t;
 
-char VCU_States_String[][20]={
-    "Self Check", 
-    "HV Disable",
-    "HV Enable",
-    "Em Enable", 
-    "Failure Fatal"
-};
+extern const char VCU_States_String[][20];
 
 typedef enum VCU_Events_t {
     EV_Init = 0,
@@ -46,7 +40,7 @@ typedef enum VCU_Events_t {
     EV_Throttle_Failure,
     EV_Fatal,
     EV_Brake_Position_Fault,
-    EV_Inv_Fault_HV_Off,    // From InvCommandTask, throttle or torque request fault: ask the BMU to turn HV off
+    EV_Inv_Fault_HV_Off,    // From InvCommandTask, pedal sensor or torque request fault: ask the BMU to turn HV off
     EV_BTN_Regen_Toggle,
     EV_BTN_Cooling_Toggle,
     EV_ANY, // Must be the last event
@@ -62,17 +56,16 @@ typedef enum EM_Enable_Fail_t {
     EM_FAIL_BRAKE_NOT_PRESSED = 3,
     EM_FAIL_HV_NOT_ENABLED = 4,
     EM_FAIL_PDU_NO_RESPONSE = 5,
-    EM_FAIL_PDU_UNEXPECTED_REPLY = 6,
+    // 6 was an unexpected reply from the PDU, no longer sent
     EM_FAIL_NOT_CALIBRATED = 7,
     EM_FAIL_INVERTER_LOCKOUT = 8,
+    EM_FAIL_STOPPED_WHILE_STARTING = 9, // HV went off or a fatal fault came in while the inverter was starting
 } EM_Enable_Fail_t;
 
-// VCU_SM_ERROR (code 64). 2 was HV pressed while faulted, no longer sent
+// VCU_SM_ERROR (code 64). No longer sent: 1 HV on twice, 2 HV pressed while faulted, 6 HV pressed during self check
 typedef enum VCU_SM_Error_t {
     SM_ERROR_EVENT_WHILE_FATAL = 0,
-    SM_ERROR_HV_ON_TWICE = 1,
     SM_ERROR_EM_PRESSED_HV_OFF = 3,
-    SM_ERROR_HV_PRESSED_SELF_CHECK = 6,
     SM_ERROR_MOTOR_STOP_FAILED = 7,
 } VCU_SM_Error_t;
 

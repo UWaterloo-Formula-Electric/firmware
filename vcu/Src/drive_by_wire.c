@@ -30,6 +30,7 @@
 #include "traction_control.h"
 
 #define DRIVE_BY_WIRE_TASK_ID 1
+#define FSM_EVENT_QUEUE_LENGTH 16
 
 /*********************************************************************************************************************/
 /*-------------------------------------------------Global variables--------------------------------------------------*/
@@ -37,29 +38,43 @@
 
 FSM_Handle_Struct VCUFsmHandle;
 
+const char VCU_States_String[][20] = {
+    "Self Check",
+    "HV Disable",
+    "HV Enable",
+    "Em Enable",
+    "Failure Fatal"
+};
+
+extern uint8_t wdReset;
+
 uint32_t runSelfTests(uint32_t event);
 uint32_t EM_Enable(uint32_t event);
 uint32_t EM_Fault(uint32_t event);
 static uint32_t DefaultTransition(uint32_t event);
 
-HAL_StatusTypeDef MotorStart(EM_Enable_Fail_t *failReason);
+static HAL_StatusTypeDef MotorStart(uint32_t torqueBlocksAtStart, EM_Enable_Fail_t *failReason);
 HAL_StatusTypeDef MotorStop();
 
-#define BUZZER_LENGTH_MS 2000
+#define BUZZER_LENGTH_MS 2000           // EV.10.7.2: 1 to 3 s
+#define BUZZER_TIMER_SEND_TIMEOUT_MS 10
 #define EM_BUTTON_RATE_LIMIT_MS 1000  // prevents multiple button presses within this duration
 
 
 // TODO: can definitely be optimized later
 static uint32_t sendHvToggle(uint32_t event);
 static uint32_t sendHvOffAfterFault(uint32_t event);
-static uint32_t sendEmToggle(uint32_t event);
+static uint32_t handleEmButton(uint32_t event);
 static uint32_t processHvState(uint32_t event);
 static uint32_t fatalTransition(uint32_t event);
 static uint32_t toggleTC(uint32_t event);
 static uint32_t toggleEnduranceMode(uint32_t event);
 static uint32_t toggleRegenMode(uint32_t event);
 static uint32_t toggleCooling(uint32_t event);
-static uint32_t ignoreButton(uint32_t event);
+static uint32_t ignoreEvent(uint32_t event);
+static void clearDriveModes(void);
+static void startBuzzer(void);
+static void stopBuzzer(void);
 static void buzzerTimerCallback(TimerHandle_t timer);
 static int sendHVToggleMsg(void);
 static int sendEMToggleMsg(void);
@@ -68,40 +83,37 @@ static int sendTCToggleMsg(void);
 static int sendCoolingToggleMsg(void);
 
 static TimerHandle_t buzzerSoundTimer;
-static bool TC_on = false;
-static bool endurance_on = false;
 static bool sentFatalDTC = false;
-static bool buzzerTimerStarted = false;
-static bool isPendingHvResponse = false;
+static volatile bool isPendingHvResponse = false;
 
-// TODO: clean up this state machine
 Transition_t transitions[] = {
+    { STATE_ANY, EV_BTN_Cooling_Toggle, &toggleCooling},
     { STATE_Self_Check, EV_Init, &runSelfTests },
-    { STATE_HV_Disable, EV_Hv_Disable, &EM_Fault },
-    { STATE_HV_Disable, EV_Brake_Pressure_Fault, &EM_Fault },
-    { STATE_HV_Disable, EV_Brake_Position_Fault, &EM_Fault },
-    { STATE_HV_Disable, EV_Throttle_Failure, &EM_Fault },
-    { STATE_HV_Enable, EV_EM_Toggle, &EM_Enable },
-    { STATE_HV_Enable, EV_Hv_Disable, & EM_Fault},
-    { STATE_EM_Enable, EV_Hv_Disable, &EM_Fault },
-    { STATE_EM_Enable, EV_Brake_Pressure_Fault, &EM_Fault },
-    { STATE_EM_Enable, EV_Brake_Position_Fault, &EM_Fault },
-    { STATE_EM_Enable, EV_Throttle_Failure, &EM_Fault },
-    { STATE_EM_Enable, EV_EM_Toggle, &EM_Fault },
-    { STATE_ANY, EV_BTN_Cooling_Toggle, &toggleCooling},    // Above the fatal row so it still works after a fault
+    { STATE_Self_Check, EV_Fatal, &runSelfTests },
+    { STATE_Self_Check, EV_ANY, &ignoreEvent },
+    { STATE_Failure_Fatal, EV_BTN_HV_Toggle, &sendHvToggle },   // Only to turn HV off
+    { STATE_Failure_Fatal, EV_Init, &ignoreEvent },             // If EV_Fatal got in first
     { STATE_Failure_Fatal, EV_ANY, &fatalTransition },
-    { STATE_ANY, EV_CAN_Receive_HV, &processHvState},       
-    { STATE_ANY, EV_BTN_HV_Toggle, &sendHvToggle},
+
+    { STATE_ANY, EV_Hv_Disable, &EM_Fault },
+    { STATE_ANY, EV_Brake_Pressure_Fault, &EM_Fault },
+    { STATE_ANY, EV_Brake_Position_Fault, &EM_Fault },
+    { STATE_ANY, EV_Throttle_Failure, &EM_Fault },
+    { STATE_ANY, EV_Fatal, &EM_Fault },
+    { STATE_ANY, EV_CAN_Receive_HV, &processHvState},
     { STATE_ANY, EV_Inv_Fault_HV_Off, &sendHvOffAfterFault}, // From InvCommandTask
-    { STATE_ANY, EV_BTN_EM_Toggle, &sendEmToggle},          
+    { STATE_ANY, EV_BTN_HV_Toggle, &sendHvToggle},
+    { STATE_ANY, EV_BTN_EM_Toggle, &handleEmButton},
+    { STATE_HV_Enable, EV_EM_Toggle, &EM_Enable },          // EV_EM_Toggle: from the emToggle debug command
+    { STATE_EM_Enable, EV_EM_Toggle, &EM_Fault },
+    { STATE_HV_Disable, EV_EM_Toggle, &ignoreEvent },
     { STATE_EM_Enable, EV_BTN_TC_Toggle, &toggleTC},        
     { STATE_EM_Enable, EV_BTN_Endurance_Mode_Toggle, &toggleEnduranceMode},    
     { STATE_EM_Enable, EV_BTN_Regen_Toggle, &toggleRegenMode},
     // Only used in EM Enable. Without these a press in any other state would reach DefaultTransition, which is fatal
-    { STATE_ANY, EV_BTN_TC_Toggle, &ignoreButton},
-    { STATE_ANY, EV_BTN_Endurance_Mode_Toggle, &ignoreButton},
-    { STATE_ANY, EV_BTN_Regen_Toggle, &ignoreButton},
-    { STATE_ANY, EV_Fatal, &EM_Fault },
+    { STATE_ANY, EV_BTN_TC_Toggle, &ignoreEvent},
+    { STATE_ANY, EV_BTN_Endurance_Mode_Toggle, &ignoreEvent},
+    { STATE_ANY, EV_BTN_Regen_Toggle, &ignoreEvent},
     { STATE_ANY, EV_ANY, &DefaultTransition}
 };
 
@@ -119,18 +131,13 @@ HAL_StatusTypeDef driveByWireInit()
     init.EV_ANY = EV_ANY;
     init.transitions = transitions;
     init.transitionTableLength = TRANS_COUNT(transitions);
-    init.eventQueueLength = 5;
+    init.eventQueueLength = FSM_EVENT_QUEUE_LENGTH;
     init.watchdogTaskId = DRIVE_BY_WIRE_TASK_ID;
     if (fsmInit(STATE_Self_Check, &init, &VCUFsmHandle) != HAL_OK) {
         ERROR_PRINT("Failed to init drive by wire fsm\n");
         return HAL_ERROR;
     }
 
-        if (canStart(&CAN_HANDLE) != HAL_OK)
-    {
-        ERROR_PRINT("Failed to start CAN!\n");
-        Error_Handler();
-    }
 
     buzzerSoundTimer = xTimerCreate("BuzzerTimer",
                                     pdMS_TO_TICKS(BUZZER_LENGTH_MS),
@@ -177,6 +184,10 @@ HAL_StatusTypeDef startDriveByWire()
 uint32_t runSelfTests(uint32_t event)
 {
     // TODO: Run some tests
+
+    // If only this board reset then inverter can still bbe on
+    EM_Power_State_Request = EM_Power_State_Request_Off;
+    sendCAN_VCU_EM_Power_State_Request();
     
     if (brakeAndThrottleStart() != HAL_OK)
     {
@@ -184,103 +195,90 @@ uint32_t runSelfTests(uint32_t event)
         return EM_Fault(EV_Throttle_Failure);
     }
 
-    return STATE_HV_Disable;
+    if (event == EV_Fatal) {
+        return EM_Fault(event);
+    }
+
+    if (wdReset) {
+        ERROR_PRINT("The watchdog reset the VCU, staying off until a power cycle\n");
+        blockTorque();
+        return STATE_Failure_Fatal;
+    }
+
+    return getHvEnableState() ? STATE_HV_Enable : STATE_HV_Disable;
+}
+
+/*
+ * EV.10.6.2 needs HV on and brake held, other stuff is so torque cant come on by itself
+ */
+static bool checkEmConditions(EM_Enable_Fail_t *failReason)
+{
+    if (!getHvEnableState()) {
+        DEBUG_PRINT("Failed to em enable, not HV enabled\n");
+        *failReason = EM_FAIL_HV_NOT_ENABLED;
+    } else if (!checkBPSState()) {
+        DEBUG_PRINT("Failed to em enable, bps fault\n");
+        *failReason = EM_FAIL_BPS_STATE;
+    } else if (!(getBrakePressure() > MIN_BRAKE_PRESSURE_PSI)) {
+        DEBUG_PRINT("Failed to em enable, brake pressure low (%d)\n", getBrakePressure());
+        *failReason = EM_FAIL_LOW_BRAKE_PRESSURE;
+    } else if (!isBrakePressed()) {
+        DEBUG_PRINT("Failed to em enable, brake is not pressed\n");
+        *failReason = EM_FAIL_BRAKE_NOT_PRESSED;
+    } else if (!isCalibrationValid()) {
+        DEBUG_PRINT("Failed to em enable, throttle not calibrated\n");
+        *failReason = EM_FAIL_NOT_CALIBRATED;
+    } else if (!throttleIsZero()) {
+        DEBUG_PRINT("Failed to em enable, non-zero throttle\n");
+        *failReason = EM_FAIL_THROTTLE_NOT_ZERO;
+    } else {
+        return true;
+    }
+
+    return false;
 }
 
 uint32_t EM_Enable(uint32_t event)
 {
-    bool hvEnable = getHvEnableState();
-    uint32_t state = STATE_EM_Enable;
-
-    // TODO: reintroduce this once brake pressure reading is validated and calibrated!
-    // These brake pressure checks were commented out as the sensor was not connected at 2024 Hybrid. They should be reintroduced.
-    bool bpsState = checkBPSState();
-    float brakePressure = getBrakePressure();
-    if (!bpsState) {
-        DEBUG_PRINT("Failed to em enable, bps fault\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_BPS_STATE);
-        state = STATE_HV_Enable;
-    } else if (!(brakePressure > MIN_BRAKE_PRESSURE_PSI)) {
-        DEBUG_PRINT("Failed to em enable, brake pressure low (%f)\n", brakePressure);
-        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_LOW_BRAKE_PRESSURE);
-        state = STATE_HV_Enable;
-    } else if (!isCalibrationValid()) {
-        DEBUG_PRINT("Failed to em enable, throttle not calibrated\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_NOT_CALIBRATED);
-        state = STATE_HV_Enable;
-    } else if (!(throttleIsZero())) {
-        DEBUG_PRINT("Failed to em enable, non-zero throttle\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_THROTTLE_NOT_ZERO);
-        state = STATE_HV_Enable;
-    } else if (!isBrakePressed()) {
-        DEBUG_PRINT("Failed to em enable, brake is not pressed\n");
-        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_BRAKE_NOT_PRESSED);
-        state = STATE_HV_Enable;
-    } else if (!hvEnable) {
-        sendDTC_WARNING_EM_ENABLE_FAILED(EM_FAIL_HV_NOT_ENABLED);
-        DEBUG_PRINT("Failed to em enable, not HV enabled\n");
-        state = STATE_HV_Disable;
-    }
-
-    if (state != STATE_EM_Enable) {
-        EM_State = (state == STATE_EM_Enable)?EM_State_On:EM_State_Off;
-        sendCAN_VCU_EM_State();
-        return state;
-    }
-
-    DEBUG_PRINT("Trans to em enable\n");
-    HAL_StatusTypeDef rc;
+    const uint32_t torqueBlocksAtStart = getTorqueBlockCount();
     EM_Enable_Fail_t failReason;
-    rc = MotorStart(&failReason);
-    if (rc != HAL_OK) {
-        ERROR_PRINT("Failed to turn on motors\n");
-        if (rc == HAL_TIMEOUT) {
-            sendDTC_WARNING_EM_ENABLE_FAILED(failReason);
-            state = STATE_HV_Enable;
-        } else {
-            sendDTC_FATAL_EM_ENABLE_FAILED(failReason);
-            state = STATE_Failure_Fatal;
+    bool enabled = false;
+
+    if (checkEmConditions(&failReason)) {
+        DEBUG_PRINT("Trans to em enable\n");
+        if (MotorStart(torqueBlocksAtStart, &failReason) == HAL_OK) {
+            if (checkEmConditions(&failReason)) {
+                enabled = allowTorque(torqueBlocksAtStart);
+                failReason = EM_FAIL_STOPPED_WHILE_STARTING;
+            }
+            if (!enabled && MotorStop() != HAL_OK) {
+                ERROR_PRINT("Failed to turn the inverter back off\n");
+            }
         }
     }
 
-	endurance_mode_EM_callback();
-
-    EM_State = (state == STATE_EM_Enable)?EM_State_On:EM_State_Off;
+    EM_State = enabled ? EM_State_On : EM_State_Off;
     sendCAN_VCU_EM_State();
 
-    if (state == STATE_EM_Enable)
-    {
-        /* Only ring buzzer when going to motors enabled */
-        DEBUG_PRINT("Kicking off buzzer\n");
-        if (!buzzerTimerStarted)
-        {
-            if (xTimerStart(buzzerSoundTimer, 100) != pdPASS)
-            {
-                ERROR_PRINT("Failed to start buzzer timer\n");
-                Error_Handler();
-            }
-
-            buzzerTimerStarted = true;
-            BUZZER_ENABLE;
-        }
+    if (!enabled) {
+        sendDTC_WARNING_EM_ENABLE_FAILED(failReason);
+        return getHvEnableState() ? STATE_HV_Enable : STATE_HV_Disable;
     }
 
-    return state;
+    endurance_mode_EM_callback();
+    startBuzzer();
+    return STATE_EM_Enable;
 }
 
 uint32_t EM_Fault(uint32_t event)
 {
-    int newState = STATE_Failure_Fatal;
-    int currentState = fsmGetState(&VCUFsmHandle);
+    uint32_t newState = STATE_Failure_Fatal;
+    const uint32_t currentState = fsmGetState(&VCUFsmHandle);
+
+    blockTorque();
     
     EMFaultEvent = event;
     sendCAN_VCU_EM_Fault();
-
-    if (fsmGetState(&VCUFsmHandle) == STATE_Failure_Fatal) {
-        DEBUG_PRINT("EM Fault, already in fatal failure state\n");
-        return STATE_Failure_Fatal;
-    }
-
 
     switch (event) {
         case EV_Brake_Pressure_Fault:
@@ -306,34 +304,16 @@ uint32_t EM_Fault(uint32_t event)
             break;
         case EV_Hv_Disable:
             {
-                if (currentState == STATE_HV_Enable) {
-                    DEBUG_PRINT("HV Disable, staying in EM Disabled state\n");
-                } else {
-                    //disable TC
-                    disableRegen();
-                    disable_TC();
-                    DEBUG_PRINT("HV Disable, trans to EM Disabled\n");
-
-                    // TODO: decide whether the MC should be on/off when the CBRB is pressed.
-                    //       might be good for logging if we keep it on 
-                    // Turn off MC when CBRB pressed while in EM
-                    // if (MotorStop() != HAL_OK) {
-                    //    ERROR_PRINT("Failed to stop motors\n");
-                    // }
-
-                    EM_State = EM_State_Off;
-                    sendCAN_VCU_EM_State();
-                }
+                // TODO: decide whether the MC should be on/off when the CBRB is pressed.
+                //       might be good for logging if we keep it on. turned off bbelow
+                DEBUG_PRINT("HV Disable, trans to HV Disabled\n");
                 newState = STATE_HV_Disable;
             }
             break;
         case EV_EM_Toggle:
             {
                 DEBUG_PRINT("EM Toggle, trans to EM Disabled\n");
-                //disable TC
-                disableRegen();
-                disable_TC();
-                newState = STATE_HV_Enable;
+                newState = getHvEnableState() ? STATE_HV_Enable : STATE_HV_Disable;
             }
             break;
         case EV_Fatal:
@@ -351,7 +331,10 @@ uint32_t EM_Fault(uint32_t event)
             break;
     }
 
-    if (fsmGetState(&VCUFsmHandle) == STATE_EM_Enable) {
+    if (currentState == STATE_EM_Enable) {
+        clearDriveModes();
+        stopBuzzer();
+
         if (MotorStop() != HAL_OK) {
             ERROR_PRINT("Failed to stop motors\n");
             sentFatalDTC = true;
@@ -368,76 +351,77 @@ uint32_t EM_Fault(uint32_t event)
 
 static uint32_t DefaultTransition(uint32_t event)
 {
+    blockTorque();
     ERROR_PRINT("No transition function registered for state %lu, event %lu\n",
                 fsmGetState(&VCUFsmHandle), event);
 
     // Reads as state then event in decimal, e.g. 315 is state 3, event 15
     sendDTC_FATAL_VCU_F7_NoTransition(fsmGetState(&VCUFsmHandle) * 100 + event);
+    clearDriveModes();
+    stopBuzzer();
     if (MotorStop() != HAL_OK) {
         ERROR_PRINT("Failed to stop motors\n");
     }
     return STATE_Failure_Fatal;
 }
 
+/*
+ * Waits until PDU_ChannelStatus says the inverter is on (or off)
+ */
+static bool waitForInverterPower(bool on)
+{
+    const TickType_t startTick = xTaskGetTickCount();
+    const TickType_t timeout = pdMS_TO_TICKS(MOTOR_CONTROLLER_PDU_PowerOnOff_Timeout_MS);
+
+    while (isInverterPowered() != on) {
+        const TickType_t elapsed = xTaskGetTickCount() - startTick;
+        if (elapsed >= timeout) {
+            return false;
+        }
+        xTaskNotifyWait(0x00,       /* Don't clear any notification bits on entry. */
+                        UINT32_MAX, /* Reset the notification value to 0 on exit. */
+                        NULL,
+                        timeout - elapsed);
+    }
+
+    return true;
+}
+
 HAL_StatusTypeDef turnOnMotorController() {
-    uint32_t dbwTaskNotifications;
+    if (isInverterPowered()) {
+        DEBUG_PRINT("MCs are already on\n");
+        return HAL_OK;
+    }
 
     // Request PDU to turn on motor controllers
+    resetInverterStatus();
     EM_Power_State_Request = EM_Power_State_Request_On;
     sendCAN_VCU_EM_Power_State_Request();
 
-    // Wait for PDU to turn on MCs. An "off" here is a late reply to an earlier off request, so skip it
-    BaseType_t rc;
-    do {
-        rc = xTaskNotifyWait( 0x00,      /* Don't clear any notification bits on entry. */
-                     UINT32_MAX, /* Reset the notification value to 0 on exit. */
-                     &dbwTaskNotifications, /* Notified value pass out in
-                                          dbwTaskNotifications. */
-                     pdMS_TO_TICKS(MOTOR_CONTROLLER_PDU_PowerOnOff_Timeout_MS));  /* Timeout */
-    } while (rc != pdFALSE && dbwTaskNotifications == (1<<NTFY_MCs_OFF));
-
-    if (rc == pdFALSE) {
+    if (!waitForInverterPower(true)) {
         DEBUG_PRINT("Timed out waiting for mc on\n");
         return HAL_TIMEOUT;
-    } else if (dbwTaskNotifications & (1<<NTFY_MCs_ON)) {
-        DEBUG_PRINT("PDU has turned on MCs\n");
-    } else {
-        ERROR_PRINT("Got unexpected notification 0x%lX\n", dbwTaskNotifications);
-        return HAL_ERROR;
     }
 
+    DEBUG_PRINT("PDU has turned on MCs\n");
     return HAL_OK;
 }
 
 HAL_StatusTypeDef turnOffMotorControllers() {
-    uint32_t dbwTaskNotifications;
-
     // Request PDU to turn off motor controllers
     EM_Power_State_Request = EM_Power_State_Request_Off;
     sendCAN_VCU_EM_Power_State_Request();
 
-    // Wait for PDU to turn off MCs
-    BaseType_t rc = xTaskNotifyWait( 0x00,      /* Don't clear any notification bits on entry. */
-                     UINT32_MAX, /* Reset the notification value to 0 on exit. */
-                     &dbwTaskNotifications, /* Notified value pass out in
-                                          dbwTaskNotifications. */
-                     pdMS_TO_TICKS(MOTOR_CONTROLLER_PDU_PowerOnOff_Timeout_MS));  /* Timeout */
-
-    if (rc == pdFALSE) {
+    if (!waitForInverterPower(false)) {
         DEBUG_PRINT("Timed out waiting for mc off\n");
         return HAL_TIMEOUT;
-    } else if (dbwTaskNotifications & (1<<NTFY_MCs_OFF)) {
-        DEBUG_PRINT("PDU has turned off MCs\n");
-    } else {
-        ERROR_PRINT("Got unexpected notification 0x%lX\n", dbwTaskNotifications);
-        return HAL_ERROR;
     }
 
+    DEBUG_PRINT("PDU has turned off MCs\n");
     return HAL_OK;
 }
 
-// @param failReason Set to why it failed when this doesn't return HAL_OK
-HAL_StatusTypeDef MotorStart(EM_Enable_Fail_t *failReason)
+static HAL_StatusTypeDef MotorStart(uint32_t torqueBlocksAtStart, EM_Enable_Fail_t *failReason)
 {
     HAL_StatusTypeDef rc;
 
@@ -446,17 +430,18 @@ HAL_StatusTypeDef MotorStart(EM_Enable_Fail_t *failReason)
                               pdMS_TO_TICKS(MOTOR_START_TASK_WATCHDOG_TIMEOUT_MS));
 
     rc = turnOnMotorController();
-    if (rc == HAL_OK) {
-        rc = mcInit();
-        *failReason = EM_FAIL_INVERTER_LOCKOUT;
-
-        // The PDU ignores an on request while the inverter is already on, so if it was left on every later EM enable
-        // would time out waiting for the PDU
-        if (rc != HAL_OK && turnOffMotorControllers() != HAL_OK) {
-            ERROR_PRINT("Failed to turn the inverter back off, next EM enable may fail\n");
-        }
+    if (rc != HAL_OK) {
+        *failReason = EM_FAIL_PDU_NO_RESPONSE;
     } else {
-        *failReason = (rc == HAL_TIMEOUT) ? EM_FAIL_PDU_NO_RESPONSE : EM_FAIL_PDU_UNEXPECTED_REPLY;
+        rc = mcInit(torqueBlocksAtStart);
+        if (rc != HAL_OK) {
+            *failReason = (rc == HAL_TIMEOUT) ? EM_FAIL_INVERTER_LOCKOUT : EM_FAIL_STOPPED_WHILE_STARTING;
+        }
+    }
+
+    // Also if the PDU didn't answer, it could still turn the inverter on late
+    if (rc != HAL_OK && turnOffMotorControllers() != HAL_OK) {
+        ERROR_PRINT("Failed to turn the inverter back off\n");
     }
 
     // Change back timeout, on failure too: EM_Enable stays in HV Enable after a timeout
@@ -476,54 +461,45 @@ HAL_StatusTypeDef MotorStart(EM_Enable_Fail_t *failReason)
 HAL_StatusTypeDef MotorStop()
 {
     DEBUG_PRINT("Stopping motors\n");
+    blockTorque();
     watchdogTaskChangeTimeout(DRIVE_BY_WIRE_TASK_ID, pdMS_TO_TICKS(2*MOTOR_STOP_TASK_WATCHDOG_TIMEOUT_MS));
 
-    HAL_StatusTypeDef rc = sendDisableMC();
-    if (rc != HAL_OK) {
+    const HAL_StatusTypeDef disableRc = sendDisableMC();
+    if (disableRc != HAL_OK) {
         ERROR_PRINT("Failed to shutdown motor controllers\n");
-    } else {
-        rc = turnOffMotorControllers();
     }
+    const HAL_StatusTypeDef powerOffRc = turnOffMotorControllers();
 
     // Change back timeout, on failure too
     watchdogTaskChangeTimeout(DRIVE_BY_WIRE_TASK_ID,
                               pdMS_TO_TICKS(DRIVE_BY_WIRE_WATCHDOG_TIMEOUT_MS));
-    return rc;
+    return (disableRc != HAL_OK) ? disableRc : powerOffRc;
 }
 
 /*********************  Dash button and HV state handling **********************/
 static uint32_t sendHvToggle(uint32_t event)
 {
     const VCU_States_t current_state = fsmGetState(&VCUFsmHandle);
-    VCU_States_t new_state = STATE_HV_Disable;
 
-    switch (current_state)
+    if (current_state == STATE_Failure_Fatal && !getHvEnableState())
     {
-        case STATE_HV_Disable:  // fall through to STATE_EM_ENABLE
-        case STATE_HV_Enable:
-        case STATE_EM_Enable:
-        {
-            DEBUG_PRINT("Sending HV Toggle button event\n");
-            if (sendHVToggleMsg() != HAL_OK)
-            {
-                ERROR_PRINT("Failed to send HV Toggle button event!\n");
-                Error_Handler();
-            }
-
-            new_state = current_state;
-            break;
-        }
-        default:
-        {
-            DEBUG_PRINT("Fault: Unhandled State for sending HV Toggle\r\n");
-            sentFatalDTC = true;
-            sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_HV_PRESSED_SELF_CHECK);
-            new_state = STATE_Failure_Fatal;
-            break;
-        }
+        DEBUG_PRINT("HV button ignored, in a fatal state with HV off\n");
+        return current_state;
     }
 
-    return new_state;
+    if (current_state == STATE_EM_Enable)
+    {
+        blockTorque();
+    }
+
+    DEBUG_PRINT("Sending HV Toggle button event\n");
+    if (sendHVToggleMsg() != HAL_OK)
+    {
+        ERROR_PRINT("Failed to send HV Toggle button event!\n");
+        Error_Handler();
+    }
+
+    return current_state;
 }
 
 /*
@@ -566,7 +542,7 @@ void receivedHvResponse(void)
     isPendingHvResponse = false;
 }
 
-static uint32_t sendEmToggle(uint32_t event)
+static uint32_t handleEmButton(uint32_t event)
 {
     // TODO: double check if we still need this extra debouncing logic
     static TickType_t lastToggleTime = 0U;
@@ -579,67 +555,45 @@ static uint32_t sendEmToggle(uint32_t event)
     {
         DEBUG_PRINT("Ignoring EM Toggle button event\n");
         return fsmGetState(&VCUFsmHandle);
-    } else {
-        lastToggleTime = xTaskGetTickCount();
     }
+    lastToggleTime = xTaskGetTickCount();
 
     const VCU_States_t current_state = fsmGetState(&VCUFsmHandle);
 
-    if (current_state == STATE_HV_Disable || current_state == STATE_Failure_Fatal)
+    if (current_state != STATE_HV_Enable && current_state != STATE_EM_Enable)
     {
         DEBUG_PRINT("Cant EM while in state %d\r\n", current_state);
 
         sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_EM_PRESSED_HV_OFF);
         return current_state;
     }
-    
+
+    if (current_state == STATE_EM_Enable)
+    {
+        blockTorque();  // Before the message below, which can wait for a full CAN queue
+    }
+
+    // Only for logging, so the button still has to work if this fails
     DEBUG_PRINT("Sending EM Toggle button event\n");
-    // Should still log the EM toggle button event 
     if (sendEMToggleMsg() != HAL_OK)
     {
         ERROR_PRINT("Failed to send EM Toggle button event!\n");
-        Error_Handler();
-    } else {
-        // Go to EM
-        // TODO: double check this logic. Might be wrong cause this event causes a change in the state
-        fsmSendEvent(&VCUFsmHandle, EV_EM_Toggle, portMAX_DELAY);
     }
-    return current_state;
+
+    return (current_state == STATE_EM_Enable) ? EM_Fault(EV_EM_Toggle) : EM_Enable(EV_EM_Toggle);
 }
 
 static uint32_t processHvState(uint32_t event)
 {
     const VCU_States_t current_state = fsmGetState(&VCUFsmHandle);
-    if(getHVState() == HV_Power_State_On)
+
+    if (current_state == STATE_HV_Disable && getHvEnableState())
     {
-        if (current_state == STATE_HV_Enable || current_state == STATE_EM_Enable)
-        {
-            // Boards are probably out of sync. Power cycle should fix
-            DEBUG_PRINT("FSM already at HV. FAULT\r\n");
-            sentFatalDTC = true;
-            sendDTC_WARNING_VCU_SM_ERROR(SM_ERROR_HV_ON_TWICE);
-            return STATE_Failure_Fatal;
-        }
         DEBUG_PRINT("State: HV Enabled\r\n");
         return STATE_HV_Enable;
     }
-    else
-    {
-        TC_LED_OFF;
-        // Clear the modes along with their LEDs, or they would still be on at the next EM Enable with the LED off
-        disableRegen();
-        if (endurance_on) {
-            endurance_on = false;
-            toggle_endurance_mode();
-        }
-        ENDURANCE_LED_OFF;
-        if (current_state == STATE_HV_Disable)
-        {
-            DEBUG_PRINT("Warning: State already HV Disabled\r\n");
-        }
-        DEBUG_PRINT("State: HV Disabled\r\n");
-        return STATE_HV_Disable;
-    }
+
+    return current_state;
 }
 
 static uint32_t fatalTransition(uint32_t event)
@@ -654,17 +608,24 @@ static uint32_t fatalTransition(uint32_t event)
     return STATE_Failure_Fatal;
 }
 
+// Every mode starts off at each EM enable. These turn their LEDs off too
+static void clearDriveModes(void)
+{
+    disableRegen();
+    disable_TC();
+    disable_endurance_mode();
+}
+
 static uint32_t toggleTC(uint32_t event)
 {
+    // The mode is only used by this board, not worth stopping the car over if the message doesn't go out
     if(sendTCToggleMsg() != HAL_OK)
     {
         ERROR_PRINT("Failed to send TC Toggle button event!\n");
-        Error_Handler();
     }
 
-    TC_on = !TC_on;
     toggle_TC();
-    if (TC_on)
+    if (is_TC_enabled())
     {
         TC_LED_ON;
         
@@ -683,11 +644,10 @@ static uint32_t toggleEnduranceMode(uint32_t event)
     if(sendEnduranceToggleMsg() != HAL_OK)
     {
         ERROR_PRINT("Failed to send EnduranceMode Toggle button event!\n");
-        Error_Handler();
     }
-    endurance_on = !endurance_on;
+
     toggle_endurance_mode();
-    if (endurance_on)
+    if (is_endurance_mode_enabled())
     {
         ENDURANCE_LED_ON;
         DEBUG_PRINT("Endurance on\n");
@@ -729,15 +689,33 @@ static uint32_t toggleCooling(uint32_t event)
     return fsmGetState(&VCUFsmHandle);
 }
 
-static uint32_t ignoreButton(uint32_t event)
+static uint32_t ignoreEvent(uint32_t event)
 {
-    DEBUG_PRINT("Button event %lu ignored, EM is not enabled\n", event);
+    DEBUG_PRINT("Event %lu ignored in state %lu\n", event, fsmGetState(&VCUFsmHandle));
     return fsmGetState(&VCUFsmHandle);
+}
+
+static void startBuzzer(void)
+{
+    DEBUG_PRINT("Kicking off buzzer\n");
+    if (xTimerStart(buzzerSoundTimer, pdMS_TO_TICKS(BUZZER_TIMER_SEND_TIMEOUT_MS)) != pdPASS)
+    {
+        // It would never stop
+        ERROR_PRINT("Failed to start buzzer timer\n");
+        Error_Handler();
+        return;
+    }
+    BUZZER_ENABLE;
+}
+
+static void stopBuzzer(void)
+{
+    xTimerStop(buzzerSoundTimer, 0);
+    BUZZER_DISABLE;
 }
 
 static void buzzerTimerCallback(TimerHandle_t timer)
 {
-    buzzerTimerStarted = false;
     BUZZER_DISABLE;
 }
 
