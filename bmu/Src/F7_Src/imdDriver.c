@@ -12,7 +12,6 @@
   ******************************************************************************
   */
 
-#include <string.h>
 #include "imdDriver.h"
 #include "bsp.h"
 #include "debug.h"
@@ -20,10 +19,12 @@
 #include "state_machine.h"
 #include "controlStateMachine.h"
 #include "bmu_can.h"
+#include "tssi.h"
 #include "userCan.h"
 
-QueueHandle_t ImdDataHandle;
-ImdData_s *pImdData;
+static ImdData_s lastImdData;
+static TickType_t lastImdDataTick = 0;
+static bool hasImdData = false;
 
 /* Last IMD_Response frame, captured as one unit by the CAN RX callback. Reading the
  * generated IMD_Response_* signals directly is not safe: a response with a different index
@@ -58,17 +59,37 @@ static HAL_StatusTypeDef imdSendRequest(uint8_t *data, uint32_t length) {
     return sendCanMessage(IMD_REQUEST_CAN_ID, length, data);
 }
 
-void initImdMeasurements() {
-    memset(pImdData, 0, sizeof(ImdData_s));
-    vTaskDelay(3000);
+bool getImdData(ImdData_s *data, uint32_t *ageMs) {
+    taskENTER_CRITICAL();
+    const bool isReceived = hasImdData;
+    if (isReceived) {
+        *data = lastImdData;
+        *ageMs = (xTaskGetTickCount() - lastImdDataTick) * portTICK_PERIOD_MS;
+    }
+    taskEXIT_CRITICAL();
+    return isReceived;
 }
 
-ImdData_s * getImdData(){
-    return pImdData;
+void updateImdData(const ImdData_s *ImdData) {
+    lastImdData = *ImdData;
+    lastImdDataTick = xTaskGetTickCount();
+    hasImdData = true;
 }
 
-void updateImdData(ImdData_s *ImdData) {
-    memcpy(pImdData, ImdData, sizeof(ImdData_s));
+void imdReportFault(uint16_t faults) {
+    static bool isReported = false;
+
+    taskENTER_CRITICAL();
+    const bool wasReported = isReported;
+    isReported = true;
+    taskEXIT_CRITICAL();
+    if (wasReported) {
+        return;
+    }
+
+    tssiSetFault();
+    reportHvFault();
+    sendDTC_FATAL_IMD_Failure(faults);
 }
 
 HAL_StatusTypeDef imdSetIsolationThresholdError(uint16_t thresholdKohm) {
