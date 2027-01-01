@@ -15,21 +15,51 @@
 #define ADC_LSB ADC_FS_RANGE / (float)((1<<ADC_RESOLUTION_BITS) - 1)
 #define ADC_TO_CURRENT (ADC_LSB / CONT_SENSE_VOLTS_PER_AMP)
 
-uint32_t contactorThermistorADCValues[NUM_CONT_THERMISTOR_INDEX] = {0};
+/// The ADC scans inputs nonstop (3.2us per scan). DMA keeps last ADC_SCANS scans (2 ms). Coil
+/// currents are avg over those. AEV250 holds itself w/ short current pulses. Scans should NOT
+/// be mmade slower pls (ADC1 sampling time). Could miss pulses and coil would look borked
+#define ADC_SCANS 600
+uint32_t contactorThermistorADCValues[ADC_SCANS][NUM_CONT_THERMISTOR_INDEX] = {0};
+
+typedef enum {
+    CONTACTOR_POS = 0,
+    CONTACTOR_NEG,
+    CONTACTOR_PRECHARGE,
+    NUM_CONTACTORS
+} Contactor_t;
+
+static const char *const CONTACTOR_NAMES[NUM_CONTACTORS] = {"positive", "negative", "precharge"};
+
+/// What each contactor was last told to do
+static volatile ContactorState_t contactorCommands[NUM_CONTACTORS] = {CONTACTOR_OPEN, CONTACTOR_OPEN, CONTACTOR_OPEN};
+/// When any of them last changed
+static volatile TickType_t lastSwitchTick = 0;
 
 /// Set on a fatal fault. Contactors can still be opened, but nothing can close them until the BMU resets
 static volatile bool contactorsLatchedOpen = false;
+static volatile TickType_t contactorsLatchedTick = 0;
+static volatile bool amsRelayLatchedOpen = false;
 
-/// What each contactor was last told to do
-static volatile ContactorState_t posCommand = CONTACTOR_OPEN;
-static volatile ContactorState_t negCommand = CONTACTOR_OPEN;
 
 bool isPosContactorCommandedClosed(void) {
-    return posCommand == CONTACTOR_CLOSED;
+    return contactorCommands[CONTACTOR_POS] == CONTACTOR_CLOSED;
 }
 
 bool isNegContactorCommandedClosed(void) {
-    return negCommand == CONTACTOR_CLOSED;
+    return contactorCommands[CONTACTOR_NEG] == CONTACTOR_CLOSED;
+}
+
+bool isAnyContactorCommandedClosed(void) {
+    for (int i = 0; i < NUM_CONTACTORS; i++) {
+        if (contactorCommands[i] == CONTACTOR_CLOSED) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t msSinceContactorSwitched(void) {
+    return (xTaskGetTickCount() - lastSwitchTick) * portTICK_PERIOD_MS;
 }
 
 /**
@@ -37,15 +67,76 @@ bool isNegContactorCommandedClosed(void) {
  * for zero current before opening
  */
 void latchContactorsOpen(void) {
-    contactorsLatchedOpen = true;
+    const UBaseType_t savedMask = taskENTER_CRITICAL_FROM_ISR();
+    if (!contactorsLatchedOpen) {
+        contactorsLatchedOpen = true;
+        contactorsLatchedTick = xTaskGetTickCount();
+    }
+    taskEXIT_CRITICAL_FROM_ISR(savedMask);
 }
 
-static bool closeBlockedByLatch(ContactorState_t state, const char *name) {
-    if (state == CONTACTOR_CLOSED && contactorsLatchedOpen) {
-        ERROR_PRINT("Not closing %s contactor, latched open after a fault\n", name);
-        return true;
+bool areContactorsLatchedOpen(uint32_t *forMs) {
+    if (!contactorsLatchedOpen) {
+        return false;
     }
-    return false;
+    if (forMs != NULL) {
+        *forMs = (xTaskGetTickCount() - contactorsLatchedTick) * portTICK_PERIOD_MS;
+    }
+    return true;
+}
+
+static void writeContactorPin(Contactor_t contactor, bool close) {
+    switch (contactor) {
+        case CONTACTOR_POS:
+            if (close) {
+                CONT_POS_CLOSE;
+            } else {
+                CONT_POS_OPEN;
+            }
+            break;
+        case CONTACTOR_NEG:
+            if (close) {
+                CONT_NEG_CLOSE;
+            } else {
+                CONT_NEG_OPEN;
+            }
+            break;
+        case CONTACTOR_PRECHARGE:
+            if (close) {
+                PCDC_PC;
+            } else {
+                PCDC_DC;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+/// Call from a critical section
+static void commandContactor(Contactor_t contactor, ContactorState_t state) {
+    if (contactorCommands[contactor] != state) {
+        contactorCommands[contactor] = state;
+        lastSwitchTick = xTaskGetTickCount();
+    }
+    writeContactorPin(contactor, state == CONTACTOR_CLOSED);
+}
+
+static void setContactor(Contactor_t contactor, ContactorState_t state) {
+    const bool close = (state == CONTACTOR_CLOSED);
+
+    const UBaseType_t savedMask = taskENTER_CRITICAL_FROM_ISR();
+    const bool blocked = close && contactorsLatchedOpen;
+    if (!blocked) {
+        commandContactor(contactor, state);
+    }
+    taskEXIT_CRITICAL_FROM_ISR(savedMask);
+
+    if (blocked) {
+        ERROR_PRINT("Not closing %s contactor, latched open after a fault\n", CONTACTOR_NAMES[contactor]);
+    } else {
+        DEBUG_PRINT("%s %s contactor\n", close ? "Closed" : "Opened", CONTACTOR_NAMES[contactor]);
+    }
 }
 
 /**
@@ -54,15 +145,7 @@ static bool closeBlockedByLatch(ContactorState_t state, const char *name) {
  * @param state The state to set contactor to
  */
 void setNegContactor(ContactorState_t state) {
-    if (closeBlockedByLatch(state, "negative")) {
-        return;
-    }
-    DEBUG_PRINT("%s negative contactor\n", state == CONTACTOR_CLOSED ? "Closing" : "Opening");
-    negCommand = state;
-    if (state == CONTACTOR_CLOSED)
-        CONT_NEG_CLOSE;
-    else if (state == CONTACTOR_OPEN)
-        CONT_NEG_OPEN;
+    setContactor(CONTACTOR_NEG, state);
 }
 
 /**
@@ -71,16 +154,7 @@ void setNegContactor(ContactorState_t state) {
  * @param state The state to set contactor to
  */
 void setPosContactor(ContactorState_t state) {
-    if (closeBlockedByLatch(state, "positive")) {
-        return;
-    }
-    DEBUG_PRINT("%s positive contactor\n", state == CONTACTOR_CLOSED ? "Closing" : "Opening");
-    posCommand = state;
-
-    if (state == CONTACTOR_CLOSED)
-        CONT_POS_CLOSE;
-    else if (state == CONTACTOR_OPEN)
-        CONT_POS_OPEN;
+    setContactor(CONTACTOR_POS, state);
 }
 
 /**
@@ -90,31 +164,52 @@ void setPosContactor(ContactorState_t state) {
  * means precharge mode, open means discharge mode
  */
 void setPrechargeContactor(ContactorState_t state) {
-    if (closeBlockedByLatch(state, "precharge")) {
-        return;
-    }
-    DEBUG_PRINT("%s precharge contactor\n", state == CONTACTOR_CLOSED ? "Closing" : "Opening");
-
-    if (state == CONTACTOR_CLOSED)
-        PCDC_PC;
-    else if (state == CONTACTOR_OPEN)
-        PCDC_DC;
+    setContactor(CONTACTOR_PRECHARGE, state);
 }
 
 /**
- * @brief Opens all contactors (safe state)
+ * @brief Opens all contactors at the same time, and turns the DC-DC off (safe state)
  */
 void openAllContactors() {
-    setPosContactor(CONTACTOR_OPEN);
-    setNegContactor(CONTACTOR_OPEN);
-    setPrechargeContactor(CONTACTOR_OPEN);
+    const UBaseType_t savedMask = taskENTER_CRITICAL_FROM_ISR();
+    DC_DC_OFF;
+    for (int i = 0; i < NUM_CONTACTORS; i++) {
+        commandContactor((Contactor_t)i, CONTACTOR_OPEN);
+    }
+    taskEXIT_CRITICAL_FROM_ISR(savedMask);
+
+    DEBUG_PRINT("Opened all contactors\n");
+}
+
+void amsRelayClose(void) {
+#if IS_BOARD_F7
+    const UBaseType_t savedMask = taskENTER_CRITICAL_FROM_ISR();
+    if (!amsRelayLatchedOpen) {
+        AMS_CONT_CLOSE;
+    }
+    taskEXIT_CRITICAL_FROM_ISR(savedMask);
+#endif
+}
+
+void amsRelayLatchOpen(void) {
+#if IS_BOARD_F7
+    const UBaseType_t savedMask = taskENTER_CRITICAL_FROM_ISR();
+    amsRelayLatchedOpen = true;
+    AMS_CONT_OPEN;
+    taskEXIT_CRITICAL_FROM_ISR(savedMask);
+#endif
+}
+
+bool isAmsRelayLatchedOpen(void) {
+    return amsRelayLatchedOpen;
 }
 
 /**
  * @brief Initialize contactor current sesning using DMA
  */
 HAL_StatusTypeDef contactorCurrentSenseInit() {
-    if (HAL_ADC_Start_DMA(&CONT_SENSE_ADC_HANDLE, contactorThermistorADCValues, NUM_CONT_THERMISTOR_INDEX) != HAL_OK) {
+    if (HAL_ADC_Start_DMA(&CONT_SENSE_ADC_HANDLE, contactorThermistorADCValues[0],
+                          ADC_SCANS * NUM_CONT_THERMISTOR_INDEX) != HAL_OK) {
         ERROR_PRINT("Failed to start contactor current sense and thermistor ADC conversions.\r\n");
         Error_Handler();
         return HAL_ERROR;
@@ -123,16 +218,27 @@ HAL_StatusTypeDef contactorCurrentSenseInit() {
     return HAL_OK;
 }
 
+static float getAverageAmps(contactorThermistorIndex_e index) {
+    uint32_t sum = 0;
+    for (int i = 0; i < ADC_SCANS; i++) {
+        sum += contactorThermistorADCValues[i][index];
+    }
+    return sum * ADC_TO_CURRENT / ADC_SCANS;
+}
+
+/**
+ * @brief The coil currents, averaged over the last 2 ms
+ */
 void getContactorCurrent(float *posContCurrent, float *negContCurrent) {
-    *posContCurrent = contactorThermistorADCValues[CONT_POS_SENSE_INDEX] * ADC_TO_CURRENT;
-    *negContCurrent = contactorThermistorADCValues[CONT_NEG_SENSE_INDEX] * ADC_TO_CURRENT;
+    *posContCurrent = getAverageAmps(CONT_POS_SENSE_INDEX);
+    *negContCurrent = getAverageAmps(CONT_NEG_SENSE_INDEX);
 }
 
 /**
  * @brief The BMU's own 12V supply. Reads 0 V until contCurrentSenseTask starts the ADC
  */
 float getLvSupplyVolts(void) {
-    return contactorThermistorADCValues[V_GLV_SENSE_INDEX] * (ADC_LSB) * V_GLV_DIVIDER_RATIO;
+    return contactorThermistorADCValues[0][V_GLV_SENSE_INDEX] * (ADC_LSB) * V_GLV_DIVIDER_RATIO;
 }
 
 void contCurrentSenseTask(void *pvParameters) {
