@@ -25,8 +25,23 @@
 #include "batteries.h"
 #include "chargerControl.h"
 
-extern osThreadId PCDCHandle;
 extern osThreadId BatteryTaskHandle;
+
+#define PRECHARGE_MIN_LV_VOLTS 10.5f
+
+const char *const BMU_states_string[] = {
+    "Self check",
+    "Wait System Up",
+    "HV Disable",
+    "HV Enable",
+    "Precharge",
+    "Discharge",
+    "Charging",
+    "Failure fatal",
+    "Failure CBRB Disabled",
+    "Failure CBRB Enabled",
+    "Balancing",
+};
 
 FSM_Handle_Struct fsmHandle;
 
@@ -44,7 +59,6 @@ uint32_t stopPrecharge(uint32_t event);
 uint32_t enterChargeMode(uint32_t event);
 uint32_t startCharge(uint32_t event);
 uint32_t stopCharge(uint32_t event);
-uint32_t chargingFault(uint32_t event);
 uint32_t chargeDone(uint32_t event);
 uint32_t systemUpCheck(uint32_t event);
 uint32_t systemNotReady(uint32_t event);
@@ -52,28 +66,32 @@ uint32_t cockpitBRBPressed(uint32_t event);
 uint32_t cockpitBRBReleased(uint32_t event);
 uint32_t startBalance(uint32_t event);
 uint32_t balanceStopRequest(uint32_t event);
-uint32_t stopBalance(uint32_t event);
+uint32_t balanceStopped(uint32_t event);
 uint32_t balanceDone(uint32_t event);
 
 Transition_t transitions[] = {
+    { STATE_Failure_Fatal, EV_ANY, &controlDoNothing },
+
     { STATE_Self_Check, EV_Init, &runSelftTests },
     { STATE_Wait_System_Up, EV_IMD_Ready, &systemUpCheck },
     { STATE_Wait_System_Up, EV_FaultMonitorReady, &systemUpCheck },
+    { STATE_Wait_System_Up, EV_HV_Fault, &handleFault },
     { STATE_Wait_System_Up, EV_ANY, &systemNotReady },
 
     //Balance
     { STATE_HV_Disable, EV_Balance_Start, &startBalance }, // A request was made via the CLI to start cell balancing
     { STATE_Balancing,  EV_Balance_Stop, &balanceStopRequest }, //A request was made via the CLI to request stop. Once the battery task exits the balancing loop it will send an EV_Notification_Stop
-    { STATE_Balancing,  EV_Notification_Stop, &stopBalance }, // Cell balancing was stopped and battery task is back to normal
+    { STATE_Balancing,  EV_Notification_Stop, &balanceStopped }, // Cell balancing was stopped and battery task is back to normal
     { STATE_Balancing, EV_Notification_Done, &balanceDone }, // Cell balancing is done and battery task is back to normal
 
     // Charge
     { STATE_HV_Disable, EV_Enter_Charge_Mode, &enterChargeMode },
     { STATE_HV_Enable, EV_Charge_Start, &startCharge },
     { STATE_Charging, EV_Notification_Stop, &stopCharge },
-    { STATE_Charging, EV_Notification_Done, &chargeDone }, // Takes precedence over next transition
-    { STATE_Charging, EV_HV_Fault, &chargingFault }, // Fault when IL is closed during charging
-    { STATE_ANY, EV_Notification_Stop, &controlDoNothing }, // Must be after charging charge stop
+    { STATE_Charging, EV_Notification_Done, &chargeDone },
+    // Must be after the charging and balancing rows. The battery task ended a session that was already left
+    { STATE_ANY, EV_Notification_Stop, &controlDoNothing },
+    { STATE_ANY, EV_Notification_Done, &controlDoNothing },
 
     // PCDC
     { STATE_HV_Disable, EV_HV_Toggle, &startPrecharge },
@@ -82,6 +100,11 @@ Transition_t transitions[] = {
     { STATE_Precharge, EV_HV_Toggle, &stopPrecharge },
     { STATE_Discharge, EV_Discharge_Finished, &dischargeFinished },
     { STATE_Discharge, EV_HV_Toggle, &controlDoNothing},
+    { STATE_Failure_CBRB_Enabled, EV_Discharge_Finished, &dischargeFinished },
+    { STATE_Failure_CBRB_Disabled, EV_Discharge_Finished, &dischargeFinished },
+    // Finished just as something else stopped it
+    { STATE_ANY, EV_Precharge_Finished, &controlDoNothing },
+    { STATE_ANY, EV_Discharge_Finished, &controlDoNothing },
 
     // When not hv disabled, ignore charge mode message
     { STATE_ANY, EV_Enter_Charge_Mode, &controlDoNothing },
@@ -90,11 +113,7 @@ Transition_t transitions[] = {
 	{ STATE_ANY, EV_Cockpit_BRB_Pressed, &cockpitBRBPressed },
 	{ STATE_Failure_CBRB_Disabled, EV_Cockpit_BRB_Unpressed, &cockpitBRBReleased},
 	{ STATE_Failure_CBRB_Enabled, EV_Cockpit_BRB_Unpressed, &startPrecharge},
-    { STATE_Failure_CBRB_Enabled, EV_Discharge_Finished, &dischargeFinished },
 
-    // Already in failure, do nothing
-    // Takes priority over rest of events
-    { STATE_Failure_Fatal, EV_ANY, &controlDoNothing },
     { STATE_ANY, EV_HV_Fault, &handleFault},
     { STATE_ANY, EV_PrechargeDischarge_Fail, &handleFault },
     { STATE_ANY, EV_Charge_Error, &handleFault },
@@ -112,9 +131,11 @@ HAL_StatusTypeDef controlInit()
     init.EV_ANY = EV_ANY;
     init.transitions = transitions;
     init.transitionTableLength = TRANS_COUNT(transitions);
-    init.eventQueueLength = 5;
+    init.eventQueueLength = 16;
     init.watchdogTaskId = 1;
-    if (fsmInit(STATE_Self_Check, &init, &fsmHandle) != HAL_OK) {
+
+    const BMU_States_t startState = areContactorsLatchedOpen(NULL) ? STATE_Failure_Fatal : STATE_Self_Check;
+    if (fsmInit(startState, &init, &fsmHandle) != HAL_OK) {
         ERROR_PRINT("Control fsm init Failed\n");  //Failed to init control fsm
         return HAL_ERROR;
     }
@@ -149,6 +170,30 @@ HAL_StatusTypeDef startControl()
     return fsmSendEvent(&fsmHandle, EV_Init, portMAX_DELAY /* timeout */); // Force run of self checks
 }
 
+/**
+ * @brief Take HV down until the BMU resets
+ *
+ * Latches the contactors open right away. If state machine never gets to it, fault monitor opens them (checkFaultWasHandled)
+ */
+void reportHvFault(void)
+{
+    const bool tooEarly = (fsmHandle.eventQueue == NULL); // controlInit starts in the fatal state if they're latched
+    const uint32_t state = fsmGetState(&fsmHandle);
+
+    // Nothing closes contactor before system is up (except CLI ig)
+    if (tooEarly || (state != STATE_Self_Check && state != STATE_Wait_System_Up && state != STATE_Failure_Fatal)) {
+        latchContactorsOpen();
+    }
+    if (tooEarly) {
+        return;
+    }
+
+    if (xPortIsInsideInterrupt()) {
+        fsmSendEventUrgentISR(&fsmHandle, EV_HV_Fault);
+    } else {
+        fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, 0);
+    }
+}
 
 /// Bool to record receiving the event that the IMD is ready
 bool imdReady = false;
@@ -230,13 +275,15 @@ uint32_t DefaultTransition(uint32_t event)
 
 uint32_t startPrecharge(uint32_t event)
 {
-    DEBUG_PRINT("starting precharge\n");
-
-    if (gChargeMode) {
-        xTaskNotify(PCDCHandle, (1<<PRECHARGE_NOTIFICATION_CHARGER), eSetBits);
-    } else {
-        xTaskNotify(PCDCHandle, (1<<PRECHARGE_NOTIFICATION_MOTOR_CONTROLLERS), eSetBits);
+    const float lvVolts = getLvSupplyVolts();
+    if (lvVolts > LV_NOT_MEASURED_VOLTS && lvVolts < PRECHARGE_MIN_LV_VOLTS && !HITL_Precharge_Mode) {
+        ERROR_PRINT("Not precharging: the BMU's 12V is at %.1f V, needs %.1f V\n", lvVolts, PRECHARGE_MIN_LV_VOLTS);
+        sendDTC_WARNING_BMU_LV_Supply_Low((uint32_t)(lvVolts * 1000.0f));
+        return STATE_HV_Disable;
     }
+
+    DEBUG_PRINT("starting precharge\n");
+    sendPcdcCommand(gChargeMode ? PRECHARGE_NOTIFICATION_CHARGER : PRECHARGE_NOTIFICATION_MOTOR_CONTROLLERS);
 
     return STATE_Precharge;
 }
@@ -244,7 +291,8 @@ uint32_t startPrecharge(uint32_t event)
 uint32_t startDischarge(uint32_t event)
 {
     DEBUG_PRINT("starting discharge\n");
-    xTaskNotify(PCDCHandle, (1<<DISCHARGE_NOTIFICATION), eSetBits);
+    DC_DC_OFF;
+    sendPcdcCommand(DISCHARGE_NOTIFICATION);
     return STATE_Discharge;
 }
 
@@ -267,6 +315,9 @@ uint32_t dischargeFinished(uint32_t event)
 
 uint32_t prechargeFinished(uint32_t event)
 {
+    if (!isPrechargeStillWanted()) {
+        return STATE_Precharge;
+    }
     DEBUG_PRINT("precharge finished\n");
 
     HV_Power_State = HV_Power_State_On;
@@ -280,80 +331,67 @@ uint32_t prechargeFinished(uint32_t event)
     return STATE_HV_Enable;
 }
 
-uint32_t stopDischarge()
+/**
+ * @brief End a charging or balancing session because HV goes down
+ */
+static void endBatterySession(uint32_t currentState)
 {
-    DEBUG_PRINT("stopDischarge\n");
-    xTaskNotify(PCDCHandle, (1<<STOP_NOTIFICATION), eSetBits);
-    return STATE_HV_Enable;
-}
-
-void sendStopPrecharge()
-{
-    DEBUG_PRINT("sending stopPrecharge\n");    //send notification to stopPrecharge
-    xTaskNotify(PCDCHandle, (1<<STOP_NOTIFICATION), eSetBits);
+    if (currentState == STATE_Charging) {
+        // Stop charger right away
+        sendChargerCommand(0, 0, false /* stop charging */);
+    }
+    if (currentState == STATE_Charging || currentState == STATE_Balancing) {
+        // rules don't allow balancing with the shutdown loop open (EV.8.3.3)
+        xTaskNotify(BatteryTaskHandle, (1<<BATTERY_STOP_NOTIFICATION), eSetBits);
+    }
 }
 
 uint32_t handleFault(uint32_t event)
 {
-    sendDTC_FATAL_BMU_ERROR();
-    ERROR_PRINT("SM received fault\n");      //State machine received fault
-
     uint32_t currentState = fsmGetState(&fsmHandle);
 
-    // Failure fatal is final, so nothing may close a contactor again (e.g. the PCDC task finishing a step)
-    latchContactorsOpen();
+    // Take HV down first. The CAN messages and prints below can wait for a full queue
+    DC_DC_OFF;
+    switch (currentState) {
+        case STATE_Self_Check:
+        case STATE_Wait_System_Up:
+            openAllContactors();
+            break;
+        case STATE_HV_Disable:
+            latchContactorsOpen();
+            openAllContactors();
+            break;
+        case STATE_Precharge:
+            latchContactorsOpen();
+            // Open everything now instead of relying on the PCDC task to act on the stop. Precharge
+            // current is small, so there's no need to wait for zero current first
+            openAllContactors();
+            sendPcdcCommand(STOP_NOTIFICATION);
+            break;
+        case STATE_Discharge:
+            latchContactorsOpen(); // The PCDC task is already opening the contactors
+            break;
+        default:
+            latchContactorsOpen();
+            sendPcdcCommand(DISCHARGE_NOTIFICATION);
+            break;
+    }
+    endBatterySession(currentState);
 
     HV_Power_State = HV_Power_State_Off;
     sendCAN_BMU_HV_Power_State();
+    sendDTC_FATAL_BMU_ERROR();
+    HAL_GPIO_WritePin(ERROR_LED_PORT, ERROR_LED_PIN, GPIO_PIN_SET);
+    ERROR_PRINT("HV fault in state %s (event %lu). HV stays off until the BMU resets\n",
+                BMU_states_string[currentState], event);
 
-    DC_DC_OFF;
-
-    switch (currentState) {
-        case STATE_HV_Disable:
-            {
-                DEBUG_PRINT("HVdown flt, do nothing\n");     //HV disabled fault, do nothing
-            }
-            break;
-        case STATE_HV_Enable:
-            {
-                DEBUG_PRINT("hvEnabledHVFault, discharging\n");      //hvEnabledHVFault, starting discharge
-                xTaskNotify(PCDCHandle, (1<<DISCHARGE_NOTIFICATION), eSetBits);
-                return STATE_Failure_Fatal;
-            }
-            break;
-        case STATE_Precharge:
-            {
-                DEBUG_PRINT("hvEnabledHVFault during precharge\n");
-                // Open everything now instead of relying on the PCDC task to act on the stop. Precharge
-                // current is small, so there's no need to wait for zero current first
-                openAllContactors();
-                // Only send stop if the precharge hasn't already failed
-                // Otherwise it's been stopped already
-                if (event != EV_PrechargeDischarge_Fail) {
-                    sendStopPrecharge();
-                }
-            }
-            break;
-        case STATE_Discharge:
-            {
-                DEBUG_PRINT("Flt, cont discharge\n");      //Fault during discharge. Attempting to continue discharge
-            }
-            break;
-        default:
-            {
-                ERROR_PRINT("Oth State HV flt discharging\n");      //HV Fault during other state. Starting discharge
-                xTaskNotify(PCDCHandle, (1<<DISCHARGE_NOTIFICATION), eSetBits);
-            }
-            break;
-    }
-    Error_Handler();
     return STATE_Failure_Fatal;
 }
 
 uint32_t stopPrecharge(uint32_t event)
 {
     DEBUG_PRINT("Stopping precharge\n");
-    sendStopPrecharge();
+    sendPcdcCommand(STOP_NOTIFICATION);
 
     return STATE_HV_Disable;
 }
@@ -376,8 +414,9 @@ uint32_t balanceStopRequest(uint32_t event)
     return STATE_Balancing;
 }
 
-//Battery Task is out of balancing loop and battery task is back to normal
-uint32_t stopBalance(uint32_t event)
+// The battery task is out of the balancing loop and back to normal
+// Don't call this stopBalance lol, batteries.c has one
+uint32_t balanceStopped(uint32_t event)
 {
     DEBUG_PRINT("Cell balancing stopped\n");
     return STATE_HV_Disable;
@@ -439,24 +478,6 @@ uint32_t chargeDone(uint32_t event)
     }
 }
 
-uint32_t chargingFault(uint32_t event)
-{
-    DEBUG_PRINT("Fault! Stop Charging\r\n");
-    latchContactorsOpen();
-
-    // Stop the charger right away, the battery task only checks for the stop once per charge loop
-    sendChargerCommand(0, 0, false /* stop charging */);
-    xTaskNotify(BatteryTaskHandle, (1<<BATTERY_STOP_NOTIFICATION), eSetBits);
-
-    // Stopping the charger doesn't take HV down, so discharge as well, like handleFault does at HV enable
-    HV_Power_State = HV_Power_State_Off;
-    sendCAN_BMU_HV_Power_State();
-    DC_DC_OFF;
-    xTaskNotify(PCDCHandle, (1<<DISCHARGE_NOTIFICATION), eSetBits);
-
-    return STATE_Failure_Fatal;
-}
-
 uint32_t systemNotReady(uint32_t event)
 {
     ERROR_PRINT("Waiting for sys ready\n");      //Still waiting for system to be ready
@@ -474,48 +495,36 @@ uint32_t cockpitBRBPressed(uint32_t event)
 {
 
     uint32_t currentState = fsmGetState(&fsmHandle);
-    
-    HV_Power_State = HV_Power_State_Off;
-    sendCAN_BMU_HV_Power_State();
+    uint32_t newState = STATE_Failure_CBRB_Disabled;
 
     DC_DC_OFF;
-
     switch (currentState) {
-        case STATE_HV_Disable:
-            {
-                DEBUG_PRINT("Cockpit BRB at HV Disable\n");     //Cockpit BRB pressed during HV Disable phase, nothing done
-                return STATE_Failure_CBRB_Disabled;
-            }
-            break;
         case STATE_HV_Enable:
-            {
-                DEBUG_PRINT("HVen CockpitBRB, discharg\n");     //Cockpit BRB pressed during HV Enable, starting discharge
-                xTaskNotify(PCDCHandle, (1<<DISCHARGE_NOTIFICATION), eSetBits);
-                return STATE_Failure_CBRB_Enabled;
-            }
+            sendPcdcCommand(DISCHARGE_NOTIFICATION);
+            newState = STATE_Failure_CBRB_Enabled; // Precharges again once button is released
             break;
         case STATE_Precharge:
-            {
-                DEBUG_PRINT("Precharge CockpitBRB\n");      //Cockpit BRB pressed during precharge
-				sendStopPrecharge();
-				return STATE_Failure_CBRB_Enabled;
-            }
+            sendPcdcCommand(STOP_NOTIFICATION);
+            newState = STATE_Failure_CBRB_Enabled;
             break;
-        case STATE_Discharge:
-            {
-                DEBUG_PRINT("Discharge CockpitBRB, cont\n");    //Cockpit BRB pressed during discharge. Attempting to continue discharge
-                return STATE_Failure_CBRB_Disabled;
-            }
+        case STATE_HV_Disable: // Contactors are open already
+        case STATE_Discharge:  // The PCDC task is already opening them
             break;
-        default:
-            {
-                ERROR_PRINT("Other CockpitBRB, discharg\n");        //Cockpit BRB during other state. Starting discharge
-                xTaskNotify(PCDCHandle, (1<<DISCHARGE_NOTIFICATION), eSetBits);
-                return STATE_Failure_CBRB_Disabled;
-            }
+        case STATE_Failure_CBRB_Disabled:
+        case STATE_Failure_CBRB_Enabled:
+            newState = currentState;
+            break;
+        default: // Charging or balancing
+            sendPcdcCommand(DISCHARGE_NOTIFICATION);
             break;
     }
-	return STATE_Failure_CBRB_Disabled;
+    endBatterySession(currentState);
+
+    HV_Power_State = HV_Power_State_Off;
+    sendCAN_BMU_HV_Power_State();
+    DEBUG_PRINT("Cockpit BRB pressed in state %s\n", BMU_states_string[currentState]);
+
+    return newState;
 }
 
 uint32_t cockpitBRBReleased(uint32_t event)
