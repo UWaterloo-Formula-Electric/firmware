@@ -36,6 +36,7 @@
 #include "bmu_dtc.h"
 #include "canReceive.h"
 #include "linDriver.h"
+#include "tssi.h"
 
 
 extern bool HITL_Precharge_Mode;
@@ -308,13 +309,10 @@ BaseType_t setCellVoltage(char *writeBuffer, size_t writeBufferLength,
 #if IS_BOARD_NUCLEO_F7 || !defined(ENABLE_AMS)
     if( VoltageCell[cellIdx] > DEFAULT_LIMIT_OVERVOLTAGE || VoltageCell[cellIdx] < DEFAULT_LIMIT_UNDERVOLTAGE )
     { 
-        TSSI_GREEN_OFF;
-        TSSI_RED_ON; 
-        AMS_CONT_OPEN;
+        amsRelayLatchOpen();
+        tssiSetFault();
+        reportHvFault();
         sendDTC_FATAL_AMS_Failure();
-        if (fsmSendEventUrgent(&fsmHandle, EV_HV_Fault, pdMS_TO_TICKS(500)) != HAL_OK) {
-            ERROR_PRINT("Failed to send EV_HV_Fault\n");
-        }
     }
 #endif
     return pdFALSE;
@@ -690,12 +688,9 @@ BaseType_t printStatus(char *writeBuffer, size_t writeBufferLength,
         case 9: // The BMU's own 12V now, and the lowest since boot
             COMMAND_OUTPUT("BMU 12V supply %.1f V (lowest %.1f V)\r\n", getLvSupplyVolts(), getLvSupplyMinVolts());
             break;
-        case 10: { // Measured coil currents, about 1.1 A each when closed (LEV200)
-            float posAmps = 0, negAmps = 0;
-            getContactorCurrent(&posAmps, &negAmps);
-            COMMAND_OUTPUT("Contactor coils: POS %.2f A, NEG %.2f A\r\n", posAmps, negAmps);
+        case 10: // The last measured coil currents. A closed contactor takes about 0.13 A (AEV250) or 1.1 A (LEV200)
+            COMMAND_OUTPUT("Contactor coils: POS %.2f A, NEG %.2f A\r\n", posContCurrent, negContCurrent);
             break;
-        }
 // Keep the AMS chain last. Without it, its number falls through to the default line, which ends the output
 #if IS_BOARD_F7 && LTC_CHIP == ADBMS_CHIP_6830B
         case 11: { // Which end the AMS chain is read from, and where it's broken
@@ -815,7 +810,7 @@ BaseType_t chargerStatusCommand(char *writeBuffer, size_t writeBufferLength,
     if (!can.started) {
         DEBUG_PRINT("  -> charger CAN isn't started, run enterChargeMode\n");
     } else if (can.busOff) {
-        DEBUG_PRINT("  -> bus-off lasts until reset: fix the wiring, then power cycle\n");
+        DEBUG_PRINT("  -> bus-off: check for a short on CANH/CANL. It retries by itself\n");
     } else if (canHasBusErrors(&can)) {
         DEBUG_PRINT("  -> bus errors: check CANH/CANL swap, termination (~60 ohm) and bitrate\n");
     } else if (can.lastError == CAN_LEC_NO_ACK) {
@@ -887,7 +882,7 @@ BaseType_t carCanStatusCommand(char *writeBuffer, size_t writeBufferLength,
     if (!can.started) {
         DEBUG_PRINT("  -> car CAN isn't started (the control task starts it at boot)\n");
     } else if (can.busOff) {
-        DEBUG_PRINT("  -> bus-off lasts until reset: fix the wiring, then power cycle\n");
+        DEBUG_PRINT("  -> bus-off: check for a short on CANH/CANL. It retries by itself\n");
     } else if (canHasBusErrors(&can)) {
         DEBUG_PRINT("  -> bus errors: check CANH/CANL swap, termination (~60 ohm) and bitrate\n");
     } else if (can.lastError == CAN_LEC_NO_ACK) {
@@ -2127,8 +2122,8 @@ static const CLI_Command_Definition_t ivtStatusCommandDefinition =
 /**
  * @brief Manual PWM discharge for one global cell, same sequence as @ref handleCharge
  *        balance path (batteries.c): per-cell state, WRPWM, then discharge timer + WRCFGA/B.
- *        No RTOS delay/watchdog. Discharge timer set to @ref DT_30_SEC so the chip stops on its own
- *        if @ref stopDischargeCells is never sent.
+ *        No RTOS delay/watchdog. It goes on until @ref stopDischargeCells or a BMU reset. If the BMU stops
+ *        talking to the chips, they end it by themselves after 2 s.
  */
 BaseType_t dischargeCellsCommand(char *writeBuffer, size_t writeBufferLength,
                        const char *commandString)
@@ -2151,6 +2146,9 @@ BaseType_t dischargeCellsCommand(char *writeBuffer, size_t writeBufferLength,
     }
 
 #if IS_BOARD_F7
+    // Not in the middle of the battery task's open wire test, which a discharging cell fails
+    batt_ams_claim();
+
     /* Like the battery task balance loop: one cell on, every other cell off. Clear the whole
      * pack first, otherwise cells enabled by earlier invocations keep discharging. */
     if (batt_unset_balancing_all_cells() != HAL_OK) {
@@ -2174,7 +2172,7 @@ BaseType_t dischargeCellsCommand(char *writeBuffer, size_t writeBufferLength,
     if (batt_write_balancing_config() != HAL_OK) {
         return pdFALSE;
     }
-    DEBUG_PRINT("PWM discharge on global cell %d (DT_30_SEC, use getDischargeDcc / stopDischargeCells)\r\n", req_cell);
+    DEBUG_PRINT("PWM discharge on global cell %d (use getDischargeDcc / stopDischargeCells)\r\n", req_cell);
 #else
     DEBUG_PRINT("dischargeCells: IS_BOARD_F7 only\r\n");
 #endif
@@ -2184,7 +2182,7 @@ BaseType_t dischargeCellsCommand(char *writeBuffer, size_t writeBufferLength,
 static const CLI_Command_Definition_t dischargeCellsCommandDefinition =
 {
     "dischargeCells",
-    "dischargeCells <globalCell>:\r\n One cell PWM discharge (WRPWM + WRCFG, DT_30_SEC); use stopDischargeCells to end\r\n",
+    "dischargeCells <globalCell>:\r\n One cell PWM discharge (WRPWM + WRCFG); use stopDischargeCells to end\r\n",
     dischargeCellsCommand,
     1 /* Number of parameters */
 };
@@ -2197,6 +2195,7 @@ BaseType_t stopDischargeCellsCommand(char *writeBuffer, size_t writeBufferLength
     (void)writeBufferLength;
 
 #if IS_BOARD_F7
+    batt_ams_claim();
     if (batt_unset_balancing_all_cells() != HAL_OK) {
         ERROR_PRINT("batt_unset_balancing_all_cells failed\n");
         return pdFALSE;
@@ -2222,7 +2221,7 @@ BaseType_t stopDischargeCellsCommand(char *writeBuffer, size_t writeBufferLength
 static const CLI_Command_Definition_t stopDischargeCellsCommandDefinition =
 {
     "stopDischargeCells",
-    "stopDischargeCells:\r\n Clear all PWM discharge bits (WRPWM + WRCFG, DT_OFF)\r\n",
+    "stopDischargeCells:\r\n Clear all PWM discharge bits (WRPWM + WRCFG)\r\n",
     stopDischargeCellsCommand,
     0 /* Number of parameters */
 };
