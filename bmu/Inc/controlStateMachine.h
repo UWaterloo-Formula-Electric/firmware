@@ -30,20 +30,7 @@ typedef enum BMU_States_t {
     STATE_ANY,					 ///< 11: Must be the last state
 } BMU_States_t;
 
-char BMU_states_string[][25] =
-{
-    "Self check", 
-    "Wait System Up", 
-    "HV Disable",
-    "HV Enable", 
-    "Precharge", 
-    "Discharge",
-    "Charging", 
-    "Failure fatal", 
-    "Failure CBRB Disabled",
-    "Failure CBRB Enabled",
-    "Balancing"
-};
+extern const char *const BMU_states_string[];
 
 typedef enum BMU_Events_t {
     EV_Init = 0,                ///< 0: Event to init the state machine
@@ -77,6 +64,7 @@ extern FSM_Handle_Struct fsmHandle;
 
 HAL_StatusTypeDef controlInit(void);
 HAL_StatusTypeDef startControl();
+void reportHvFault(void);
 void setChargeMode(bool charge_mode);
 void controlTask(void *pvParameters);
 
