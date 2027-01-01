@@ -35,6 +35,8 @@
 #define LIMIT_LOWVOLTAGE 2.5F
 /// Minimum voltage of a cell (IR compensated). Below it a critical DTC is sent and the AMS faults (red car)
 #define DEFAULT_LIMIT_UNDERVOLTAGE 2.5F
+/// Set to 1 to also fault the AMS when the voltage as measured is below DEFAULT_LIMIT_UNDERVOLTAGE (EV.8.4.2)
+#define UNDERVOLTAGE_CHECK_MEASURED_ENABLED (0)
 /// Driving cutoff: HV is taken down ("close to red") when the lowest cell (IR compensated) is below this. Must stay
 /// above DEFAULT_LIMIT_UNDERVOLTAGE, so HV comes down before the AMS faults
 #define CLOSE_TO_RED_MIN_CELL_VOLTAGE 2.9F
@@ -60,8 +62,9 @@
 #define CELL_MASS (0.496)                       ///< kg
 
 // A constant which defines how much we adjust our AdjustedCellVoltage factoring in the cell's Internal Resistance
-// This is a very conservative number of 3mOhms. This is not the measured cell internal resistance.
-// Our current pack is 70s7p. So this assumption factors in that IBus is total current from cells and the current gets divided by 7
+// It's the resistance of one group of parallel cells as IBus is the current through the whole pack. For the 140s3p pack
+// that's 14.6 mOhm per cell
+// TODO: measure this, ts num is from the 2023 pack lol
 #define ADJUSTED_CELL_IR_DEFAULT (0.00486F)
 
 /** Maximum allowable cell temperature, will send critical DTC if surpassed */
@@ -72,10 +75,10 @@
 #define CELL_UNDERTEMP 0
 /** Similar to @ref CELL_OVERTEMP_WARNING, temp will send warning DTC */
 #define CELL_UNDERTEMP_WARNING 5
-/** Set to 0 to use every thermistor, including ones in DEAD_THERMISTOR_CHANNELS */
+/** Set to 1 to ignore the thermistors in DEAD_THERMISTOR_CHANNELS */
 #define DEAD_THERMISTOR_SKIP_ENABLED (1)
-/** Set to 0 to use thermistors whose input reads 0 V (open or shorted to ground) instead of warning once and skipping
- * them */
+/** A thermistor whose input reads 0 V (open or shorted to ground) faults the AMS
+    Set to 1 to warn once and skip it instead */
 #define THERMISTOR_AT_0V_SKIP_ENABLED (0)
 
 /** @} Cell Characteristics */
@@ -129,7 +132,9 @@
  * between balance and not
  */
 #define BALANCE_RECHECK_PERIOD_MS (3000)
-#define START_NUM_TRIES (3)
+/// How long to keep trying to talk to the AMS boards after power up
+#define AMS_START_TIMEOUT_MS (2000)
+#define AMS_START_RETRY_PERIOD_MS (50)
 
 #define PRINT_PER_CELL_BALANCE_STATE (0)
 
